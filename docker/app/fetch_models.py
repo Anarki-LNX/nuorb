@@ -98,6 +98,7 @@ def fetch(url: str, dest: Path) -> None:
     if not want:
         log(f"{dest.name}: no checksum on record, loaded from the pinned revision")
     os.replace(part, dest)
+    jc.fix_owner(dest)   # Stimmen-Download aus dem Panel (als nuorb): die Datei gehört hermes wie das ganze Modell-Volume
     log(f"{dest.name}: done ({done >> 20} MB in {time.time() - t0:.0f} s)")
 
 

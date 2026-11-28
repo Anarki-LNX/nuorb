@@ -70,6 +70,9 @@ def env_set(values: dict[str, str]) -> None:
 def dirs() -> None:
     for d in (jc.CONF, jc.CERTS, jc.J / "admin", jc.J / "ctl", VOICES, jc.MODELS / "stt", DATA / "cache"):
         d.mkdir(parents=True, exist_ok=True)
+    # Modell-Ordner lädt die Spracherkennung als hermes voll: an hermes, auch wenn first_run sie gerade als nuorb anlegte
+    for d in (VOICES, jc.MODELS / "stt", DATA / "cache"):
+        jc.fix_owner(d)
     # Getrennte Benutzer (v0.7.4): J 1770 und config 0750 wie in nuorb-init, sonst verliert Hermes (Policy-Hook,
     # Spracherkennung) den Zugang zu seinen Ordnern in J, bis nuorb-init sie zurücksetzt. Ohne Trennung wie bisher 0700.
     sep = jc.separated()

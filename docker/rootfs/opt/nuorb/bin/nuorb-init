@@ -43,6 +43,9 @@ perms() {
   # Bereich von Hermes: was nuorb dort angelegt hat (first_run, Hermes-CLI), gehört hermes. Große Ordner überspringen.
   find /opt/data -xdev \( -path "$J" -o -path /opt/data/installs -o -path /opt/data/cache \) -prune -o -user "$NU" \
     -exec chown -h "$HE:$HE" {} +
+  # Modell-Volume: alles gehört hermes (die Spracherkennung lädt und ersetzt dort als hermes). first_run und der
+  # Stimmen-Download aus dem Panel laufen als nuorb, bei einer Erstinstallation entstehen die Ordner sonst als nuorb.
+  find /opt/models -xdev -user "$NU" -exec chown -h "$HE:$HE" {} +
   # installs/ und cache/ sind groß: nur durchgehen, wenn oben etwas nuorb gehört (bei einer Erstinstallation legt die
   # Hermes-CLI aus first_run sie als nuorb an, danach schreibt sie nur noch Hermes selbst)
   for d in /opt/data/installs /opt/data/cache; do
