@@ -10,6 +10,7 @@ Lädt nuorb-ui/server.py unverändert als Modul und ergänzt nur:
 """
 from __future__ import annotations
 
+import asyncio
 import os
 
 # Keine Telemetrie (vor dem ersten Import von onnxruntime über Piper): onnxruntime 1.32 schickt sonst
@@ -29,6 +30,10 @@ from fastapi.routing import APIRoute
 sys.path.insert(0, "/opt/nuorb/ui")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nuorb_common as jc  # noqa: E402
+
+# Deskriptor des NuOrb-Bereichs (run-Skript, v0.7.5) nicht an Kindprozesse weitergeben
+if jc.J.as_posix().startswith("/proc/self/fd/"):
+    os.set_inheritable(int(jc.J.name), False)
 import route_hooks  # noqa: E402
 import server as ui  # noqa: E402  (nuorb-ui/server.py)
 
@@ -73,6 +78,44 @@ if jc.tls_mode() != "selfsigned":
         except (httpx.HTTPError, OSError) as exc:
             return 503, {"detail": f"Admin nicht erreichbar ({exc.__class__.__name__})."}
     ui._admin = _admin_intern
+
+# ------------------------------------------------------------------ Bereich von Hermes nur über das Admin-Panel
+# Ab v0.7.5 liest die Oberfläche config.yaml, .env und das Gedächtnis von Hermes nicht mehr selbst (sie läuft ohne
+# Fähigkeiten, und Hermes hält /opt/data auf 0700). Das Panel liefert die nötigen Teile über /internal/ui-context.
+# Höchstens alle 5 s abgefragt, vor jeder Anfrage an die Oberfläche. Ist das Panel kurz nicht erreichbar, gilt der letzte Stand.
+_ctx: dict = {"t": 0.0, "config": {}, "env": {}, "notes": []}
+_ctx_lock = asyncio.Lock()
+
+
+async def _ctx_refresh(force: bool = False) -> None:
+    if not force and time.monotonic() - _ctx["t"] < 5:
+        return
+    async with _ctx_lock:
+        if not force and time.monotonic() - _ctx["t"] < 5:
+            return
+        code, data = await ui._admin("GET", "/internal/ui-context")
+        _ctx["t"] = time.monotonic()
+        if code == 200 and isinstance(data.get("config"), dict):
+            _ctx.update(config=data["config"], env=data.get("env") or {}, notes=data.get("notes") or [])
+
+
+@ui.app.middleware("http")
+async def _ctx_middleware(request, call_next):
+    try:
+        await _ctx_refresh()
+    except Exception as exc:   # nie eine Anfrage daran scheitern lassen
+        print(f"ui-context: {exc.__class__.__name__}", flush=True)
+    return await call_next(request)
+
+
+def _ctx_env(name: str) -> str:
+    return os.environ.get(name, "") or str(_ctx["env"].get(name) or "")
+
+
+ui.hermes_cfg = lambda: _ctx["config"]
+ui.hermes_env = _ctx_env
+ui.hermes_key = lambda: _ctx_env("API_SERVER_KEY")
+ui._memory_notes = lambda limit=4: list(_ctx["notes"])[:limit]
 
 # ------------------------------------------------------------------ Hilfen
 _fails: dict[str, list[float]] = {}

@@ -7,7 +7,7 @@ window.NuI18n = (function () {
   const stored = () => { const q = ok(new URLSearchParams(location.search).get("lang")); if (q) return q;
                          try { return ok(localStorage.getItem(KEY)); } catch (e) { return null; } };
   const browser = () => (String(navigator.language || "en").toLowerCase().startsWith("de") ? "de" : "en");
-  const I = { lang: stored() || browser(), brand: "NuOrb" };
+  const I = { lang: (window.I18N && ok(window.I18N.lang)) || stored() || browser(), brand: "NuOrb" };   // im Admin-Panel dessen Sprache
 
   // Deutsche Server-Texte (Modellhinweise, Gehirn-Beschreibung, Meldungen der Verwaltung) übersetzen – mit dem
   // Wörterbuch der NuOrb-Verwaltung (/static/i18n-en.js: Schlüssel = deutscher Text, {0} … = eingesetzte Werte)
@@ -47,12 +47,17 @@ window.NuI18n = (function () {
 
   // Server-Zustand übernehmen und Seite übersetzen. dict = { de: {...}, en: {...} } für [data-t]-Elemente.
   I.init = (state, dict, title) => {
-    if (!stored()) I.lang = ok(state.ui_lang) || browser();
+    // Im Admin-Panel (ab v0.7.5): Sprache des Panels, Titel, Umschalter, Versionszeile und Spendenkarte macht das Panel
+    const spa = !!(window.I18N && document.querySelector(".nu-page"));
+    if (spa) I.lang = ok(window.I18N.lang) || I.lang;
+    else if (!stored()) I.lang = ok(state.ui_lang) || browser();
     if (state.brand) I.brand = state.brand;
     const t = dict[I.lang] || dict.en;
+    const root = spa ? document.querySelector(".nu-page") : document;
+    root.querySelectorAll("[data-t]").forEach((el) => { if (t[el.dataset.t] !== undefined) el.textContent = I.fmt(t[el.dataset.t]); });
+    root.querySelectorAll("[data-t-alt]").forEach((el) => { if (t[el.dataset.tAlt] !== undefined) el.alt = I.fmt(t[el.dataset.tAlt]); });
+    if (spa) return t;
     document.documentElement.lang = I.lang;
-    document.querySelectorAll("[data-t]").forEach((el) => { if (t[el.dataset.t] !== undefined) el.textContent = I.fmt(t[el.dataset.t]); });
-    document.querySelectorAll("[data-t-alt]").forEach((el) => { if (t[el.dataset.tAlt] !== undefined) el.alt = I.fmt(t[el.dataset.tAlt]); });
     if (title) document.title = I.brand + " · " + I.fmt(t[title] || title);
     const sw = document.getElementById("langSwitch");
     if (sw) {

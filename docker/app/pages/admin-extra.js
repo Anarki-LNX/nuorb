@@ -1,46 +1,92 @@
-// NuOrb (Docker): ergänzt das Admin-Panel um „Einrichtung“, „Gerät koppeln“, „Wetter“, „Werkzeuge“ und „Über“ und blendet die Xiaomi-Handy-Seite aus.
-// Läuft nach admin.js; ändert nur die Navigation, die Seiten selbst liegen unter /static/docker/.
+// NuOrb (Docker): ergänzt das Admin-Panel um die Bereiche des Images. Seit v0.7.5 sind es normale Ansichten im Panel
+// (kein Seitenwechsel): Einrichtung und Über unter „System“, Gerät koppeln unter „Geräte“, Wetter unter „Fähigkeiten“,
+// Werkzeuge unter „Sicherheit“ (mit Verweis aus „Fähigkeiten“). Die Inhalte liegen als Fragmente unter
+// /static/docker/parts/, die Logik in <name>.js (NuPages.<name>). Läuft nach admin.js, nutzt dessen Erweiterungspunkt.
 (function () {
-  // Sprache wie im Admin-Panel (i18n.js von NuOrb-Admin), falls vorhanden; sonst gleiche Regeln wie docker-i18n.js
   const ok = (v) => (v === "de" || v === "en" ? v : null);
   const stored = () => { const q = ok(new URLSearchParams(location.search).get("lang")); if (q) return q;
                          try { return ok(localStorage.getItem("nuorb-admin-lang")); } catch (e) { return null; } };
   const browser = () => (String(navigator.language || "en").toLowerCase().startsWith("de") ? "de" : "en");
   let lang = stored() || browser();
-  const L = { de: { group: "Docker", setup: "Einrichtung", pair: "Gerät koppeln", weather: "Wetter", tools: "Werkzeuge", about: "Über" }, en: { group: "Docker", setup: "Setup", pair: "Pair device", weather: "Weather", tools: "Tools", about: "About" } };
+  const vlang = () => (window.I18N && ok(window.I18N.lang)) || lang;
 
-  function addNav() {
-    const nav = document.getElementById("nav");
-    if (!nav || !nav.children.length || nav.querySelector("[data-docker]")) return;
-    // Xiaomi-Handy und die Link-Kopplung von NuOrb-Admin gibt es im Image nicht; hier koppelt /static/docker/koppeln.html
-    for (const v of ["handy", "koppeln"]) { const b = nav.querySelector(`button[data-view="${v}"]`); if (b) b.hidden = true; }
-    // Mit i18n.js von NuOrb-Admin: deutsche Texte einsetzen, die Übersetzung (auch beim Umschalten ohne Neuladen) macht I18N
-    if (window.I18N && window.I18N_EN) { window.I18N_EN["Einrichtung"] ||= "Setup"; window.I18N_EN["Docker"] ||= "Docker"; window.I18N_EN["Über"] ||= "About"; window.I18N_EN["Wetter"] ||= "Weather"; window.I18N_EN["Werkzeuge"] ||= "Tools"; }
-    const t = window.I18N ? L.de : L[lang];
-    const g = document.createElement("div"); g.className = "nav-group"; g.textContent = t.group; g.dataset.docker = "1";
-    nav.appendChild(g);
-    for (const [href, label] of [["/static/docker/koppeln.html", t.pair], ["/static/docker/einrichtung.html", t.setup], ["/static/docker/wetter.html", t.weather], ["/static/docker/werkzeuge.html", t.tools], ["/static/docker/ueber.html", t.about]]) {
-      const b = document.createElement("button"); b.type = "button"; b.dataset.docker = "1";
-      b.innerHTML = '<span class="ico" aria-hidden="true">◈</span>'; b.append(document.createTextNode(label));
-      b.addEventListener("click", () => { location.href = href; });
-      nav.appendChild(b);
-    }
+  // Englische Texte der Navigation (Schlüssel = deutscher Text, wie i18n-en.js des Panels)
+  const EN = {
+    "Einrichtung": "Setup", "Gerät koppeln": "Pair device", "Wetter": "Weather", "Werkzeuge": "Tools", "Über": "About",
+    "Werkzeuge (unter Sicherheit)": "Tools (under Security)",
+    "Drei Schritte: Sprache, Gehirn, Gerät koppeln. Alles lässt sich später hier ändern.": "Three steps: language, brain, pair a device. Everything can be changed here later.",
+    "Verbinde die NuOrb-App oder einen Browser mit diesem Server. Der Code gilt 10 Minuten und nur einmal.": "Connect the NuOrb app or a browser to this server. The code is valid for 10 minutes and only once.",
+    "Einmal den Ort eintragen. Danach beantwortet NUORB Wetterfragen mit aktuellen Werten, Vorhersage und amtlichen Warnungen. Alle Abfragen gehen von diesem Server direkt an den Wetterdienst.": "Set your place once. NUORB then answers weather questions with current values, forecast and official warnings. All requests go from this server directly to the weather service.",
+    "Welche Werkzeuge das Sprachmodell benutzen darf, wenn du mit NUORB sprichst: Shell, Dateien, Browser.": "Which tools the language model may use when you talk to NUORB: shell, files, browser.",
+    "Version, Sprachmodelle mit Lizenzen und Updates.": "Version, speech models with licenses, and updates.",
+  };
+  if (window.I18N_EN) for (const [k, v] of Object.entries(EN)) window.I18N_EN[k] ||= v;
+
+  // Symbole wie die des Panels (24er Raster, nur Linien)
+  window.NUORB_EXTRA_ICONS = {
+    setup: '<path d="M4 6h16M4 12h10M4 18h6"/><circle cx="18" cy="16" r="3"/>',
+    cloud: '<path d="M7 18h10a4 4 0 0 0 .5-8 6 6 0 0 0-11.5 1.5A3.5 3.5 0 0 0 7 18z"/>',
+    tool: '<path d="M14 6a4 4 0 0 0 5 5l-8 8a2 2 0 0 1-3-3l8-8a4 4 0 0 0-2-2z"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
+  };
+
+  // Skripte der Bereiche einmal laden (nuorb-lang.js zuerst), danach Fragment einsetzen und NuPages.<name>() aufrufen
+  const loaded = {};
+  function script(src) {
+    if (!loaded[src]) loaded[src] = new Promise((res, rej) => {
+      const sc = document.createElement("script"); sc.src = src; sc.addEventListener("load", res); sc.addEventListener("error", rej);
+      document.head.append(sc);
+    });
+    return loaded[src];
   }
+  function page(name) {
+    return async (view) => {
+      const [html] = await Promise.all([
+        fetch(`/static/docker/parts/${name}.html`, { cache: "no-cache", credentials: "same-origin" }).then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.text(); }),
+        script("/static/docker/nuorb-lang.js").then(() => script(`/static/docker/${name}.js`)),
+      ]);
+      // Inzwischen eine andere Ansicht gewählt (schnelles Klicken): nichts mehr hineinschreiben
+      if (window.NuAdmin && window.NuAdmin.current && window.NuAdmin.current() !== name) return;
+      view.innerHTML = html;          // festes Fragment aus dem Image, keine Nutzerdaten
+      window.NuPages[name]();
+    };
+  }
+  window.NUORB_HIDE_VIEWS = ["handy", "koppeln"];   // Kiosk-Gerät gibt es im Image nicht, Koppeln ersetzt „Gerät koppeln“
+  window.NUORB_EXTRA_VIEWS = [
+    { id: "einrichtung", group: "System", label: "Einrichtung", icon: "setup", title: "Einrichtung", after: "uebersicht",
+      lead: "Drei Schritte: Sprache, Gehirn, Gerät koppeln. Alles lässt sich später hier ändern.", render: page("einrichtung") },
+    { id: "wetter", group: "Fähigkeiten", label: "Wetter", icon: "cloud", title: "Wetter", after: "smarthome",
+      lead: "Einmal den Ort eintragen. Danach beantwortet NUORB Wetterfragen mit aktuellen Werten, Vorhersage und amtlichen Warnungen. Alle Abfragen gehen von diesem Server direkt an den Wetterdienst.", render: page("wetter") },
+    { id: "werkzeuge-verweis", group: "Fähigkeiten", label: "Werkzeuge (unter Sicherheit)", icon: "tool", goto: "werkzeuge", after: "wetter" },
+    { id: "werkzeuge", group: "Sicherheit", label: "Werkzeuge", icon: "tool", title: "Werkzeuge", after: "regeln",
+      lead: "Welche Werkzeuge das Sprachmodell benutzen darf, wenn du mit NUORB sprichst: Shell, Dateien, Browser.", render: page("werkzeuge") },
+    { id: "koppeln", group: "Geräte", label: "Gerät koppeln", icon: "phone", title: "Gerät koppeln", after: "sprache",
+      lead: "Verbinde die NuOrb-App oder einen Browser mit diesem Server. Der Code gilt 10 Minuten und nur einmal.", render: page("koppeln") },
+    { id: "ueber", group: "System", label: "Über", icon: "info", title: "Über", after: "sicherungen",
+      lead: "Version, Sprachmodelle mit Lizenzen und Updates.", render: page("ueber") },
+  ];
+  const css = document.createElement("link"); css.rel = "stylesheet"; css.href = "/static/docker/nu-page.css"; document.head.append(css);
+  if (window.NuAdmin) window.NuAdmin.rebuildNav();   // falls die Navigation schon steht
 
-  async function check() {
+  let checking = null;   // nur eine Prüfung gleichzeitig (der MutationObserver feuert bei jeder Änderung am DOM)
+  function check() {
+    if (!checking) checking = checkOnce().finally(() => { checking = null; });
+    return checking;
+  }
+  async function checkOnce() {
     try {
       const r = await fetch("/api/setup", { cache: "no-store", headers: { "X-UI-Lang": lang } });
       if (!r.ok) return false;              // noch nicht angemeldet
       const s = await r.json();
-      lang = (window.I18N && ok(window.I18N.lang)) || stored() || ok(s.ui_lang) || browser();
-      addNav();
+      lang = vlang() || stored() || ok(s.ui_lang) || browser();
       toolsNotice();
       versionBar();
-      if (!s.done && !sessionStorage.getItem("jl.setupSkipped")) location.href = "/static/docker/einrichtung.html";
+      if (!s.done && !sessionStorage.getItem("jl.setupSkipped") && location.hash !== "#einrichtung") location.hash = "einrichtung";
       return true;
     } catch (e) { return false; }
   }
-  // Hinweis nach dem Update auf v0.7.1: enger Werkzeug-Standard (S5/S6), bis die Seite „Werkzeuge“ geöffnet wurde
+  // Hinweis nach dem Update auf v0.7.1: enger Werkzeug-Standard (S5/S6), bis der Bereich „Werkzeuge“ geöffnet wurde
   const NOTICE = {
     de: { text: "Sicherheit: Seit v0.7.1 darf das Sprachmodell standardmäßig keine Shell, keine Dateien und keinen Browser mehr benutzen. Nach fremden Inhalten braucht jede Aktion eine Bestätigung.", link: "Werkzeuge ansehen" },
     en: { text: "Security: since v0.7.1 the language model may no longer use the shell, files or the browser by default. After outside content, every action needs a confirmation.", link: "View tools" },
@@ -54,16 +100,17 @@
       const r = await fetch("/api/tools", { cache: "no-store" });
       if (!r.ok || !(await r.json()).notice) return;
     } catch (e) { return; }
-    const n = NOTICE[(window.I18N && ok(window.I18N.lang)) || lang] || NOTICE.en;
+    const n = NOTICE[vlang()] || NOTICE.en;
     const div = document.createElement("div"); div.className = "banner"; div.id = "toolsNotice"; div.setAttribute("role", "status");
+    div.setAttribute("data-noi18n", "");
     const span = document.createElement("span"); span.textContent = n.text;
-    const a = document.createElement("a"); a.href = "/static/docker/werkzeuge.html"; a.textContent = n.link;
+    const a = document.createElement("a"); a.href = "#werkzeuge"; a.textContent = n.link;
+    a.addEventListener("click", () => div.remove());
     div.append(span, a);
     const vb = document.getElementById("verBar");   // unter die Versionszeile, nicht darüber
     if (vb) vb.after(div); else main.prepend(div);
   }
-  // Versionszeile oben auf jeder Seite (update-bar.js): Servername, „Auf Update prüfen“, „Jetzt aktualisieren“
-  const vlang = () => (window.I18N && ok(window.I18N.lang)) || lang;
+  // Versionszeile oben (update-bar.js), einmal für das ganze Panel: Servername, „Auf Update prüfen“, „Jetzt aktualisieren“
   let versionStarted = false;
   async function versionBar() {
     const main = document.getElementById("main");
@@ -75,14 +122,10 @@
       const ub = window.NuUpdate.mount(bar, vlang);
       document.addEventListener("click", (e) => { if (e.target.closest && e.target.closest("[data-langtoggle] button")) setTimeout(ub.reload, 50); });
     };
-    if (window.NuUpdate) go();
-    else { const sc = document.createElement("script"); sc.src = "/static/docker/update-bar.js"; sc.addEventListener("load", go); document.head.append(sc); }
+    if (window.NuUpdate) go(); else script("/static/docker/update-bar.js").then(go);
   }
-  // Direktaufruf der nativen Kopplungsseite (#koppeln) -> Kopplung mit Einmal-Code im Image
-  const redirect = () => { if (location.hash === "#koppeln") location.replace("/static/docker/koppeln.html"); };
-  window.addEventListener("hashchange", redirect); redirect();
   // Nach dem Login baut admin.js die Navigation; so lange beobachten
-  const mo = new MutationObserver(() => { if (document.getElementById("nav")?.children.length) check().then((ok) => ok && mo.disconnect()); });
+  const mo = new MutationObserver(() => { if (document.getElementById("nav")?.children.length) check().then((r) => r && mo.disconnect()); });
   mo.observe(document.body, { childList: true, subtree: true });
   check();
 })();

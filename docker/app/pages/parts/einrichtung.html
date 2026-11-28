@@ -1,20 +1,5 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NuOrb · Setup</title>
-<link rel="icon" href="/favicon.ico">
-<link rel="stylesheet" href="/ui/tokens.css">
-<link rel="stylesheet" href="/static/docker/docker.css">
-<link rel="stylesheet" href="/static/donate.css">
-</head>
-<body>
-<main>
-  <div class="top"><a class="back" href="/" data-t="back">← Back to admin</a><div class="lang-toggle" role="group" aria-label="Language" id="langSwitch" data-langtoggle data-noi18n></div></div>
-  <h1 data-t="title">Setup</h1>
-  <p class="lead" data-t="lead">Three steps: language, brain, pair a device. Everything can be changed later in the admin panel.</p>
-
+<!-- NuOrb (Docker): Bereich „einrichtung“ im Admin-Panel. Titel und Einleitung kommen aus der Navigation (admin-extra.js), die Logik aus einrichtung.js. -->
+<div class="nu-page span-12" data-noi18n>
   <section class="panel" id="pStatus">
     <h2 data-t="h_status">Status</h2>
     <p id="brainState"></p>
@@ -89,13 +74,6 @@
   <section class="panel">
     <h2 data-t="h_pair">3 · Pair a device</h2>
     <p class="muted" data-t="pair_d">Create a QR code for the NuOrb app or a code for a browser.</p>
-    <a class="btn" href="/static/docker/koppeln.html" data-t="pair_go">Go to “Pair device”</a>
+    <a class="btn" href="#koppeln" data-t="pair_go">Go to “Pair device”</a>
   </section>
-</main>
-<script src="/static/i18n-en.js"></script>
-<script src="/static/docker/donate.js"></script>
-<script src="/static/docker/update-bar.js"></script>
-<script src="/static/docker/nuorb-lang.js"></script>
-<script src="/static/docker/einrichtung.js"></script>
-</body>
-</html>
+</div>

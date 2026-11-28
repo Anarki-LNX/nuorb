@@ -462,9 +462,14 @@ def main() -> int:
     act = [v.get("id") for v in (ab.get("voices") or []) if v.get("active")] if isinstance(ab, dict) else []
     check("Über: Parakeet CC-BY-4.0 und Thorsten aktiv", st == 200 and "Parakeet" in str(stt.get("name")) and stt.get("license") == "CC-BY-4.0"
           and act == ["de_DE-thorsten-medium"], f"{stt.get('name')} {stt.get('license')} {act}")
-    st, page = adm.req("GET", "/static/docker/ueber.html")
+    st, page = adm.req("GET", "/static/docker/parts/ueber.html")
     st2, js = adm.req("GET", "/static/docker/admin-extra.js")
-    check("Über-Seite ausgeliefert und in der Navigation", st == 200 and b"ueber.js" in page and st2 == 200 and b"ueber.html" in js, f"{st} {st2}")
+    check("Über als Bereich im Panel ausgeliefert und in der Navigation", st == 200 and b'id="pModels"' in page and st2 == 200
+          and b'page("ueber")' in js, f"{st} {st2}")
+    st, idx = adm.req("GET", "/static/docker/ueber.html")
+    check("Alte Adresse /static/docker/ueber.html führt ins Panel", st == 200 and b"admin-extra.js" in idx, str(st))
+    st, _ = Client(a.admin, insecure).req("GET", "/static/docker/parts/ueber.html")
+    check("Bereiche nur nach Anmeldung", st == 401, str(st))
     st, orb = app.req("GET", "/orb.js")
     check("orb.js trägt den webgl-noise-Copyright-Hinweis", st == 200 and isinstance(orb, bytes) and b"Ashima Arts" in orb[:600]
           and b"MIT License" in orb[:800], str(st))
@@ -473,8 +478,9 @@ def main() -> int:
     hits = []
     for cl, paths in ((app, ["/", "/app.js", "/i18n-en.js", "/i18n.js", "/orb.js"]),
                       (adm, ["/", "/static/admin.js", "/static/i18n-en.js", "/static/i18n.js"]
-                            + [f"/static/docker/{n}" for n in ("einrichtung.html", "einrichtung.js", "koppeln.html", "koppeln.js",
-                                                                "pair.html", "pair.js", "ueber.html", "ueber.js", "admin-extra.js", "nuorb-lang.js")])):
+                            + [f"/static/docker/{n}" for n in ("einrichtung.js", "koppeln.js", "wetter.js", "werkzeuge.js", "ueber.js",
+                                                                "admin-extra.js", "nuorb-lang.js", "update-bar.js", "donate.js")]
+                            + [f"/static/docker/parts/{n}.html" for n in ("einrichtung", "koppeln", "wetter", "werkzeuge", "ueber")])):
         for pth in paths:
             st, body = cl.req("GET", pth)
             if st != 200 or not isinstance(body, bytes):

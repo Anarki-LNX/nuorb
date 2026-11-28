@@ -1,6 +1,7 @@
 // NuOrb (Docker): Verwaltungsseite „Werkzeuge“. Enger Standard oder erweiterte Werkzeuge von Hermes (S5/S6).
 // Ausgabe nur über textContent, Ereignisse nur über addEventListener (CSP ohne Inline).
-(function () {
+// Seit v0.7.5 ein Bereich im Admin-Panel: admin-extra.js lädt parts/werkzeuge.html in die Ansicht und ruft dann NuPages.werkzeuge() auf.
+(window.NuPages = window.NuPages || {}).werkzeuge = function () {
   const $ = (id) => document.getElementById(id);
   const I = window.NuI18n;
   const EN = {
@@ -119,4 +120,4 @@
     } catch (e) { $("msg").textContent = I.tr(String(e.message || e)); }
     $("save").disabled = false;
   });
-})();
+};

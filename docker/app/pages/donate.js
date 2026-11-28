@@ -52,6 +52,8 @@ window.NuDonate = (function () {
     const m = adminMain();
     if (!m) return;
     render(m, adminLang());
+    // Vor der Anmeldung stellt das Panel die Sprache erst nach dem Laden ein (applyCfg): dann neu in der richtigen Sprache
+    new MutationObserver(() => render(adminMain(), adminLang())).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
     document.addEventListener("click", (e) => {
       if (e.target.closest && e.target.closest("[data-langtoggle] button")) setTimeout(() => render(adminMain(), adminLang()), 60);
     });

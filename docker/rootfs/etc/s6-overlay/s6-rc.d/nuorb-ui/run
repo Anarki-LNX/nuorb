@@ -1,7 +1,9 @@
 #!/command/with-contenv sh
 . /opt/nuorb/bin/nuorb-env
 exec 2>&1
-# v0.7.4: als nuorb mit nur einer Fähigkeit, DAC_READ_SEARCH (lesen und Ordner durchsuchen, nie schreiben). Grund: Hermes
-# setzt sein Datenverzeichnis /opt/data beim Start auf 0700 (secure_parent_dir), und die Dateien der Oberfläche liegen darin.
-exec setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=+dac_read_search --ambient-caps=+dac_read_search \
-  /opt/nuorb/bin/start-ui
+# v0.7.5: als nuorb ohne jede Fähigkeit. Hermes hält /opt/data auf 0700 (secure_parent_dir), nuorb kommt dort also nicht
+# hinein. Darum öffnet dieses Skript (noch root) den NuOrb-Bereich bei JEDEM Start als Deskriptor 3 und gibt erst dann die
+# Rechte ab. Die Oberfläche greift über /proc/self/fd/3/… zu (start-ui setzt die Pfade), ohne den gesperrten Elternordner
+# zu durchlaufen. ui_main.py macht fd 3 sofort nicht vererbbar: Kindprozesse der Oberfläche sehen ihn nicht.
+exec 3</opt/data/nuorb || exit 1
+exec setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=-all /opt/nuorb/bin/start-ui

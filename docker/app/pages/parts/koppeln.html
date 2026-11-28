@@ -1,20 +1,5 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NuOrb · Pair device</title>
-<link rel="icon" href="/favicon.ico">
-<link rel="stylesheet" href="/ui/tokens.css">
-<link rel="stylesheet" href="/static/docker/docker.css">
-<link rel="stylesheet" href="/static/donate.css">
-</head>
-<body>
-<main>
-  <div class="top"><a class="back" href="/" data-t="back">← Back to admin</a><div class="lang-toggle" role="group" aria-label="Language" id="langSwitch" data-langtoggle data-noi18n></div></div>
-  <h1 data-t="title">Pair device</h1>
-  <p class="lead" data-t="lead">Connect the NuOrb app or a browser to this server. The code is valid for 10 minutes and only once.</p>
-
+<!-- NuOrb (Docker): Bereich „koppeln“ im Admin-Panel. Titel und Einleitung kommen aus der Navigation (admin-extra.js), die Logik aus koppeln.js. -->
+<div class="nu-page span-12" data-noi18n>
   <section class="panel">
     <button class="btn primary" id="new" type="button" data-t="new">Create new pairing code</button>
     <div id="out" hidden>
@@ -49,11 +34,4 @@
     <h2 data-t="h_sec">Security</h2>
     <p class="muted" data-t="sec">Do not expose ports 8443/8444 to the internet. When away: use a VPN (e.g. WireGuard or Tailscale) into your home network. Unpair a device here if you lose it.</p>
   </section>
-</main>
-<script src="/static/i18n-en.js"></script>
-<script src="/static/docker/donate.js"></script>
-<script src="/static/docker/update-bar.js"></script>
-<script src="/static/docker/nuorb-lang.js"></script>
-<script src="/static/docker/koppeln.js"></script>
-</body>
-</html>
+</div>

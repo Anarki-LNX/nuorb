@@ -117,10 +117,10 @@ einmal neu koppeln.
 * **Bestätigungskarten:** Vor gefährlichen Aktionen fragt NuOrb nach (`approvals.mode: manual`).
 * **Container (ab v0.7.2):** Das Dateisystem des Images ist schreibgeschützt (`read_only`). Geschrieben wird nur in
   die Volumes und in tmpfs für `/run`, `/tmp` und `/var/tmp`. Speichergrenze 4 GB (`NUORB_MEM_LIMIT`), höchstens
-  2048 Prozesse, keine neuen Rechte zur Laufzeit. Von allen Linux-Fähigkeiten bleiben nur sieben: `SETUID` und `SETGID`
+  2048 Prozesse, keine neuen Rechte zur Laufzeit. Von allen Linux-Fähigkeiten bleiben nur sechs: `SETUID` und `SETGID`
   (die Dienste als eigener Benutzer starten), `KILL` (Dienste beenden), `CHOWN`, `FOWNER` und `DAC_OVERRIDE` (Besitz und
-  Rechte der Daten setzen, für das Admin-Panel) und `DAC_READ_SEARCH` (nur lesen, für die Oberfläche). Die Dienste selbst
-  laufen nicht als root.
+  Rechte der Daten setzen, für das Admin-Panel). Die Dienste selbst laufen nicht als root (ab v0.7.5 ohne
+  `DAC_READ_SEARCH`, die Oberfläche braucht keine Fähigkeit mehr).
 * **Schutzregeln ausfallsicher (ab v0.7.4):** Werkzeuge laufen nur, wenn NuOrbs Regeln nachweislich aktiv sind. Kann
   Hermes `config.yaml` nicht lesen oder fehlen NuOrbs Hooks, startet das Gateway nicht (Healthcheck „unhealthy“, klare
   Meldung im Protokoll). Ist der Hook in einem laufenden Hermes nicht aktiv, sperrt die Wache `nuorb_guard` jeden
@@ -132,10 +132,13 @@ einmal neu koppeln.
   Sitzungen, interne Schlüssel, CA- und Server-Schlüssel, gekoppelte Geräte) gehören nur `nuorb`. Eine eingeschleuste
   Anweisung an das Sprachmodell kommt also selbst mit eingeschalteter Shell nicht an sie heran. Das Admin-Panel hat dafür
   `CHOWN`, `FOWNER` und `DAC_OVERRIDE`: Es bearbeitet die Dateien von Hermes und gibt sie danach an `hermes` zurück. Die
-  Oberfläche hat nur `DAC_READ_SEARCH`, weil Hermes sein Datenverzeichnis beim Start auf 0700 setzt und die Oberfläche
-  darin `config.yaml`, `.env` (Schlüssel für Hermes) und das Gedächtnis lesen muss. Sie kann Dateien von Hermes also lesen,
-  aber nicht ändern. Die Umstellung passiert beim Start automatisch, auch für bestehende Installationen. Zurück geht es
-  mit `install.sh --rollback`, ein älteres Image auf demselben Volume stellt die Besitzer ebenfalls zurück (ab v0.7.3).
+  Umstellung passiert beim Start automatisch, auch für bestehende Installationen. Zurück geht es mit
+  `install.sh --rollback`, ein älteres Image auf demselben Volume stellt die Besitzer ebenfalls zurück (ab v0.7.3).
+* **Oberfläche ohne Fähigkeiten (ab v0.7.5):** Die Sprachoberfläche läuft als `nuorb` ganz ohne Linux-Fähigkeit. Hermes
+  hält sein Datenverzeichnis auf 0700, darum öffnet das Startskript (noch als root) den NuOrb-Bereich bei jedem Start als
+  Dateideskriptor und gibt erst dann die Rechte ab. Der Deskriptor wird nicht an Kindprozesse vererbt. Was die Oberfläche
+  aus dem Bereich von Hermes braucht (Gehirn-Anbieter, Schlüssel der Hermes-API, Gedächtnis-Notizen), liefert ihr das
+  Admin-Panel über eine interne Schnittstelle. Sie liest und ändert keine Dateien von Hermes mehr.
 * **Werkzeuge (ab v0.7.1):** Das Sprachmodell bekommt standardmäßig nur, was ein Sprachassistent braucht: Websuche,
   Webseiten, Bilder, Gedächtnis, Erinnerungen, Skills und die NuOrb-Werkzeuge (Smart Home, Wetter, Name). Shell,
   Python, Dateien, Browser und Unteragenten sind aus. Einschalten im Admin-Panel unter **Werkzeuge**, mit Warnung:
@@ -333,9 +336,13 @@ label `org.nuorb.hermes.modified`). If the hook cannot read its rules, actions w
 **Separate users (from v0.7.4):** Hermes and all tools of the language model run as `hermes` without capabilities, the
 admin panel and the UI as their own user `nuorb`. NuOrb's secrets (admin password, sessions, internal keys, CA and
 server keys, paired devices) belong to `nuorb` only, so an injected instruction cannot read them even with the shell
-switched on. The UI keeps one read only capability, because Hermes sets its data folder to 0700 and the UI reads
-`config.yaml`, `.env` and the memory there: it can read Hermes' files but not change them. Existing installations switch
-over automatically at start.
+switched on. Existing installations switch over automatically at start.
+
+**UI without capabilities (from v0.7.5):** the voice UI runs as `nuorb` without any Linux capability. Hermes keeps its
+data folder at 0700, so the start script (still root) opens NuOrb's folder as a file descriptor on every start and then
+drops all rights. The descriptor is not inherited by child processes. What the UI needs from Hermes (brain provider, the
+Hermes API key, memory notes) comes from the admin panel over an internal endpoint. The UI no longer reads or changes any
+file of Hermes. The container keeps six capabilities.
 
 **Update check (from v0.7.3):** every admin page shows the server version with a button “Check for updates”. The panel
 asks github.com for the newest NuOrb release, at most every 6 hours and only while the admin panel is open. Switch the

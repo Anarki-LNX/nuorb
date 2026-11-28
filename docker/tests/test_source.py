@@ -51,7 +51,8 @@ class Quelle(unittest.TestCase):
         fehlt = []
         ui_static, adm_static = SRC / "ui/static", SRC / "admin/static"
         for page, base in ((ui_static / "index.html", ui_static), (adm_static / "index.html", adm_static),
-                           *((p, APP / "pages") for p in sorted((APP / "pages").glob("*.html")))):
+                           *((p, APP / "pages") for p in sorted((APP / "pages").glob("*.html"))),
+                           *((p, APP / "pages") for p in sorted((APP / "pages/parts").glob("*.html")))):
             for ref in re.findall(r'(?:src|href)="([^"#?]+)', page.read_text(encoding="utf-8")):
                 if re.match(r"^(https?:|mailto:|data:)", ref) or ref == "/":
                     continue
@@ -124,7 +125,7 @@ class ComposeHaertung(unittest.TestCase):
     def test_rechte(self):
         self.assertIn("no-new-privileges:true", self.svc["security_opt"])
         self.assertEqual(self.svc["cap_drop"], ["ALL"])
-        self.assertEqual(sorted(self.svc["cap_add"]), ["CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "KILL", "SETGID", "SETUID"])
+        self.assertEqual(sorted(self.svc["cap_add"]), ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID"])
         self.assertNotIn("privileged", self.svc)
 
     def test_schreibschutz_und_grenzen(self):

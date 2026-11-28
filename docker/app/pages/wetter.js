@@ -1,7 +1,8 @@
 // NuOrb (Docker): Verwaltungsseite „Wetter“. Ort einmalig über den Namen suchen, Quelle wählen, optionaler Schlüssel, Test.
 // Alle Abfragen an Wetterdienste laufen auf dem Server (/api/weather/*), nie im Browser.
 // Ausgabe nur über textContent (Server- und Nutzerwerte), Ereignisse nur über addEventListener (CSP ohne Inline).
-(function () {
+// Seit v0.7.5 ein Bereich im Admin-Panel: admin-extra.js lädt parts/wetter.html in die Ansicht und ruft dann NuPages.wetter() auf.
+(window.NuPages = window.NuPages || {}).wetter = function () {
   const $ = (id) => document.getElementById(id);
   const I = window.NuI18n;
   const EN = {
@@ -115,4 +116,4 @@
     m = M[I.lang] || M.en;
     render(s);
   }).catch(() => {});
-})();
+};

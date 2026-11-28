@@ -1,5 +1,14 @@
 #!/bin/sh
 . /opt/nuorb/bin/nuorb-env
+# NuOrb-Bereich über den Deskriptor 3 aus dem run-Skript (v0.7.5). Ohne fd 3 (z. B. Start von Hand als root): wie bisher.
+if [ -d /proc/self/fd/3 ]; then
+  D=/proc/self/fd/3
+  export NUORB_DIR=$D UI_CERT_DIR=$D/certs ADMIN_CERTS=$D/certs BRAIN_SAVED_FILE=$D/admin/brain.json ADMIN_DATA=$D/admin
+  export UI_CONFIG=$D/config/ui.json NUORB_UI_SETTINGS=$D/config/ui.json ADMIN_TOKEN_FILE=$D/config/internal.token
+  # Eigenes HOME (im Image, nur lesen): ~/.hermes/cache/piper-voices zeigt direkt auf /opt/models/voices, nicht über
+  # /opt/data (0700, Hermes). Alles andere aus dem Bereich von Hermes holt die Oberfläche über das Admin-Panel.
+  export HOME=/opt/nuorb/ui-home
+fi
 export PIPER_VOICE=/opt/models/voices/${NUORB_VOICE:-$( [ "$NUORB_LANG" = en ] && echo en_US-joe-medium || echo de_DE-thorsten-medium )}.onnx
 cd /opt/nuorb/ui || exit 1
 exec $PY -I /opt/nuorb/app/ui_main.py

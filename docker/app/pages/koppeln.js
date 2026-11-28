@@ -1,5 +1,6 @@
 // NuOrb (Docker): „Gerät koppeln“ – Einmal-Code + QR (nuorb://pair?…), Geräteliste mit Entkoppeln.
-(function () {
+// Seit v0.7.5 ein Bereich im Admin-Panel: admin-extra.js lädt parts/koppeln.html in die Ansicht und ruft dann NuPages.koppeln() auf.
+(window.NuPages = window.NuPages || {}).koppeln = function () {
   const $ = (id) => document.getElementById(id);
   const I = window.NuI18n;
   const EN = {
@@ -56,6 +57,7 @@
     $("certWarn").hidden = d.host_in_cert; $("certWarn").textContent = d.host_in_cert ? "" : m.cert(host, (d.cert_names || []).join(", "));
     clearInterval(timer);
     timer = setInterval(() => {
+      if (!document.getElementById("qr")) { clearInterval(timer); return; }   // Bereich verlassen
       const s = Math.max(0, Math.round(d.expires - Date.now() / 1000));
       $("left").textContent = s ? m.left(s) : m.expired;
       if (!s) { clearInterval(timer); $("qr").style.opacity = ".15"; }
@@ -68,4 +70,4 @@
     m = M[I.lang];
     devices();
   }).catch(() => {});
-})();
+};
