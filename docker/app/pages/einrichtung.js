@@ -1,5 +1,6 @@
 // NuOrb (Docker): Einrichtung – Name/Sprache/Stimme, Gehirn (Ollama, Claude, beides), Modell-Downloads, weiter zum Koppeln.
-(function () {
+// Seit v0.7.5 ein Bereich im Admin-Panel: admin-extra.js lädt parts/einrichtung.html in die Ansicht und ruft dann NuPages.einrichtung() auf.
+(window.NuPages = window.NuPages || {}).einrichtung = function () {
   const $ = (id) => document.getElementById(id);
   const I = window.NuI18n;
   const EN = {
@@ -37,7 +38,7 @@
     pair_go: "Zu „Gerät koppeln“",
   };
   const MSG = {
-    de: { set: "Schlüssel gesetzt: ", none: "Noch kein Schlüssel hinterlegt.", saving: "Speichere … (Hermes startet neu, ~20 s)",
+    de: { set: "Schlüssel gespeichert: ", brainNoKey: (m) => `⚠ Gehirn eingerichtet (${m}), aber der Anthropic-Schlüssel fehlt. Bitte unten eintragen.`, none: "Noch kein Schlüssel hinterlegt.", saving: "Speichere … (Hermes startet neu, ~20 s)",
           ok: "Fertig. {brand} denkt jetzt mit: ", probing: "Teste …", found: (sv, v, n) => `Verbunden: ${sv}${v ? " " + v : ""}, ${n} Modelle.`, err: "Fehler: ",
           noBrain: "⚠ Noch kein Gehirn eingerichtet. {brand} kann noch nicht antworten.", brain: (m) => `✓ Gehirn eingerichtet (${m}).`,
           load: (s) => s.total_mb ? `Lade Sprachmodelle: ${s.item || ""} ${s.done_mb || 0} / ${s.total_mb} MB` : `Verbinde für den Download der Sprachmodelle${s.item ? " (" + s.item + ")" : ""} …`, ready: "✓ Sprachmodelle bereit (Spracherkennung und Stimme).",
@@ -46,7 +47,7 @@
           fw: "Firewall am Rechner des Servers? Seinen Port für Docker freigeben (172.16.0.0/12), z. B. sudo ufw allow from 172.16.0.0/12 to any port 11434 proto tcp (Port anpassen).",
           lkeySet: "API-Key gespeichert (leer lassen = behalten).",
           langOk: "Übernommen.", dl: (v) => `Übernommen, Stimme ${v} wird geladen …`, modes: { local: "Lokal", auto: "Automatik", remote: "Claude" } },
-    en: { set: "Key set: ", none: "No key stored yet.", saving: "Saving … (Hermes restarts, ~20 s)",
+    en: { set: "Key saved: ", brainNoKey: (m) => `⚠ Brain configured (${m}), but the Anthropic key is missing. Please enter it below.`, none: "No key stored yet.", saving: "Saving … (Hermes restarts, ~20 s)",
           ok: "Done. {brand} now thinks with: ", probing: "Testing …", found: (sv, v, n) => `Connected: ${sv}${v ? " " + v : ""}, ${n} models.`, err: "Error: ",
           noBrain: "⚠ No brain configured yet. {brand} cannot answer yet.", brain: (m) => `✓ Brain configured (${m}).`,
           load: (s) => s.total_mb ? `Downloading speech models: ${s.item || ""} ${s.done_mb || 0} / ${s.total_mb} MB` : `Connecting to download the speech models${s.item ? " (" + s.item + ")" : ""} …`, ready: "✓ Speech models ready (recognition and voice).",
@@ -125,10 +126,11 @@
       $("key").value = ""; if ($("lkey").value) { $("lkey").value = ""; $("lkeyState").textContent = m.lkeySet; }
       $("msg").className = "ok"; $("msg").textContent = I.fmt(m.ok) + I.tr(d.desc);
       $("brainState").className = "ok"; $("brainState").textContent = m.brain(m.modes[mode()]);
+      api("/api/setup").then((s2) => { $("keyState").textContent = s2.anthropic_key ? m.set + s2.anthropic_key : m.none; }).catch(() => {});
     } catch (e) { $("msg").className = "err"; $("msg").textContent = m.err + I.tr(e.message); }
     $("save").disabled = false;
   });
-  $("skip").addEventListener("click", () => { sessionStorage.setItem("jl.setupSkipped", "1"); location.href = "/"; });
+  $("skip").addEventListener("click", () => { sessionStorage.setItem("jl.setupSkipped", "1"); location.hash = "uebersicht"; });
 
   function showModels(x) {
     const st = $("modelState");
@@ -149,8 +151,10 @@
     $("lang").value = s.lang; voices(s.lang, s.voice);
     $("aname").value = s.assistant_name || ""; $("aname").placeholder = s.brand || "";
     $("uname").value = s.user_name || "";
-    $("brainState").className = s.done ? "ok" : "warn";
-    $("brainState").textContent = s.done ? m.brain(m.modes[s.brain] || s.brain) : I.fmt(m.noBrain);
+    // Ohne Anthropic-Schlüssel ist ein Gehirn mit Claude (Remote oder Automatisch) nicht fertig: Warnung statt Häkchen
+    const keyMissing = s.done && s.brain !== "local" && !s.anthropic_key;
+    $("brainState").className = s.done && !keyMissing ? "ok" : "warn";
+    $("brainState").textContent = !s.done ? I.fmt(m.noBrain) : keyMissing ? m.brainNoKey(m.modes[s.brain] || s.brain) : m.brain(m.modes[s.brain] || s.brain);
     showModels(s.models || {}); pollModels();
     $("ltype").value = s.llm_type === "openai" ? "openai" : "ollama";
     $("lkeyState").textContent = s.llm_api_key_set ? m.lkeySet : "";
@@ -168,4 +172,4 @@
     refresh();
     if (s.ollama_url) probe();
   }).catch(() => { location.href = "/"; });
-})();
+};

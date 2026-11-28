@@ -1,20 +1,5 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NuOrb · Tools</title>
-<link rel="icon" href="/favicon.ico">
-<link rel="stylesheet" href="/ui/tokens.css">
-<link rel="stylesheet" href="/static/docker/docker.css">
-<link rel="stylesheet" href="/static/donate.css">
-</head>
-<body>
-<main>
-  <div class="top"><a class="back" href="/" data-t="back">← Back to admin</a><div class="lang-toggle" role="group" aria-label="Language" id="langSwitch" data-langtoggle data-noi18n></div></div>
-  <h1 data-t="title">Tools</h1>
-  <p class="lead" data-t="lead">Which tools the language model may use when you talk to {brand}.</p>
-
+<!-- NuOrb (Docker): Bereich „werkzeuge“ im Admin-Panel. Titel und Einleitung kommen aus der Navigation (admin-extra.js), die Logik aus werkzeuge.js. -->
+<div class="nu-page span-12" data-noi18n>
   <section class="panel">
     <h2 data-t="h_mode">Tools of the assistant</h2>
     <div class="choices" role="radiogroup">
@@ -53,11 +38,4 @@
     <p data-t="rule_outside">After the assistant has read outside content (web search, web page, file, image, an added MCP server), every action with an effect needs your confirmation on a card. This applies to the whole conversation.</p>
     <p data-t="rule_net">Shell, Python and browser may not reach addresses in your home network. Only the addresses you entered for the brain, MCP servers and smart home are allowed.</p>
   </section>
-</main>
-<script src="/static/i18n-en.js"></script>
-<script src="/static/docker/donate.js"></script>
-<script src="/static/docker/update-bar.js"></script>
-<script src="/static/docker/nuorb-lang.js"></script>
-<script src="/static/docker/werkzeuge.js"></script>
-</body>
-</html>
+</div>

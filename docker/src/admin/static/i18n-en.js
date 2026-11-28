@@ -732,5 +732,22 @@ window.I18N_EN = {
  "„{0}“ verliert sofort den Zugriff und muss neu gekoppelt werden.": "“{0}” loses access immediately and will need to be paired again.",
  "▶ Probehören": "▶ Preview",
  "✓ Nutzbar": "✓ Usable",
- "✗ Probleme gefunden": "✗ Problems found"
+ "✗ Probleme gefunden": "✗ Problems found",
+ "Für Remote und Automatisch braucht NUORB einen Anthropic-Schlüssel. Bitte zuerst unter „Schlüssel“ ANTHROPIC_API_KEY eintragen.": "Remote and Automatic need an Anthropic key. Please add ANTHROPIC_API_KEY under “Keys” first.",
+ "Zu den Schlüsseln": "Go to keys",
+ "Braucht einen Anthropic-Schlüssel.": "Needs an Anthropic key.",
+ "Hinweis von Hermes zum Installationsstand ausgeblendet: im Docker-Image ist alles fertig gebaut, er hat hier keine Bedeutung.": "Hermes notice about the install state hidden: everything in the Docker image is already built, so it does not matter here.",
+ "Kein Ausweich-Modell eingerichtet. Im Modus Lokal ist das so gewollt.": "No fallback model set up. In Local mode this is intended.",
+ "Im Modus Remote antwortet Claude direkt. Ein Ausweich-Modell wird nicht gebraucht.": "In Remote mode Claude answers directly. No fallback model is needed.",
+ "Im Modus Automatisch fehlt das Ausweich-Modell. Den Gehirn-Modus bitte neu übernehmen.": "In Automatic mode the fallback model is missing. Please apply the brain mode again.",
+ "Kein Anthropic-Schlüssel gesetzt. Bitte unter „Schlüssel“ ANTHROPIC_API_KEY eintragen.": "No Anthropic key set. Please add ANTHROPIC_API_KEY under “Keys”.",
+ "Für Remote und Automatisch braucht NUORB einen Anthropic-Schlüssel. Bitte zuerst unten eintragen.": "Remote and Automatic need an Anthropic key. Please enter it below first.",
+ "Zum Schlüsselfeld": "Go to the key field",
+ "Anthropic-Schlüssel ersetzen": "Replace Anthropic key",
+ "Anthropic-Schlüssel eintragen": "Enter Anthropic key",
+ "Löschen …": "Delete …",
+ "Von console.anthropic.com. Wird nie angezeigt, nur ob er gesetzt ist. Danach „Live prüfen“.": "From console.anthropic.com. Never shown, only whether it is set. Then use “Live check”.",
+ "Das sieht nicht wie ein Anthropic-Schlüssel aus (sk-ant-…).": "That does not look like an Anthropic key (sk-ant-…).",
+ "{0} setzen": "Set {0}",
+ "{0} entfernen": "Remove {0}"
 };

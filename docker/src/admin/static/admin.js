@@ -53,7 +53,7 @@ const ICONS = {
   bulb: '<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-4 10.5c.8.8 1 1.5 1 2.5h6c0-1 .2-1.7 1-2.5A6 6 0 0 0 12 3z"/>',
   backup: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
 };
-const ico = (n) => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ""}</svg>`;
+const ico = (n) => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || (window.NUORB_EXTRA_ICONS || {})[n] || ""}</svg>`;
 
 /* ------------------------------------------------------------ Aenderungsvorschau */
 function diffHTML(diff) {
@@ -146,19 +146,38 @@ const VIEWS = [
   { id: "sicherungen", group: "System", label: "Sicherungen", icon: "backup", title: "Sicherungen & Konto", lead: "Jede Änderung legt eine Sicherung an. Hier rückgängig machen, exportieren und das Passwort ändern.", render: viewBackups },
 ];
 
+// Erweiterungspunkt für Fassungen mit zusätzlichen Bereichen (z. B. das Docker-Image, admin-extra.js):
+//   window.NUORB_EXTRA_VIEWS = [{ id, group, label, icon, title, lead, render, after }]  eingefügt hinter der Ansicht „after“
+//   window.NUORB_EXTRA_VIEWS = [{ id, group, label, icon, goto, after }]                 Verweis auf eine andere Ansicht
+//   window.NUORB_HIDE_VIEWS = ["handy", …]                                                 eingebaute Ansichten ausblenden
+// Ohne diese Angaben bleibt alles wie bisher.
+function allViews() {
+  const hide = new Set(window.NUORB_HIDE_VIEWS || []);
+  const out = VIEWS.filter((v) => !hide.has(v.id));
+  for (const x of window.NUORB_EXTRA_VIEWS || []) {
+    const i = out.findIndex((v) => v.id === x.after);
+    if (i >= 0) out.splice(i + 1, 0, x); else out.push(x);
+  }
+  return out;
+}
 function buildNav() {
   let html = "", g = "";
-  for (const v of VIEWS) {
+  for (const v of allViews()) {
     if (v.group !== g) { g = v.group; html += `<div class="nav-group">${esc(g)}</div>`; }
-    html += `<button type="button" data-view="${v.id}">${ico(v.icon)}<span>${esc(v.label)}</span></button>`;
+    html += v.goto ? `<button type="button" class="nav-alias" data-goto="${esc(v.goto)}">${ico(v.icon)}<span>${esc(v.label)}</span></button>`
+                   : `<button type="button" data-view="${v.id}">${ico(v.icon)}<span>${esc(v.label)}</span></button>`;
   }
   setHTML($("#nav"), html);
-  $$("#nav button").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.view; }));
+  $$("#nav button").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.view || b.dataset.goto; }));
 }
+// Nach dem Registrieren zusätzlicher Ansichten: Navigation neu, die offene Ansicht nur neu zeigen, wenn schon eine offen ist
+// (sonst startete hier die Übersicht und überschriebe später die Ansicht, die start() gerade lädt).
+window.NuAdmin = { rebuildNav: () => { if ($("#nav").children.length) { buildNav(); if (current) show(current); } }, current: () => current };
 let rendering = false;
 // quiet = Hintergrund-Aktualisierung derselben Ansicht: kein „Lade …“, alte Ansicht bleibt bei Fehlern stehen.
 async function show(id, quiet = false) {
-  const v = VIEWS.find((x) => x.id === id) || VIEWS[0];
+  const views = allViews().filter((x) => !x.goto);
+  const v = views.find((x) => x.id === id) || views[0];
   if (quiet) {
     if (v.id !== current || rendering || !$("#modal").hidden) return;
     rendering = true; clearInterval(refreshTimer);
@@ -254,17 +273,22 @@ async function viewModel(view) {
   setHTML(view, `
     <div class="panel span-12"><div class="panel-head"><h3>Gehirn-Modus</h3><span class="tag cyan">aktiv: ${esc(br.label)} · ${esc(br.models[br.active_model]?.name || br.active_model || "")}${br.mode === "auto" ? " (Ausweich: " + esc(br.models[br.fallback_model]?.name || "") + ")" : ""}</span></div>
       <div class="choices">${modes.map(([v, t, h]) => `<label class="choice"><input type="radio" name="bmode" value="${v}" ${br.mode === v ? "checked" : ""}>
-        <span class="c-title">${t}${br.mode === v ? ' <span class="tag cyan">aktiv</span>' : ""}</span><span class="c-sub">${h}</span></label>`).join("")}</div>
+        <span class="c-title">${t}${br.mode === v ? ' <span class="tag cyan">aktiv</span>' : ""}</span><span class="c-sub">${h}</span>${v !== "local" && !br.anthropic_key ? `<span class="c-sub muted">${esc(T("Braucht einen Anthropic-Schlüssel."))}</span>` : ""}</label>`).join("")}</div>
       <div id="pickRemote"><h3 class="mt">Remote-Hauptmodell <span class="muted small">(antwortet bei Remote auf alles)</span></h3>
         <div class="choices">${claudeCards("bremote", br.remote_model)}</div></div>
       <div id="pickFallback"><h3 class="mt">Ausweich-Modell <span class="muted small">(bei Automatisch, wenn der PC nicht antwortet)</span></h3>
         <div class="choices">${claudeCards("bfallback", br.fallback_model)}</div></div>
+      <div class="note danger mt" id="keyNeeded" hidden role="status">Für Remote und Automatisch braucht NUORB einen Anthropic-Schlüssel. Bitte zuerst unten eintragen. <button class="btn ghost small" type="button" id="keyGo">Zum Schlüsselfeld</button></div>
       <div class="note warn mt" id="privacyNote">Datenschutz: Bei Remote und beim Ausweichen auf Claude gehen die Gesprächstexte an Anthropic (USA). Audio, Spracherkennung und Sprachausgabe bleiben lokal.</div>
       <p class="hint small mt">Umschalten wirkt ab der nächsten Frage, ohne Neustart und ohne PC-Last. Auch am Smartphone umschaltbar (Einstellungen oder Sprachbefehl).</p>
-      <div class="inline mt"><span class="muted small">Anthropic-Schlüssel: <b>${esc(br.anthropic_key || "nicht gesetzt")}</b></span><span class="grow"></span>
+      <div class="inline mt"><span class="muted small">Anthropic-Schlüssel: ${br.anthropic_key ? `<b>${esc(br.anthropic_key)}</b>` : `<button type="button" class="linkbtn" id="akeyFocus">nicht gesetzt</button>`}</span><span class="grow"></span>
         <button class="btn ghost small" id="fbCheck">Prüfen</button><button class="btn ghost small" id="fbLive" title="Eine Mini-Anfrage an Claude">Live prüfen (&lt; 0,1 Cent)</button>
         <button class="btn primary" id="brainSave">Übernehmen …</button></div>
-      <pre class="out mt" id="fbOut" hidden></pre></div>
+      <pre class="out mt" id="fbOut" hidden></pre>
+      <label class="field mt" for="akey"><span>${br.anthropic_key ? "Anthropic-Schlüssel ersetzen" : "Anthropic-Schlüssel eintragen"}</span>
+        <span class="inline"><input id="akey" class="mono grow" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-…">
+          <button class="btn ghost" type="button" id="akeySave">Speichern …</button>${br.anthropic_key ? '<button class="btn ghost" type="button" id="akeyDel">Löschen …</button>' : ""}</span>
+        <small>Von console.anthropic.com. Wird nie angezeigt, nur ob er gesetzt ist. Danach „Live prüfen“.</small><small class="danger-text" id="akeyMsg" role="alert"></small></label></div>
     <div class="panel span-7"><h3>Lokales Modell</h3>
       ${br.mode === "remote" ? `<div class="note">Im Modus Remote ruht das lokale Modell. Diese Auswahl gilt wieder, sobald du auf Lokal oder Automatisch stellst.</div><br>` : ""}
       <label class="field"><span>Server-Typ</span><select id="lType">
@@ -287,7 +311,24 @@ async function viewModel(view) {
     <div class="panel span-5"><h3>Projekt-Claude</h3>
       <p class="hint">Claude Code für Programmier-Aufträge („NUORB, frag Claude …“). Kosten fallen nur bei Nutzung an.</p>
       ${br.projekt ? `<div class="choices one">${claudeCards("pclaude", br.projekt)}</div><br><button class="btn primary" id="pcSave">Übernehmen …</button>` : `<div class="note">Projekt-Claude ist nicht eingerichtet.</div>`}</div>`);
-  const upd = () => { const md = $("input[name=bmode]:checked", view)?.value; $("#pickRemote").hidden = md !== "remote"; $("#pickFallback").hidden = md !== "auto"; $("#privacyNote").hidden = md === "local"; };
+  const upd = () => {
+    const md = $("input[name=bmode]:checked", view)?.value;
+    $("#pickRemote").hidden = md !== "remote"; $("#pickFallback").hidden = md !== "auto"; $("#privacyNote").hidden = md === "local";
+    // Ohne Schlüssel würde „Übernehmen“ abgelehnt: das vorher sagen statt nur kurz per Meldung
+    const noKey = md !== "local" && !br.anthropic_key;
+    $("#keyNeeded").hidden = !noKey; $("#brainSave").disabled = noKey;
+  };
+  // Anthropic-Schlüssel direkt hier: gleiche Prüfung wie in der Einrichtung, Speichern über Vorschau und Sicherung
+  const akeyFocus = () => { const i = $("#akey"); i.scrollIntoView({ block: "center" }); i.focus(); };
+  $("#keyGo").onclick = akeyFocus;
+  if ($("#akeyFocus")) $("#akeyFocus").onclick = akeyFocus;
+  $("#akeySave").onclick = () => {
+    const v = $("#akey").value.trim();
+    if (!/^sk-ant-[A-Za-z0-9_-]{20,300}$/.test(v)) { $("#akeyMsg").textContent = T("Das sieht nicht wie ein Anthropic-Schlüssel aus (sk-ant-…)."); $("#akey").focus(); return; }
+    $("#akeyMsg").textContent = "";
+    change(() => api("/api/env/save", { method: "POST", body: { name: "ANTHROPIC_API_KEY", value: v } }), () => show("modell"));
+  };
+  if ($("#akeyDel")) $("#akeyDel").onclick = () => change(() => api("/api/env/save", { method: "POST", body: { name: "ANTHROPIC_API_KEY", remove: true } }), () => show("modell"));
   $$("input[name=bmode]", view).forEach((r) => r.onchange = upd); upd();
   $("#brainSave").onclick = () => change(() => api("/api/brain/save", { method: "POST", body: { mode: $("input[name=bmode]:checked", view).value, remote_model: $("input[name=bremote]:checked", view)?.value, fallback_model: $("input[name=bfallback]:checked", view)?.value } }), () => { show("modell"); pollStatus(); });
   const lt = () => $("#lType").value;
@@ -326,7 +367,7 @@ async function viewModel(view) {
   });
   $("#saveModel").onclick = () => change(() => api("/api/models/save", { method: "POST", body: { llm_type: lt(), url: $("#oUrl").value, api_key: $("#lKey").value, api_key_clear: !!($("#lKeyClr") && $("#lKeyClr").checked), ...(br.mode === "remote" ? {} : { default: $("#mDefault").value }), context_length: $("#mCtx").value ? +$("#mCtx").value : null, reasoning: $("#mReason").value } }), () => show("modell"));
   if ($("#pcSave")) $("#pcSave").onclick = () => change(() => api("/api/brain/projekt", { method: "POST", body: { model: $("input[name=pclaude]:checked", view).value } }), () => show("modell"));
-  const check = (live) => (e) => busy(e.target, async () => { const o = $("#fbOut"); o.hidden = false; o.textContent = T("Prüfe …"); const r = await api("/api/models/check", { method: "POST", body: { live } }); o.textContent = (r.ok ? T("✓ Nutzbar") : T("✗ Probleme gefunden")) + "\n\n" + r.output; });
+  const check = (live) => (e) => busy(e.target, async () => { const o = $("#fbOut"); o.hidden = false; o.textContent = T("Prüfe …"); const r = await api("/api/models/check", { method: "POST", body: { live } }); o.textContent = (r.ok ? T("✓ Nutzbar") : T("✗ Probleme gefunden")) + (r.notes || []).map((n) => "\nℹ " + T(n)).join("") + "\n\n" + r.output; });
   $("#fbCheck").onclick = check(false); $("#fbLive").onclick = check(true);
 }
 

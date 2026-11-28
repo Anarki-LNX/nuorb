@@ -14,7 +14,8 @@ COPY app/ /f/opt/nuorb/app/
 COPY rootfs/ /f/
 COPY licenses/ /f/usr/share/doc/nuorb/
 COPY patches/ /f/usr/share/doc/nuorb/patches/
-RUN mkdir -p /f/opt/nuorb/home/.config /f/opt/models
+RUN mkdir -p /f/opt/nuorb/home/.config /f/opt/models \
+ && mkdir -p /f/opt/nuorb/ui-home/.hermes/cache && ln -s /opt/models/voices /f/opt/nuorb/ui-home/.hermes/cache/piper-voices
 
 FROM ${HERMES_IMAGE}
 

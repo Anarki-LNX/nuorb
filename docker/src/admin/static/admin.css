@@ -265,3 +265,8 @@ input[type=range] { width: 100%; accent-color: var(--cyan); }
 .ver-bar .ver-note { flex-basis: 100%; color: #ffb547; }
 
 .ver-cmd code { word-break: break-all; }
+/* Text, der wie ein Link wirkt, aber eine Aktion ist (z. B. „nicht gesetzt“ springt zum Schlüsselfeld) */
+.linkbtn { padding: 0; border: 0; background: none; color: var(--cyan-soft); font: inherit; text-decoration: underline; cursor: pointer; }
+.linkbtn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; border-radius: 4px; }
+.danger-text { color: var(--red); }
+.danger-text:empty { display: none; }

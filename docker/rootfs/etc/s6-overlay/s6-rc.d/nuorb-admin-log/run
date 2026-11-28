@@ -1,2 +1,5 @@
 #!/bin/sh
-exec setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=+dac_read_search --ambient-caps=+dac_read_search s6-log -b -- n5 s2000000 T /opt/data/nuorb/logs/admin 1
+# v0.7.5: ohne Fähigkeit. Der Arbeitsordner wird noch als root gesetzt, s6-log schreibt dann relativ (.) in den Log-Ordner,
+# ohne /opt/data (0700, Hermes) durchlaufen zu müssen. Bei jedem Neustart neu.
+cd /opt/data/nuorb/logs/admin || exit 1
+exec setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=-all s6-log -b -- n5 s2000000 T .

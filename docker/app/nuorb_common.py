@@ -25,7 +25,8 @@ from pathlib import Path
 
 # ------------------------------------------------------------------ Pfade
 DATA = Path(os.environ.get("HERMES_HOME", "/opt/data"))          # Hermes-Daten (Volume)
-J = DATA / "nuorb"                                              # alles von NuOrb-Server
+# alles von NuOrb-Server. Die Oberfläche (v0.7.5) erreicht den Bereich nur über einen Deskriptor: NUORB_DIR=/proc/self/fd/3
+J = Path(os.environ["NUORB_DIR"]) if os.environ.get("NUORB_DIR", "").startswith("/proc/self/fd/") else DATA / "nuorb"
 CONF = J / "config"                                              # ui.json, internal.token, devices.json, pairing.json
 CERTS = J / "certs"
 MODELS = Path(os.environ.get("NUORB_MODELS", "/opt/models"))    # Stimmen + STT-Modelle (Volume)

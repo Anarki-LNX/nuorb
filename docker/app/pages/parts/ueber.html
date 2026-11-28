@@ -1,18 +1,5 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NuOrb · About</title>
-<link rel="icon" href="/favicon.ico">
-<link rel="stylesheet" href="/ui/tokens.css">
-<link rel="stylesheet" href="/static/docker/docker.css">
-<link rel="stylesheet" href="/static/donate.css">
-</head>
-<body>
-<main>
-  <div class="top"><a class="back" href="/" data-t="back">← Back to admin</a><div class="lang-toggle" role="group" aria-label="Language" id="langSwitch" data-langtoggle data-noi18n></div></div>
-  <h1 data-t="title">About</h1>
+<!-- NuOrb (Docker): Bereich „ueber“ im Admin-Panel. Titel und Einleitung kommen aus der Navigation (admin-extra.js), die Logik aus ueber.js. -->
+<div class="nu-page span-12" data-noi18n>
   <p class="lead" id="server"></p>
 
   <section class="panel" id="pModels">
@@ -45,11 +32,4 @@
     <p id="updHelper"></p>
     <p class="muted" id="updMsg"></p>
   </section>
-</main>
-<script src="/static/i18n-en.js"></script>
-<script src="/static/docker/donate.js"></script>
-<script src="/static/docker/update-bar.js"></script>
-<script src="/static/docker/nuorb-lang.js"></script>
-<script src="/static/docker/ueber.js"></script>
-</body>
-</html>
+</div>

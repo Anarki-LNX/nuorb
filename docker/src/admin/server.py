@@ -1519,6 +1519,34 @@ async def ollama_test(request: Request):
             "sizes": r["sizes"], "warn": warn}
 
 
+# Bekannte Zeilen von `hermes fallback check`, die ohne Erklärung wie ein Fehler wirken. Sie werden durch einen
+# verständlichen Hinweis ersetzt (Text deutsch, die Oberfläche übersetzt). Alles andere bleibt unverändert stehen.
+CHECK_PNPM = re.compile(r"^[ \t]*⚠?[ \t]*install out of sync \(pnpm[^)\n]*\)[^\n]*docker-managed install[^\n]*\n?", re.M)
+CHECK_NO_FALLBACK = re.compile(r"^[ \t]*No fallback providers configured\.[^\n]*\n?", re.M)
+CHECK_NO_KEY = re.compile(r"^[ \t]*No Anthropic credentials found\.[^\n]*\n?", re.M)
+
+
+def explain_check(out: str, mode: str) -> tuple[str, list[str]]:
+    """Ausgabe von `hermes fallback check` für das Panel: bekannte Hinweise ohne Bedeutung entfernen bzw. erklären."""
+    notes: list[str] = []
+    if CHECK_PNPM.search(out):
+        out = CHECK_PNPM.sub("", out)
+        notes.append("Hinweis von Hermes zum Installationsstand ausgeblendet: im Docker-Image ist alles fertig gebaut, er hat hier keine Bedeutung.")
+    if CHECK_NO_FALLBACK.search(out):
+        if mode == "local":
+            out = CHECK_NO_FALLBACK.sub("", out)
+            notes.append("Kein Ausweich-Modell eingerichtet. Im Modus Lokal ist das so gewollt.")
+        elif mode == "remote":
+            out = CHECK_NO_FALLBACK.sub("", out)
+            notes.append("Im Modus Remote antwortet Claude direkt. Ein Ausweich-Modell wird nicht gebraucht.")
+        else:
+            notes.append("Im Modus Automatisch fehlt das Ausweich-Modell. Den Gehirn-Modus bitte neu übernehmen.")
+    if CHECK_NO_KEY.search(out):
+        out = CHECK_NO_KEY.sub("", out)
+        notes.append("Kein Anthropic-Schlüssel gesetzt. Bitte unter „Schlüssel“ ANTHROPIC_API_KEY eintragen.")
+    return out.strip("\n"), notes
+
+
 @app.post("/api/models/check")
 async def models_check(request: Request):
     d = await body(request)
@@ -1526,7 +1554,12 @@ async def models_check(request: Request):
     if live:
         audit(who(request), "Live-Prüfung Claude (< 0,1 Cent)")
     code, out = await run_hermes("fallback", "check", *(["--live"] if live else []), timeout=120)
-    return {"ok": code == 0, "output": out}
+    try:
+        mode = brain_state()["mode"]
+    except Exception:   # Prüfausgabe trotzdem zeigen
+        mode = ""
+    out, notes = explain_check(out, mode)
+    return {"ok": code == 0, "output": out, "notes": notes}
 
 
 @app.post("/api/models/unload")
@@ -2548,6 +2581,9 @@ async def env_save(request: Request):
     value = str(d.get("value", ""))
     if not remove and (not value or "\n" in value or len(value) > 4096):
         raise HTTPException(400, "Wert fehlt oder ist ungültig.")
+    value = value.strip() if name == "ANTHROPIC_API_KEY" else value
+    if name == "ANTHROPIC_API_KEY" and not remove and not re.fullmatch(r"sk-ant-[A-Za-z0-9_\-]{20,300}", value):
+        raise HTTPException(400, "Das sieht nicht wie ein Anthropic-Schlüssel aus (sk-ant-…).")
     lines, found = [], False
     for n, _v, raw in read_env():
         if n == name:

@@ -1,5 +1,6 @@
 // NuOrb (Docker): „Über“ – Version, Sprachmodelle mit Lizenz und Namensnennung (Parakeet CC-BY-4.0, Stimmen CC0).
-(function () {
+// Seit v0.7.5 ein Bereich im Admin-Panel: admin-extra.js lädt parts/ueber.html in die Ansicht und ruft dann NuPages.ueber() auf.
+(window.NuPages = window.NuPages || {}).ueber = function () {
   const $ = (id) => document.getElementById(id);
   const I = window.NuI18n;
   const EN = {
@@ -81,4 +82,4 @@
       });
     }).catch(() => { $("pUpdate").hidden = true; });
   }).catch(() => {});
-})();
+};

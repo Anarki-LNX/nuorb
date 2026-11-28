@@ -134,10 +134,10 @@ def main() -> int:
         ohne.cookies = dict(adm.cookies)   # angemeldet, aber ohne X-NuOrb
         st, _ = ohne.req("POST", "/api/weather/search", {"query": "Teststadt"})
         check("Verwaltung: POST ohne X-NuOrb abgelehnt (CSRF)", st == 403, str(st))
-        st, html = adm.req("GET", "/static/docker/wetter.html")
+        st, html = adm.req("GET", "/static/docker/parts/wetter.html")
         st2, js = adm.req("GET", "/static/docker/admin-extra.js")
-        check("Verwaltung: Seite Wetter ausgeliefert und verlinkt", st == 200 and b"wetter.js" in html and st2 == 200
-              and b"wetter.html" in js)
+        check("Verwaltung: Bereich Wetter ausgeliefert und in der Navigation", st == 200 and b'id="query"' in html and st2 == 200
+              and b'page("wetter")' in js)
         st, d = adm.req("POST", "/api/weather/search", {"query": "Teststadt"})
         hits = d.get("results") or []
         check("Verwaltung: Ortssuche über den Server", st == 200 and hits and hits[0].get("name") == "Teststadt", str(d)[:90])

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse
 
@@ -195,7 +195,7 @@ def setup_state() -> dict:
             or jc.env("NUORB_INIT_OLLAMA_URL").removesuffix("/v1") or _bundled_ollama(),
             "ollama_model": (model.get("default") if str(model.get("provider", "")).startswith("custom:") else "")
             or jc.env("NUORB_INIT_OLLAMA_MODEL"),
-            "anthropic_key": adm.mask(adm.env_value("ANTHROPIC_API_KEY")),
+            "anthropic_key": _key_hint(adm.env_value("ANTHROPIC_API_KEY")),
             "brain": adm.brain_state()["mode"], "claude_models": adm.CLAUDE_MODELS,
             "remote_model": adm.brain_state()["remote_model"],
             "voice": jc.voice_name(), "voice_choices": jc.VOICE_CHOICES,
@@ -322,6 +322,14 @@ def _normalize_ollama(raw: str) -> tuple[str, str]:
     if not re.fullmatch(r"https?://[A-Za-z0-9.\-\[\]:]{1,200}(:\d{1,5})?", url):
         raise HTTPException(400, jc.tr("Ungültige Adresse (z. B. http://192.0.2.30:11434).", "Invalid address (e.g. http://192.0.2.30:11434)."))
     return url, ""
+
+
+def _key_hint(v: str) -> str:
+    """Gespeicherter Anthropic-Schlüssel für die Anzeige: Anfang und letzte vier Zeichen, nie mehr."""
+    v = (v or "").strip()
+    if not v:
+        return ""
+    return f"sk-ant-…{v[-4:]}" if v.startswith("sk-ant-") and len(v) >= 20 else adm.mask(v)
 
 
 def _env_set(name: str, value: str | None) -> None:
@@ -531,6 +539,41 @@ async def internal_assistant(request: Request):
     return assistant_update(d, f"internal:{src}")
 
 
+def memory_notes(limit: int = 4) -> list[str]:
+    """Gedächtnis-Notizen für das Widget der Oberfläche (wie nuorb-ui _memory_notes, hier mit den Rechten des Panels)."""
+    notes: list[str] = []
+    for name in ("MEMORY.md", "USER.md"):
+        p = jc.DATA / "memories" / name
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for chunk in re.split(r"\n?§\n?|\n{2,}", text):
+            s = re.sub(r"\s+", " ", chunk).strip(" -*#")
+            if 8 <= len(s):
+                notes.append(s[:140])
+    return notes[-limit:][::-1]
+
+
+async def internal_ui_context(request: Request):
+    """Was die Oberfläche aus dem Bereich von Hermes braucht (ab v0.7.5 liest sie dort selbst nichts mehr):
+    Anbieter des lokalen Gehirns aus config.yaml, ob Smart Home an ist, die nötigen Schlüssel aus .env und die
+    Gedächtnis-Notizen. Nur mit dem vollen internen Token (Middleware des Panels: /internal/)."""
+    try:
+        cfg = adm.to_plain(adm.yaml_rt.load(adm.read_text(adm.FILES["config"][0])) or {})
+    except Exception:   # Oberfläche behält dann ihren letzten Stand
+        raise HTTPException(503, "config.yaml nicht lesbar") from None
+    provs = {k: v for k, v in (cfg.get("providers") or {}).items() if isinstance(v, dict)}
+    keys = {"API_SERVER_KEY": adm.env_value("API_SERVER_KEY")}
+    for p in provs.values():
+        ke = p.get("key_env")
+        if isinstance(ke, str) and re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", ke.strip()):
+            keys[ke.strip()] = adm.env_value(ke.strip())
+    sh = (cfg.get("mcp_servers") or {}).get("smarthome")
+    return {"config": {"providers": provs, "mcp_servers": {"smarthome": {"enabled": isinstance(sh, dict) and sh.get("enabled") is True}}},
+            "env": keys, "notes": memory_notes()}
+
+
 async def api_assistant(request: Request):
     if request.method == "GET":
         return assistant_state()
@@ -650,11 +693,28 @@ async def update_api(request: Request):
 
 
 # ------------------------------------------------------------------ Seiten und Zusatz-Skript
+# Bis v0.7.4 eigene Seiten, seit v0.7.5 Bereiche im Admin-Panel: alte Adressen (Lesezeichen, Doku) leiten dorthin um.
+OLD_PAGES = {"einrichtung.html": "einrichtung", "koppeln.html": "koppeln", "wetter.html": "wetter",
+             "werkzeuge.html": "werkzeuge", "ueber.html": "ueber"}
+
+
 async def docker_page(request: Request):
     name = request.path_params["name"]
-    if not re.fullmatch(r"[a-z\-]+\.(html|js|css)", name) or not (PAGES / name).is_file():
+    if name in OLD_PAGES:
+        return RedirectResponse("/#" + OLD_PAGES[name], status_code=308)
+    if not re.fullmatch(r"[a-z\-]+\.(js|css)", name) or not (PAGES / name).is_file():
         raise HTTPException(404)
     return FileResponse(PAGES / name, headers={"Cache-Control": "no-cache"})
+
+
+async def docker_part(request: Request):
+    """Inhalt eines Bereichs (Fragment ohne Kopf), eingesetzt von admin-extra.js. Nur nach Anmeldung."""
+    if adm.session_of(request) is None:
+        raise HTTPException(401)
+    name = request.path_params["name"]
+    if name not in set(OLD_PAGES.values()) or not (PAGES / "parts" / f"{name}.html").is_file():
+        raise HTTPException(404)
+    return FileResponse(PAGES / "parts" / f"{name}.html", media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"})
 
 
 async def index_plus(request: Request):
@@ -669,6 +729,7 @@ NEW = [
     APIRoute("/api/tts-test", tts_test, methods=["POST"]),
     APIRoute("/api/setup", setup_get, methods=["GET"]),
     APIRoute("/internal/assistant", internal_assistant, methods=["GET", "POST"]),
+    APIRoute("/internal/ui-context", internal_ui_context, methods=["GET"]),
     APIRoute("/api/assistant", api_assistant, methods=["GET", "POST"]),
     APIRoute("/api/setup/ollama", setup_ollama_probe, methods=["POST"]),
     APIRoute("/api/setup/apply", setup_apply, methods=["POST"]),
@@ -682,6 +743,7 @@ NEW = [
     APIRoute("/api/update", update_api, methods=["GET", "POST"]),
     APIRoute("/api/tools", tools_api, methods=["GET", "POST"]),
     APIRoute("/api/tools/rules", tools_rules, methods=["POST"]),
+    APIRoute("/static/docker/parts/{name}.html", docker_part, methods=["GET"]),
     APIRoute("/static/docker/{name}", docker_page, methods=["GET"]),
     APIRoute("/", index_plus, methods=["GET"]),
 ]

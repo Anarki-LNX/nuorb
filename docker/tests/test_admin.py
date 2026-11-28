@@ -357,5 +357,60 @@ class ZwischendateiVorDemUmbenennen(unittest.TestCase):
 
 
 
+class AnthropicSchluessel(unittest.TestCase):
+    """v0.7.5: Schlüssel direkt auf „Modell & Fallback“ über /api/env/save, mit derselben Prüfung wie die Einrichtung."""
+
+    def test_falscher_schluessel_abgelehnt(self):
+        r = angemeldet("192.168.1.90").post("/api/env/save", json={"name": "ANTHROPIC_API_KEY", "value": "abc123"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("sk-ant", r.json()["detail"])
+
+    def test_richtiger_schluessel_als_vorschau(self):
+        r = angemeldet("192.168.1.91").post("/api/env/save", json={"name": "ANTHROPIC_API_KEY", "value": " sk-ant-" + "a" * 40 + " "})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("ANTHROPIC_API_KEY", r.json()["desc"])
+
+    def test_andere_variablen_ohne_schluesselpruefung(self):
+        r = angemeldet("192.168.1.92").post("/api/env/save", json={"name": "OPENAI_API_KEY", "value": "abc123"})
+        self.assertEqual(r.status_code, 200, r.text)
+
+
+class PruefausgabeModell(unittest.TestCase):
+    """v0.7.5: bekannte Zeilen von `hermes fallback check` werden erklärt, echte Ergebnisse bleiben stehen."""
+    PNPM = "⚠ install out of sync (pnpm: not installed or outdated) \u2014 this docker-managed install must rebuild the artifact to fix\n"
+    NOFB = "\n  No fallback providers configured. Add one with: hermes fallback add\n"
+    TABLE = ("\n  #  Provider / model   Config  Auth    Live\n  1  anthropic / claude-haiku-5-5   ok   FAIL   \u2014\n"
+             "     No Anthropic credentials found. Run 'hermes auth add anthropic' to sign in, or set ANTHROPIC_API_KEY.\n"
+             "\n  Static check only (no inference request sent).\n")
+
+    def test_lokal_ohne_ausweich_ist_gewollt(self):
+        out, notes = adm.explain_check(self.PNPM + self.NOFB, "local")
+        self.assertEqual(out, "")
+        self.assertEqual(len(notes), 2)
+        self.assertIn("Docker-Image", notes[0])
+        self.assertIn("Modus Lokal", notes[1])
+
+    def test_automatisch_ohne_ausweich_bleibt_ein_hinweis(self):
+        out, notes = adm.explain_check(self.NOFB, "auto")
+        self.assertIn("No fallback providers configured", out)
+        self.assertIn("Modus Automatisch", notes[0])
+
+    def test_fehlender_schluessel_erklaert_tabelle_bleibt(self):
+        out, notes = adm.explain_check(self.PNPM + self.TABLE, "auto")
+        self.assertIn("anthropic / claude-haiku-5-5", out)
+        self.assertIn("FAIL", out)
+        self.assertNotIn("No Anthropic credentials", out)
+        self.assertNotIn("pnpm", out)
+        self.assertTrue(any("ANTHROPIC_API_KEY" in n for n in notes))
+
+    def test_unbekannte_zeilen_unveraendert(self):
+        raw = "Error: something real broke\n  1  ollama / x   FAIL\n"
+        self.assertEqual(adm.explain_check(raw, "local"), (raw.strip("\n"), []))
+
+    def test_pnpm_ausserhalb_von_docker_bleibt(self):
+        raw = "⚠ install out of sync (pnpm: not installed or outdated), run hermes update to fix"
+        self.assertEqual(adm.explain_check(raw, "local")[0], raw)
+
+
 if __name__ == "__main__":
     unittest.main()
