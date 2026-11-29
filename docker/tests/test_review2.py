@@ -18,7 +18,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import tempfile
 import unittest
@@ -513,3 +512,9 @@ def tearDownModule():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def setUpModule():
+    """CI (setup-python) setzt LD_LIBRARY_PATH; im Container gibt es kein LD_*, der Guard meldet es zu Recht."""
+    for k in [k for k in os.environ if k.startswith("LD_")]:
+        del os.environ[k]

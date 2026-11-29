@@ -678,3 +678,9 @@ class ProfileUndStartaufruf(unittest.TestCase):
         self.assertEqual(p[:3], ["/opt/nuorb/guard", "/opt/hermes/bin", "/opt/hermes/.venv/bin"])
         self.assertEqual(p[-1], "/opt/data/.local/bin")
         self.assertLess(p.index("/usr/bin"), p.index("/opt/data/.local/bin"))
+
+
+def setUpModule():
+    """CI (setup-python) setzt LD_LIBRARY_PATH; im Container gibt es kein LD_*, der Guard meldet es zu Recht."""
+    for k in [k for k in os.environ if k.startswith("LD_")]:
+        del os.environ[k]

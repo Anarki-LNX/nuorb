@@ -139,7 +139,7 @@ class NeuePfade(unittest.TestCase):
     Ort; /opt/data/nuorb darf nur noch als Rückfall in derselben Zeile (ältere Images) oder in Kommentaren stehen."""
 
     def test_kein_alter_pfad_ohne_neuen(self):
-        dateien = [DOCKER / "install.sh", DOCKER / "nuorb-update-run", *sorted((DOCKER / "tools").glob("*.sh")),
+        dateien = [next(p for p in (DOCKER / "install.sh", DOCKER.parent / "install.sh") if p.is_file()), DOCKER / "nuorb-update-run", *sorted((DOCKER / "tools").glob("*.sh")),
                    *sorted((DOCKER / "tools").glob("*.py")), *sorted(APP.glob("*.py"))]
         alt = []
         for p in dateien:

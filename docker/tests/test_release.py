@@ -338,7 +338,7 @@ class ImageDigest(unittest.TestCase):
         self.assertIn("has no digest", r.stderr)
 
     def test_compose_haengt_den_digest_an(self):
-        zeile = next(z for z in (INSTALL.parent / "compose.yaml").read_text().splitlines() if "anarki-lnx/nuorb" in z and "image:" in z)
+        zeile = next(z for z in (DOCKER / "compose.yaml").read_text().splitlines() if "anarki-lnx/nuorb" in z and "image:" in z)
         self.assertEqual(zeile.strip(), "image: ghcr.io/anarki-lnx/nuorb:${NUORB_VERSION:-latest}${NUORB_IMAGE_DIGEST:-}")
         text = INSTALL.read_text()
         start = text[text.index("start() {"):]
@@ -900,7 +900,7 @@ class ZweiteInstanz(unittest.TestCase):
     def test_override_benennt_state_um(self):
         d = Path(temp_ordner("zweite"))
         skript = (f'set --; NUORB_LIB_ONLY=1; . "{INSTALL}"; DIR="{d}"; NAME=nuorb2; VOL_PREFIX=nuorb2; '
-                  f'SOURCE="{INSTALL.parent}"; fetch_files')
+                  f'SOURCE="{DOCKER}"; fetch_files')
         r = subprocess.run(["bash", "-c", skript], env={**os.environ, "HOME": str(d), "LANG": "C.UTF-8"},
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -909,5 +909,5 @@ class ZweiteInstanz(unittest.TestCase):
             self.assertIn(f"  {v}:\n    name: nuorb2_{v}\n", o)
         # jedes Volume aus compose.yaml muss im Override stehen
         import re
-        comp = (INSTALL.parent / "compose.yaml").read_text().split("\nvolumes:\n", 1)[1]
+        comp = (DOCKER / "compose.yaml").read_text().split("\nvolumes:\n", 1)[1]
         self.assertEqual(set(re.findall(r"^  (\w+):$", comp, re.M)), {"data", "models", "state", "ollama"})
