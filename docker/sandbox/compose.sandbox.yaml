@@ -30,7 +30,8 @@ services:
       # PK6: Arbeitsordner der Sandbox NUR LESEND, damit das Projektregister (app/nuorb_projects.py) Projektordner am
       # Deskriptor prüfen und Größe/Dateianzahl zeigen kann (verified: true). NuOrb legt dort nichts an; Ordner legt
       # der Coding-Agent über ssh als coder an. Pfad = nuorb_projects.SANDBOX_ROOT (NUORB_SANDBOX_WORKSPACE).
-      # Lesbar ist nur, was coder für andere lesbar lässt (/workspace ist 0755, Standard-umask 022).
+      # /workspace ist 2750 coder:10010 (Gruppe nuorb), umask 027 in der Sandbox: im NuOrb-Container liest nur nuorb
+      # den Projektcode, hermes und hermescode nicht (entrypoint.sh).
       - work:/opt/nuorb-sandbox-work:ro
     depends_on:
       sshconf-init:
@@ -58,6 +59,28 @@ services:
       - ./sandbox/ssh_config.nuorb-sandbox.conf:/in/nuorb-sandbox.conf:ro
       - sandbox_sshconf:/out
 
+  # Einmaliger Helfer: legt den ÖFFENTLICHEN Sandbox-Schlüssel, den nuorb-init im Coding-Volume erzeugt
+  # (/opt/coding/ssh/sandbox-ed25519.pub), als authorized_keys in das Volume sandbox_authkeys. Nur dieses Volume hängt
+  # die Sandbox ein (read-only); den privaten Teil und das Coding-Volume sieht sie nie. Ohne Netz, ohne Capabilities.
+  # Läuft nach dem NuOrb-Container (der den Schlüssel erzeugt); die Sandbox wartet beim Start auf die Datei.
+  authkeys-init:
+    image: nuorb-sandbox:${NUORB_SANDBOX_VERSION:-dev}
+    pull_policy: never
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c", "set -e; k=/in/ssh/sandbox-ed25519.pub; for i in $$(seq 120); do [ -s $$k ] && break; sleep 1; done; grep -qE '^ssh-ed25519 [A-Za-z0-9+/=]+' $$k; install -m 0644 $$k /out/authorized_keys.new && mv /out/authorized_keys.new /out/authorized_keys && ls -ln /out"]
+    volumes:
+      - coding:/in:ro
+      - sandbox_authkeys:/out
+    depends_on:
+      nuorb:
+        condition: service_started
+
   sandbox:
     container_name: ${NUORB_SANDBOX_PREFIX:-nuorb}-sandbox
     image: nuorb-sandbox:${NUORB_SANDBOX_VERSION:-dev}
@@ -69,6 +92,7 @@ services:
     pull_policy: build
     restart: unless-stopped
     user: "10100:10100"
+    group_add: ["10010"]            # Gruppe von /workspace (= nuorb im NuOrb-Container), siehe entrypoint.sh
     init: true                      # tini als PID 1: räumt Zombies auf, leitet Signale weiter
     read_only: true
     cap_drop: [ALL]
@@ -88,8 +112,8 @@ services:
     volumes:
       - work:/workspace
       - sandbox_sock:/opt/nuorb-sandbox/sock
-      # nur der öffentliche Schlüssel von hermes (make-keys.sh), nie ein privater
-      - ${NUORB_SANDBOX_KEYS:-./sandbox/keys}/authorized_keys:/etc/nuorb-sandbox/authorized_keys:ro
+      # nur der öffentliche Schlüssel des Coding-Gateways (authkeys-init), nie ein privater
+      - sandbox_authkeys:/etc/nuorb-sandbox:ro
     networks:
       - sandbox_internal
     # Kein freies DNS: der eingebaute Docker-DNS beantwortet weiter die Namen im Netz (egress), leitet aber nichts
@@ -159,3 +183,5 @@ volumes:
     name: ${NUORB_SANDBOX_PREFIX:-nuorb}_sandbox_sock
   sandbox_sshconf:
     name: ${NUORB_SANDBOX_PREFIX:-nuorb}_sandbox_sshconf
+  sandbox_authkeys:
+    name: ${NUORB_SANDBOX_PREFIX:-nuorb}_sandbox_authkeys

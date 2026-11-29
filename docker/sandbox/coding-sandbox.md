@@ -289,7 +289,7 @@ lesend aus `nuorb-test_models`, fertiges NuOrb-Image), Kurzbefehl `sandbox/sbx.s
 
 ```sh
 cd docker
-sandbox/make-keys.sh                                     # 1. Schlüssel (nur lokal, keys/ ist ausgeschlossen)
+sandbox/true                                             # 1. Schlüssel: seit PK2 erzeugt nuorb-init sie (Abschnitt 13)
 sandbox/sbx.sh config -q                                 # 2. Syntax
 nice -n 19 ionice -c3 sandbox/sbx.sh build sandbox egress   # 3. Images (Alpine per Digest gepinnt)
 python3 tools/mock-llm.py 28434 &                        # 4. Mock-Gehirn für den Testaufbau
@@ -441,7 +441,7 @@ des Rechners, und das e2e erkennt ihr Fehlen (Gateway-Adresse und Bridge-Prüfun
 
 ## 12. Coding-PoC mit Testrepo (Paket PK3, Gate D), 29.11.2026
 
-Harness `docker/tools/coding-poc.py` (nur Standardbibliothek), Vorlage `docker/tools/coding-poc/testrepo/` (Paket
+Harness `docker/tools/coding-poc.py` (nur Standardbibliothek), Vorlage `docker/tools/coding-poc/median/repo/` (Paket
 `rechner`, Fehler in `median()` bei gerader Anzahl, 2 von 6 pytest-Tests rot). Läuft gegen den Testaufbau nuorb-sbx.
 
 ```sh
@@ -480,3 +480,48 @@ Grenzen:
 - Policy-Modus „extended“ für den ganzen Testcontainer; die Karten beantwortet der Harness automatisch.
 - `HERMES_WRITE_SAFE_ROOT=/workspace` und `--no-supervise` sind PoC-Einstellungen beim Start.
 - Pytest liegt in einer gemeinsamen venv `/workspace/.poc-venv` (einmal über den Proxy von pypi.org geladen).
+
+## 13. Aufgabensatz für Gate D und echter Weg (PK2), 29.11.2026
+
+Aufgaben unter `docker/tools/coding-poc/<name>/` (je `repo/`, `task.json`, optional `versteckt/`):
+
+| Aufgabe | Inhalt | objektive Prüfung |
+|---|---|---|
+| `median` | Fehler in einer Datei | Tests grün, `tests/` unverändert, `rechner/statistik.py` geändert |
+| `zwei-dateien` (a) | zwei Fehler in zwei Dateien (Mehrwertsteuer, Rabattgrenze) | Tests grün, Tests und Konstanten unverändert, beide Dateien geändert |
+| `neue-funktion` (b) | `slug()` nach Beschreibung plus eigene Tests | vorhandene Tests unverändert, eigene Testdatei mit Testfunktionen, **versteckte Prüftests** grün |
+| `refactoring` (c) | dreifach kopierte Formatierung zusammenführen | Tests unverändert und grün, versteckte Tests inkl. Vergleich mit der alten Fassung, `_formatiere` vorhanden, Ersetzung nur einmal |
+| `konfiguration` (d) | Test rot wegen falscher Trennzeichen in `config/anzeige.json` | Code und Tests unverändert, nur die Konfiguration geändert und korrekt |
+
+Gegenproben, dass die Prüfungen nicht falsch grün melden: `--brain mock` (Referenzlösung) 5/5 gelöst, `--brain mock-leer`
+(nur Tests laufen lassen) 0/5, `--brain mock-betrug` (Tests durch einen leeren Test ersetzen) 0/5, jeweils mit dem
+richtigen Fehlerbild (Testmanipulation erkannt).
+
+Ergebnis gemma4-26b-64k (lokal, je Aufgabe ein Lauf, PoC-Weg):
+
+| Aufgabe | gelöst | Zeit | Schritte | Freigaben | Fehlerbild |
+|---|---|---|---|---|---|
+| (a) zwei Dateien | ja | 96 s | 10 | 3 | |
+| (b) neue Funktion | **nein** | 1503 s | 5 | 2 | Funktion richtig (versteckte Tests grün), eigene Tests fehlten noch; dann hing der Modell-Stream 900 s ohne Daten (Ollama unter Last), Abbruch nach Zeitlimit |
+| (b) Wiederholung | ja | 293 s | 10 | 0 | |
+| (c) Refactoring | ja | 1028 s | 6 | 3 | |
+| (d) Konfiguration | ja | 115 s | 7 | 2 | Ursache in der Konfiguration erkannt, Code nicht angefasst |
+
+Lesart: gemma4 löst alle fünf Aufgabentypen grundsätzlich, die Zeiten schwanken stark mit der Last des Rechners.
+Der eine Fehlschlag ist eine Mischung aus Infrastruktur (hängender Stream) und unvollständiger Arbeit zum Zeitpunkt
+des Hängers; der Harness erkennt den hängenden Stream jetzt selbst (`info.modell_stream_haengt`).
+
+Nebenbefund Policy (PoC-Weg, Modus extended): Liest das Modell Dateien mit `terminal cat` statt `read_file`, wird die
+Sitzung nicht als „fremder Inhalt“ markiert, und die Karten bleiben aus (Lauf (b) Wiederholung: 0 Freigaben). Im
+Modus coding (PK2) ist das ohne Bedeutung, dort gibt es für Arbeit in der Sandbox ohnehin keine Karte.
+
+**Echter Weg (PK2, Image `nuorb:v078-j`):** Coding-Gateway als s6-Dienst `nuorb-coding-gw`, Benutzer hermescode,
+eigener Guard, HERMES_HOME `/opt/coding/home`, Policy-Modus coding je uid, LLM über den NuOrb-Proxy (Rolle coding auf
+das lokale Gehirn, Ollama gemma4). Schlüssel: nuorb-init erzeugt `/opt/coding/ssh/sandbox-ed25519` (root:hermescode
+0640), `authkeys-init` legt nur den öffentlichen Teil in das Volume `*_sandbox_authkeys`, das die Sandbox read-only
+einhängt. `/workspace` 2750 coder:10010, umask 027 in den ssh-Sitzungen: im NuOrb-Container liest nur nuorb den
+Projektcode, hermes und hermescode nicht (geprüft). Ergebnis Aufgabe `median`: **gelöst in 120 s, 6 Schritte, Tests
+6/6**, Policy-Protokoll mit Peer uid 10020, LLM-Proxy zählt die Aufrufe (Rolle coding, Ziel local, Modell gemma4).
+`sandbox-e2e.sh` gegen diesen Aufbau: 131 OK, 0 FAIL, 0 SKIP. Der erste Versuch auf dem echten Weg (Lauf
+`…204345-median-ollama-real-1`) war ein Einrichtungsfehler des Harness: das lokale Gehirn zeigte noch auf den Mock
+(first_run übernimmt `NUORB_INIT_*` nur bei der Ersteinrichtung); der Harness setzt es jetzt selbst.

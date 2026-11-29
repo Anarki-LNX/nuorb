@@ -12,7 +12,14 @@ SOCK="$SOCK_DIR/ssh.sock"
 AUTH_SRC=/etc/nuorb-sandbox/authorized_keys
 
 [ "$(id -u)" != 0 ] || { echo "nuorb-sandbox: läuft als root, Abbruch" >&2; exit 1; }
+# Den öffentlichen Schlüssel legt authkeys-init ab, nachdem der NuOrb-Container ihn erzeugt hat: bis 300 s warten
+for _i in $(seq 300); do [ -s "$AUTH_SRC" ] && break; sleep 1; done
 [ -s "$AUTH_SRC" ] || { echo "nuorb-sandbox: $AUTH_SRC fehlt oder ist leer, Abbruch" >&2; exit 1; }
+
+# Projektcode nur für nuorb im NuOrb-Container lesbar (Gruppe 10010, ro-Mount /opt/nuorb-sandbox-work), nicht für
+# hermes oder hermescode: /workspace 2750 coder:10010, neue Dateien und Ordner mit umask 027 (sshd vererbt sie den
+# Sitzungen, UsePAM no). setgid: neue Ordner erben die Gruppe.
+chgrp 10010 /workspace && chmod 2750 /workspace || { echo "nuorb-sandbox: /workspace nicht einstellbar (Gruppe 10010?)" >&2; exit 1; }
 
 umask 077
 mkdir -p "$KEYS"
@@ -25,6 +32,7 @@ grep -oE 'ssh-ed25519 [A-Za-z0-9+/=]+' "$AUTH_SRC" | sed 's/^/restrict /' > "$KE
 chmod 0600 "$KEYS"/*
 
 /usr/sbin/sshd -t -f /etc/ssh/sshd_config.nuorb
+umask 027
 
 rm -f "$SOCK"
 /usr/sbin/sshd -D -e -f /etc/ssh/sshd_config.nuorb &

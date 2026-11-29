@@ -8,7 +8,7 @@
 services:
   nuorb:
     container_name: nuorb-sbx
-    image: ${NUORB_SBX_IMAGE:-nuorb:v078-i}
+    image: ${NUORB_SBX_IMAGE:-nuorb:v078-j}
     pull_policy: never
     build: !reset null
     env_file: !override sandbox/sbx-test.env
@@ -18,6 +18,11 @@ services:
       HERMES_API_PORT: "29642"
       STT_ROUTER_PORT: "29178"
       NUORB_UI_PORT_PUBLIC: "29443"
+      LLMPROXY_PORT: "29650"
+      # Lokales Gehirn (Ziel „local“ des LLM-Proxys): Standard Mock, für Läufe mit echtem Modell z. B.
+      # NUORB_SBX_LLM_URL=http://127.0.0.1:11434 NUORB_SBX_LLM_MODEL=gemma4-26b-64k:latest (Ollama auf dem Rechner)
+      NUORB_INIT_OLLAMA_URL: ${NUORB_SBX_LLM_URL:-http://127.0.0.1:28434}
+      NUORB_INIT_OLLAMA_MODEL: ${NUORB_SBX_LLM_MODEL:-mock-nuorb}
     volumes:
       - models:/opt/models:ro
   egress:

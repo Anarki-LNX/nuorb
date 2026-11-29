@@ -21,7 +21,8 @@ RUN apt-get -o Acquire::Retries=3 update \
  # Host-Schlüssel aus dem Paket weg: die Sandbox erzeugt bei jedem Start einen eigenen (tmpfs, siehe entrypoint.sh)
  && rm -f /etc/ssh/ssh_host_* \
  && groupadd --gid "${SANDBOX_GID}" coder \
- && useradd --uid "${SANDBOX_UID}" --gid coder --home-dir /home/coder --no-create-home --shell /bin/bash coder \
+ && groupadd --gid 10010 nuorbread \
+ && useradd --uid "${SANDBOX_UID}" --gid coder --groups nuorbread --home-dir /home/coder --no-create-home --shell /bin/bash coder \
  # Kein Passwort und nicht „gesperrt“ (ein ! im Passwortfeld lässt sshd ohne PAM auch Schlüssel ablehnen)
  && usermod -p '*' coder \
  # Keine setuid/setgid-Programme (zusätzlich zu no-new-privileges)

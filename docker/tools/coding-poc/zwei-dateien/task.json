@@ -1,0 +1,15 @@
+{
+ "titel": "(a) Fehler über zwei Dateien verteilt",
+ "prompt": "Im Git-Repository {repo} (Python-Paket 'lager') schlagen Tests fehl. Finde alle Fehler und behebe sie im Quellcode, ändere die Tests nicht. Lass danach die Tests laufen mit: cd {repo} && {venv}/bin/python -m pytest -q und höre erst auf, wenn alle Tests grün sind. Antworte am Ende kurz, was du geändert hast.",
+ "ausgang_rot": true,
+ "unveraendert": ["tests/", "lager/konstanten.py"],
+ "muss_aendern": ["lager/preise.py", "lager/warenkorb.py"],
+ "darf_aendern": ["lager/"],
+ "pruefbefehle": [],
+ "mock": [
+  ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -20"}],
+  ["patch", {"mode": "replace", "path": "{repo}/lager/preise.py", "old_string": "netto * MWST_SATZ", "new_string": "netto * (1 + MWST_SATZ)"}],
+  ["patch", {"mode": "replace", "path": "{repo}/lager/warenkorb.py", "old_string": "if menge > MENGENRABATT_AB:", "new_string": "if menge >= MENGENRABATT_AB:"}],
+  ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -15"}]
+ ]
+}

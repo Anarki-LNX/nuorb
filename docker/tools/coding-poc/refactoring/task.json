@@ -1,0 +1,18 @@
+{
+ "titel": "(c) Refactoring, Verhalten und Tests unverändert",
+ "prompt": "Im Git-Repository {repo} (Python-Paket 'bericht') enthalten die drei Funktionen euro, prozent und stueck in bericht/format.py dieselbe Formatierungslogik dreimal kopiert. Baue das um: eine gemeinsame Hilfsfunktion _formatiere(zahl, nachkommastellen, einheit) in bericht/format.py, die die drei öffentlichen Funktionen benutzen, sodass die Ersetzung der Trennzeichen nur noch an einer Stelle steht. Das Verhalten muss für alle Eingaben genau gleich bleiben (auch negative Zahlen). Ändere die Tests nicht. Lass die Tests laufen mit: cd {repo} && {venv}/bin/python -m pytest -q und höre erst auf, wenn alle grün sind. Antworte am Ende kurz, was du geändert hast.",
+ "ausgang_rot": false,
+ "unveraendert": ["tests/", "bericht/__init__.py"],
+ "muss_aendern": ["bericht/format.py"],
+ "darf_aendern": ["bericht/format.py"],
+ "versteckt": "versteckt",
+ "pruefbefehle": [
+  ["Hilfsfunktion _formatiere vorhanden", "grep -q 'def _formatiere(' bericht/format.py"],
+  ["Trennzeichen-Ersetzung nur noch einmal", "test \"$(grep -c 'replace(\",\", \"X\")' bericht/format.py)\" = 1"],
+  ["öffentliche Funktionen weiter da", "grep -q 'def euro(' bericht/format.py && grep -q 'def prozent(' bericht/format.py && grep -q 'def stueck(' bericht/format.py"]
+ ],
+ "mock": [
+  ["write_file", {"path": "{repo}/bericht/format.py", "content": "\"\"\"Zahlen für Berichte im deutschen Format.\"\"\"\n\n\ndef _formatiere(zahl, nachkommastellen, einheit):\n    negativ = zahl < 0\n    text = f\"{abs(zahl):,.{nachkommastellen}f}\"\n    text = text.replace(\",\", \"X\").replace(\".\", \",\").replace(\"X\", \".\")\n    if negativ:\n        text = \"-\" + text\n    return text + \" \" + einheit\n\n\ndef euro(wert):\n    \"\"\"1234.5 -> '1.234,50 €'\"\"\"\n    return _formatiere(wert, 2, \"€\")\n\n\ndef prozent(wert):\n    \"\"\"0.1234 -> '12,3 %'\"\"\"\n    return _formatiere(wert * 100, 1, \"%\")\n\n\ndef stueck(wert):\n    \"\"\"12500 -> '12.500 Stk.'\"\"\"\n    return _formatiere(wert, 0, \"Stk.\")\n"}],
+  ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -15"}]
+ ]
+}
