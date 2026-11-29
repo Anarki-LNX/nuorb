@@ -75,6 +75,11 @@ def helper() -> dict:
     st = _read_json(CONTROL / "status" / "status.json")
     if st.get("state") not in ("running", "done", "failed", "rolled_back", "refused"):
         st = {}
+    # Alter Fehlschlag zu einer Version, die inzwischen läuft oder überholt ist (z. B. danach von Hand aktualisiert): nicht mehr zeigen
+    if st.get("state") in ("failed", "rolled_back", "refused"):
+        rv, cv = jc.version_tuple(str(st.get("release", ""))), jc.version_tuple(jc.version())
+        if rv and cv and rv <= cv:
+            st = {}
     return {"variant": h["variant"], "auto_rollback": h.get("auto_rollback") is not False,
             "status": {k: str(st.get(k, ""))[:300] for k in ("state", "release", "time", "message", "verified")} if st else None}
 
