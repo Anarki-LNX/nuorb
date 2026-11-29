@@ -34,7 +34,7 @@ from pathlib import Path
 # python -I nimmt den Ordner des Skripts nicht in sys.path auf; der Dienst liegt daneben (im Image, nur root schreibt)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nuorb_policyd import (LEVELS, RULES_FILE, URL_RE, DEFAULT_PORT, is_effect, is_source,  # noqa: E402,F401
-                           load_rules, parse_rules)
+                           load_rules, parse_rules, args_hash, GRANT_SOCKET_PATH)
 
 DATA = Path(os.environ.get("HERMES_HOME", "/opt/data"))
 SOCKET_PATH = os.environ.get("NUORB_POLICY_SOCKET", "/run/nuorb-policy/policy.sock")
@@ -79,6 +79,49 @@ def ask(request: dict, path: str = SOCKET_PATH, timeout: float = TIMEOUT) -> dic
     if not isinstance(answer, dict):
         raise ValueError("answer is not an object")
     return answer
+
+
+def grant(*, session: str, task: str, tool: str, args: dict, by_kind: str, by_id: str, ttl: int | None = None,
+          rule_key: str | None = None, path: str | None = None, timeout: float = 5.0) -> dict:
+    """Freigabe für genau einen Werkzeugaufruf erteilen (PK7). Nur als nuorb (Panel, Aufgabenverwaltung) aufrufen;
+    der Dienst prüft den Aufrufer per SO_PEERCRED. args: tool_input genau wie Hermes ihn übergibt (Hash im Dienst).
+    by_kind: "device" | "admin". Rückgabe: {"id", "session", "task", "tool", "args_sha256", "by", "created",
+    "expires"}. Fehler: OSError (Dienst nicht erreichbar) oder ValueError (abgelehnt, Grund im Text).
+    rule_key: Karten-Freigabe für genau den ausstehenden Aufruf dieser NuOrb-Karte (siehe pending): pre verbraucht sie
+    nie, der post-Aufruf nach Hermes' „once“ entwertet sie."""
+    req = {"op": "grant", "session": session, "task": task, "tool": tool, "args": args,
+           "by": {"kind": by_kind, "id": by_id}}
+    if ttl is not None:
+        req["ttl"] = ttl
+    if rule_key is not None:
+        req["rule_key"] = rule_key
+    answer = ask(req, path or str(GRANT_SOCKET_PATH), timeout)
+    if not answer.get("ok") or not isinstance(answer.get("grant"), dict):
+        raise ValueError(str(answer.get("error") or "grant refused"))
+    return answer["grant"]
+
+
+def pending(*, session: str | None = None, rule_key: str | None = None, path: str | None = None,
+            timeout: float = 5.0) -> list[dict]:
+    """Ausstehende Aufrufe zu NuOrb-Karten (nur nuorb): [{"session", "tool", "args", "args_too_large", "args_sha256",
+    "rule_key", "t"}]. args können Geheimnisse enthalten: nicht protokollieren."""
+    req: dict = {"op": "pending"}
+    if session is not None:
+        req["session"] = session
+    if rule_key is not None:
+        req["rule_key"] = rule_key
+    answer = ask(req, path or str(GRANT_SOCKET_PATH), timeout)
+    if not answer.get("ok") or not isinstance(answer.get("pending"), list):
+        raise ValueError(str(answer.get("error") or "pending refused"))
+    return answer["pending"]
+
+
+def revoke_grant(grant_id: str, *, path: str | None = None, timeout: float = 5.0) -> bool:
+    """Offene Freigabe zurückziehen (Ablehnen, Abbruch der Aufgabe). True, wenn sie noch offen war."""
+    answer = ask({"op": "revoke", "id": grant_id}, path or str(GRANT_SOCKET_PATH), timeout)
+    if not answer.get("ok"):
+        raise ValueError(str(answer.get("error") or "revoke refused"))
+    return bool(answer.get("revoked"))
 
 
 def valid_directive(d) -> bool:

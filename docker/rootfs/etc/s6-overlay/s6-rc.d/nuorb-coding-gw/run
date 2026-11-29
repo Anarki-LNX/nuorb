@@ -1,0 +1,38 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# PK2: Coding-Gateway als hermescode (nicht hermes), eigenes HERMES_HOME /opt/coding/home, Hook-Socket
+# /run/nuorb-policy-coding (Policy-Modus „coding“ per SO_PEERCRED). Nur mit dem Sandbox-Overlay: ohne die Marke
+# /run/nuorb/coding-ready (nuorb_coding.py prepare in nuorb-init) bleibt der Dienst aus (s6-svc -O, kein Neustart).
+# Nicht über den Wrapper /opt/nuorb/guard/hermes (der lässt nur das Sprachprofil zu): eigener Guard vorher.
+. /opt/nuorb/bin/nuorb-env
+drop_init_env
+umask 022   # wie die Slot-Vorlage des Sprach-Gateways (P4); nuorb-env setzt sie auch, hier ausdrücklich
+exec 2>&1
+if [ ! -f /run/nuorb/coding-ready ]; then
+  echo "[nuorb-coding] sandbox overlay not active, coding gateway stays off"
+  /command/s6-svc -O .
+  exit 0
+fi
+export HOME=/opt/coding/home HERMES_HOME=/opt/coding/home HERMES_WRITE_SAFE_ROOT=/workspace \
+  NUORB_POLICY_SOCKET=/run/nuorb-policy-coding/policy.sock
+unset HERMES_GATEWAY_NO_SUPERVISE HERMES_S6_SUPERVISED_CHILD
+# LLM nur über den NuOrb-Proxy: alle Zugangsdaten aus der Container-Umgebung heraus (Hermes' Anbieter-Erkennung fände
+# sie sonst an config.yaml vorbei). Das Proxy-Token liest erst der Prozess als hermescode (Übergabedatei 0640
+# nuorb:hermescode, nuorb_coding.py token), root liest sie nie per Pfad.
+for _v in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -Ei 'API_KEY|_TOKEN|SECRET|PASSWORD|_AUTH|APIKEY|ACCESS_KEY'); do
+  unset "$_v"
+done
+unset _v
+cd /opt/coding/home || exit 1
+SP="setpriv --reuid=hermescode --regid=hermescode --init-groups --inh-caps=-all"
+# Guard als hermescode; scheitert er (auch: kein Proxy-Token), Grund in die Marke für Panel und Aufgabenverwaltung
+if ! why=$($SP /opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_coding.py guard 2>&1); then
+  printf '%s\n' "$why"
+  printf '%s\n' "$why" | tail -c 2000 > /run/nuorb/coding-blocked
+  sleep 10
+  exit 1
+fi
+rm -f /run/nuorb/coding-blocked
+exec $SP sh -c 'NUORB_EP_NUORB_PROXY_API_KEY=$(/opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_coding.py token) || exit 1
+  export NUORB_EP_NUORB_PROXY_API_KEY
+  exec /opt/hermes/bin/hermes gateway run --no-supervise'

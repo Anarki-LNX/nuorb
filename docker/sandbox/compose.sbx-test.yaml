@@ -8,7 +8,7 @@
 services:
   nuorb:
     container_name: nuorb-sbx
-    image: ${NUORB_SBX_IMAGE:-nuorb:v078e-pin}
+    image: ${NUORB_SBX_IMAGE:-nuorb:v078-i}
     pull_policy: never
     build: !reset null
     env_file: !override sandbox/sbx-test.env

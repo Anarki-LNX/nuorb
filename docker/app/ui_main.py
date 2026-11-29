@@ -36,6 +36,7 @@ if jc.J.as_posix().startswith("/proc/self/fd/"):
     os.set_inheritable(int(jc.J.name), False)
 import route_hooks  # noqa: E402
 import server as ui  # noqa: E402  (nuorb-ui/server.py)
+import ui_tasks  # noqa: E402  (PK5: /api/tasks nur als Weiterleitung an das Panel)
 
 app = ui.app
 COOKIE = "nuorb_device"
@@ -338,6 +339,7 @@ NEW = [
     APIRoute("/api/assistant", assistant, methods=["GET", "POST"]),
     APIRoute("/api/ask", ask_guard, methods=["POST"]),
     APIRoute("/api/wakeword/{name}", wakeword, methods=["GET"]),
+    *ui_tasks.install(ui, jc, _device),   # PK5: Aufgaben über /internal/tasks des Panels, Gerät aus Bearer/Cookie
     APIRoute("/api/info", info, methods=["GET"]),
     APIRoute("/api/pair", pair, methods=["POST"]),
     APIRoute("/api/unpair", unpair, methods=["POST"]),

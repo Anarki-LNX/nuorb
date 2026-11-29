@@ -21,7 +21,9 @@ import re
 import secrets
 import sys
 import time
+import urllib.parse
 from pathlib import Path
+from typing import Any
 
 # ------------------------------------------------------------------ Pfade
 DATA = Path(os.environ.get("HERMES_HOME", "/opt/data"))          # Hermes-Daten (Volume, gehört hermes)
@@ -228,8 +230,11 @@ def tightening_rules(raw) -> tuple[list, list]:
     deny würde das deny aufheben). confirm_after_outside und allow bleiben draußen: vor einem eingebauten Standard
     oder einer anderen Regel können sie lockern. Übernommen werden nur match, level, timeout (1 bis 3600, begrenzt
     nur nach unten) und outside: true; alles andere fällt weg."""
-    deny, confirm, dropped = [], [], []
-    for r in (raw.get("rules") if isinstance(raw, dict) and isinstance(raw.get("rules"), list) else []):
+    deny: list[dict] = []
+    confirm: list[dict] = []
+    dropped: list = []
+    rules = raw.get("rules") if isinstance(raw, dict) else None
+    for r in (rules if isinstance(rules, list) else []):
         if not (isinstance(r, dict) and r.get("level") in ("deny", "confirm")
                 and isinstance(r.get("match"), str) and r["match"].strip()):
             dropped.append(r)
@@ -433,10 +438,10 @@ def mcp_identity(entry: dict, reader=None, check_files: bool = True) -> dict:
     import shutil
     cmd = str(entry.get("command") or "")
     args = [str(a) for a in entry.get("args") or []] if isinstance(entry.get("args"), list) else ["<not a list>"]
-    env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+    env = _v if isinstance(_v := entry.get("env"), dict) else {}
     env_digest = hashlib.sha256(json.dumps({str(k): str(v) for k, v in env.items()}, sort_keys=True).encode()).hexdigest()
     resolved = cmd if cmd.startswith("/") else (shutil.which(cmd, path=MCP_PATH) or "")
-    ident = {"command": cmd, "resolved": resolved, "args": args, "env": env_digest,
+    ident: dict[str, Any] = {"command": cmd, "resolved": resolved, "args": args, "env": env_digest,
              "cwd": str(entry.get("cwd") or ""), "transport": str(entry.get("transport") or "")}
     if check_files:
         files = {}
@@ -476,7 +481,7 @@ def mcp_allowed(name: str, entry: dict, check_files: bool | None = None) -> bool
     if any(got[k] != want.get(k) for k in keys):
         return False
     if check:
-        wf = want.get("files") if isinstance(want.get("files"), dict) else {}
+        wf = _v if isinstance(_v := want.get("files"), dict) else {}
         if got["files"] != wf:
             return False
     return True
@@ -487,7 +492,8 @@ def approve_mcp(servers: dict, reader=None, path: Path | None = None) -> list[st
     NuOrbs eigene Server brauchen keine Freigabe. Gibt die Namen zurück."""
     path = path or MCP_ALLOW
     d = _read_json(path, {}) if not path.is_symlink() else {}
-    cur = d.get("servers") if isinstance(d, dict) and isinstance(d.get("servers"), dict) else {}
+    s = d.get("servers") if isinstance(d, dict) else None
+    cur: dict = s if isinstance(s, dict) else {}
     done = []
     for name, entry in servers.items():
         if str(name) in nuorb_mcp_specs() or not isinstance(entry, dict) or not entry.get("command"):
@@ -544,7 +550,7 @@ def mcp_problem(name: str, entry, check_files: bool | None = None) -> str | None
 def config_exec_problems(cfg: dict, strict: bool) -> list[str]:
     """Prüfung von config.yaml (reine Daten) auf Ausführung ohne Werkzeugaufruf. strict: enger Modus."""
     out = []
-    plugins = cfg.get("plugins") if isinstance(cfg.get("plugins"), dict) else {}
+    plugins = _v if isinstance(_v := cfg.get("plugins"), dict) else {}
     disabled = plugins.get("disabled")
     if isinstance(disabled, list) and {str(x) for x in disabled} & GUARD_PLUGIN_NAMES:
         out.append("plugin nuorb-guard is disabled in plugins.disabled")
@@ -558,7 +564,7 @@ def config_exec_problems(cfg: dict, strict: bool) -> list[str]:
     enabled = plugins.get("enabled")
     if isinstance(enabled, list) and enabled:
         out.append(f"plugins.enabled must be empty in narrow mode, found {[str(x) for x in enabled]!r}")
-    skills = cfg.get("skills") if isinstance(cfg.get("skills"), dict) else {}
+    skills = _v if isinstance(_v := cfg.get("skills"), dict) else {}
     if boolish(skills.get("inline_shell", False), False):
         out.append("skills.inline_shell must be off in narrow mode (runs !`cmd` from SKILL.md without a tool call)")
     if boolish(cfg.get("hooks_auto_accept", False), False):
@@ -567,7 +573,7 @@ def config_exec_problems(cfg: dict, strict: bool) -> list[str]:
     for name, entry in (qc.items() if isinstance(qc, dict) else []):
         if isinstance(entry, dict) and entry.get("type") == "exec":
             out.append(f"quick_commands.{name} runs a shell command, not allowed in narrow mode")
-    sec = cfg.get("security") if isinstance(cfg.get("security"), dict) else {}
+    sec = _v if isinstance(_v := cfg.get("security"), dict) else {}
     if boolish(sec.get("allow_lazy_installs", True), True):   # Hermes-Standard: an (H:hermes_cli/config_defaults.py:1741)
         out.append("security.allow_lazy_installs must be off in narrow mode (installs packages and default plugins "
                    "without a tool call)")
@@ -591,6 +597,9 @@ CONFIG_ALLOW: dict = {
               "ollama_num_ctx": (int, NONE), "max_tokens": (int, NONE)},
     "providers": "providers",
     "fallback_providers": "fallback",
+    # PK4: Modellrouting, nur Anbieter-ID und Modellname (keine base_url/api_key/request_overrides/extra_body)
+    "delegation": {"provider": ("provname", "emptystr"), "model": _STR},
+    "auxiliary": {"compression": {"provider": ("provname", "emptystr"), "model": _STR}},
     "agent": {"disabled_toolsets": "strlist", "reasoning_effort": (str, NONE), "max_turns": _INT},
     "stt": {"enabled": (bool, str), "provider": _STR, "language": _STR,
             "openai": {"base_url": _STR, "model": _STR, "language": _STR}},
@@ -624,6 +633,60 @@ CONFIG_ALLOW: dict = {
     "nuorb_removed": "any",
 }
 CONFIG_META_RE = re.compile(r"_[a-z][a-z0-9_]*")   # Buchführung von Hermes (_config_version, _default_plugins_…)
+# PK4: Felder eines Anbietereintrags providers.<name> im engen Modus. Bewusst NICHT: key_cmd (führt einen Befehl aus,
+# H:hermes_cli/auth_declared_providers.py:70), extra_headers, extra_body, ssl_ca_cert, discover_models, transport …
+# api/base_url nur http(s) ohne Zugangsdaten und ohne ${…}; api_key ohne ${…} (Hermes erweitert ${VAR} beim Laden,
+# sonst könnte ein Eintrag fremde Schlüssel aus der Umgebung an eine beliebige Adresse schicken); key_env nur ein
+# Anbieterschlüssel-Name (*_API_KEY, kein API_SERVER_KEY, kein HERMES_*).
+PROVIDER_KEYS = {"api": "httpurl", "name": _STR, "api_key": "plainsecret", "base_url": "httpurl", "models": "models",
+                 "key_env": "keyenv", "api_mode": "apimode"}
+PROVIDER_API_MODES = ("chat_completions", "codex_responses", "anthropic_messages")
+PROVIDER_ID_RE = re.compile(r"[a-z0-9][a-z0-9\-]{0,40}(?::[a-z0-9][a-z0-9_\-]{0,40})?")
+KEY_ENV_RE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_API_KEY")
+# Review Phase 1, P1: key_env und Adresse sind an den Eintragsnamen gebunden. Einträge mit dem Namen eines
+# Katalog-Anbieters (bzw. seiner Hermes-ID) dürfen nur genau diese Adresse und diese Schlüsselvariable tragen (wie
+# nuorb-admin/providers.py CATALOG); eigene Endpunkte nur NUORB_EP_<NAME>_API_KEY. Sonst könnte ein Eintrag
+# providers.evil {api: https://evil…, key_env: ANTHROPIC_API_KEY} den Schlüssel eines anderen Anbieters an eine
+# fremde Adresse schicken (Hermes liest key_env, H:hermes_cli/runtime_provider_custom.py:280).
+PROVIDER_FIXED = {
+    "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "openai-api": ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    "deepseek": ("https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY"),
+    "mistral": ("https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
+    "anthropic": ("https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
+}
+
+
+def endpoint_key_env(name: str) -> str:
+    """Einzige erlaubte Schlüsselvariable eines eigenen Endpunkts providers.<name>."""
+    return "NUORB_EP_" + str(name).upper().replace("-", "_") + "_API_KEY"
+
+
+def provider_binding_problems(name: str, entry: dict) -> list[str]:
+    """Felder von providers.<name>, die nicht an den Namen gebunden sind (Liste der Feldnamen)."""
+    bad = []
+    fixed = PROVIDER_FIXED.get(name)
+    for f in ("api", "base_url"):
+        if f in entry and fixed is not None and str(entry[f]).rstrip("/") != fixed[0]:
+            bad.append(f)
+    if "key_env" in entry:
+        want = fixed[1] if fixed is not None else endpoint_key_env(name)
+        if entry["key_env"] != want:
+            bad.append("key_env")
+    return bad
+
+
+def http_url_ok(v) -> bool:
+    """http(s)-URL ohne Zugangsdaten, ohne Leer- und Steuerzeichen, ohne ${…}/$(…)/Backtick."""
+    if not isinstance(v, str) or not v or len(v) > 2048 or re.search(r"[\s\x00-\x1f\x7f`]", v) or "${" in v or "$(" in v:
+        return False
+    try:
+        u = urllib.parse.urlsplit(v)
+        return u.scheme in ("http", "https") and bool(u.hostname) and not u.username and not u.password
+    except ValueError:
+        return False
 
 
 def _is_strlist(v) -> bool:
@@ -665,6 +728,19 @@ class _Pruner:
             return v is False
         if rule == "any":
             return True
+        if rule == "httpurl":
+            return http_url_ok(v)
+        if rule == "plainsecret":   # Wert, kein Verweis: ohne ${…}, ohne Zeilenumbruch
+            return isinstance(v, str) and len(v) <= 4096 and "${" not in v and not re.search(r"[\r\n\x00]", v)
+        if rule == "keyenv":
+            return isinstance(v, str) and bool(KEY_ENV_RE.fullmatch(v)) and env_name_allowed(v) and \
+                v not in ENV_ALLOW
+        if rule == "apimode":
+            return v in PROVIDER_API_MODES
+        if rule == "provname":
+            return isinstance(v, str) and bool(PROVIDER_ID_RE.fullmatch(v))
+        if rule == "emptystr":
+            return v == ""
         if rule is NONE:
             return v is None
         return False
@@ -680,7 +756,13 @@ class _Pruner:
                 self.drop(m, k, p)
             elif isinstance(rule, dict):
                 if isinstance(m[k], dict):
+                    had = len(m[k])
                     self.apply(m[k], rule, p + ".")
+                    if had and not m[k]:
+                        # Alles darin fiel weg: ganz entfernen. Eine leere ruamel-Abbildung hinter Kommentaren schreibt
+                        # ruamel als „{}“ in Spalte 0, das ist kein gültiges YAML mehr (Regression PK4: delegation
+                        # aus Hermes' Seed, Hermes und Guard lasen config.yaml danach nicht mehr).
+                        del m[k]
                 else:
                     self.drop(m, k, p)
             elif isinstance(rule, str) and hasattr(self, "sec_" + rule):
@@ -696,8 +778,12 @@ class _Pruner:
             if not isinstance(e, dict):
                 self.drop(m[k], name, f"{p}.{name}")
                 continue
-            self.apply(e, {"api": _STR, "name": _STR, "api_key": _STR, "base_url": _STR, "models": "models"},
-                       f"{p}.{name}.")
+            if not isinstance(name, str) or not PROVIDER_ID_RE.fullmatch(name):
+                self.drop(m[k], name, f"{p}.{name}")
+                continue
+            self.apply(e, PROVIDER_KEYS, f"{p}.{name}.")
+            for f in provider_binding_problems(name, e):
+                self.drop(e, f, f"{p}.{name}.{f}")
 
     def sec_models(self, m, k, p) -> None:
         if not isinstance(m[k], dict):
@@ -716,7 +802,7 @@ class _Pruner:
             if not isinstance(v[i], dict):
                 self.removed[f"{p}[{i}]"] = _plain(v.pop(i))
                 continue
-            self.apply(v[i], {"provider": _STR, "model": _STR}, f"{p}[{i}].")
+            self.apply(v[i], {"provider": "provname", "model": _STR}, f"{p}[{i}].")
 
     def sec_toolsets(self, m, k, p) -> None:
         if not isinstance(m[k], dict):
@@ -759,11 +845,42 @@ class _Pruner:
         self.apply(m[k], {"resources": _BOOL, "prompts": _BOOL, "include": "strlist", "exclude": "strlist"}, p + ".")
 
 
+def _provider_refs(data: dict, pr: "_Pruner") -> None:
+    """Nach dem Rückschnitt: custom:<name> in fallback_providers, delegation und auxiliary.compression nur, wenn
+    providers.<name> (gebunden, mit Adresse) übrig ist. Sonst fällt der Verweis weg (P1)."""
+    provs = _v if isinstance(_v := data.get("providers"), dict) else {}
+    ok = {n for n, e in provs.items() if isinstance(e, dict) and (e.get("api") or e.get("base_url"))}
+
+    def valid(v) -> bool:
+        return not (isinstance(v, str) and v.startswith("custom:") and v[7:] not in ok)
+    fb = data.get("fallback_providers")
+    if isinstance(fb, list):
+        for i in range(len(fb) - 1, -1, -1):
+            if isinstance(fb[i], dict) and not valid(fb[i].get("provider")):
+                pr.removed[f"fallback_providers[{i}]"] = _plain(fb.pop(i))
+    for path in (("model",), ("delegation",), ("auxiliary", "compression")):
+        cur = data
+        for k in path:
+            cur = cur.get(k) if isinstance(cur, dict) else None
+        if isinstance(cur, dict) and "provider" in cur and not valid(cur["provider"]):
+            pr.drop(cur, "provider", ".".join(path) + ".provider")
+    # model.base_url leitet den Hauptanbieter um (samt dessen Schlüssel): nur die Adresse des gewählten eigenen
+    # Eintrags (so schreibt NuOrb sie für custom:<lokal>), sonst weg
+    model = data.get("model")
+    if isinstance(model, dict) and model.get("base_url") is not None:
+        prov = model.get("provider")
+        e = provs.get(prov[7:]) if isinstance(prov, str) and prov.startswith("custom:") else None
+        want = (e.get("api") or e.get("base_url")) if isinstance(e, dict) else None
+        if not want or str(model["base_url"]).rstrip("/") != str(want).rstrip("/"):
+            pr.drop(model, "base_url", "model.base_url")
+
+
 def prune_config(data) -> dict:
     """CONFIG_ALLOW anwenden (enger Modus). Gibt {Pfad: entfernter Wert} zurück; data wird verändert."""
     pr = _Pruner()
     if isinstance(data, dict):
         pr.apply(data, CONFIG_ALLOW)
+        _provider_refs(data, pr)
     return pr.removed
 
 
@@ -825,6 +942,7 @@ def apply_exec_limits(data, mode: str, notes: list | None = None) -> bool:
             entry.pop("disabled", None)
             notes.append(f"mcp_servers.{name} switched off (local command not from NuOrb, narrow tools)")
         changed = True
+    plugins = data.get("plugins")   # neu holen: prune_config kann den (geleerten) Abschnitt entfernt haben
     if not isinstance(plugins, dict):
         data["plugins"] = plugins = {}
     enabled = plugins.get("enabled")
@@ -1082,6 +1200,10 @@ def _reset_webhook_subscriptions(data_dir: Path, notes: list) -> None:
 ENV_FILES = (".env", ".op.env")
 ENV_ALLOW = frozenset({"API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_PORT", "API_SERVER_KEY", "TZ", "LANG"})
 # Zugangsdaten von Anbietern (ANTHROPIC_API_KEY, OPENROUTER_API_KEY, …): nur Werte, nie ausgeführt. Nie mit HERMES_.
+# Restrisiko F4 (PK4, bewusst so entschieden): *_BASE_URL bleibt erlaubt (z. B. OPENAI_BASE_URL). Wer .env schreiben
+# kann, kann damit Anfragen samt Schlüssel eines Anbieters an eine fremde Adresse umleiten. Das ist kein
+# Ausführungsweg, und wer .env schreiben kann (erweiterter Modus), liest die Schlüssel ohnehin direkt. Im engen Modus
+# schreibt nur das Panel .env.
 ENV_ALLOW_RE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:API_KEY|API_TOKEN|ACCESS_TOKEN|AUTH_TOKEN|TOKEN|SECRET|"
                           r"SECRET_KEY|PASSWORD|BASE_URL)")
 ENV_LINE_RE = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)")
@@ -1905,6 +2027,23 @@ def revoke_device(did: str) -> bool:
         if did not in d:
             return False
         d.pop(did)
+        _write_json(DEVICES, d)
+    return True
+
+
+def set_device_coding(did: str, on: bool) -> bool:
+    """Geräterecht „coding“ (Review P2): Freigaben und Projekt-Aufgaben über die App. Standard aus (Feld fehlt).
+    Nur dieses eine Feld wird geändert. False, wenn das Gerät unbekannt ist."""
+    if not isinstance(on, bool):
+        raise ValueError("coding muss true/false sein")
+    with json_lock(DEVICES):
+        d = devices()
+        if not isinstance(d.get(did), dict):
+            return False
+        if on:
+            d[did]["coding"] = True
+        else:
+            d[did].pop("coding", None)
         _write_json(DEVICES, d)
     return True
 

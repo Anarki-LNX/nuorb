@@ -17,6 +17,7 @@ services:
       ADMIN_PORT: "19444"
       HERMES_API_PORT: "19642"
       STT_ROUTER_PORT: "19178"
+      LLMPROXY_PORT: "19650"   # LLM-Proxy (nur 127.0.0.1; Host-Netz: kein Zusammenstoß mit einer echten Installation)
       NUORB_UI_PORT_PUBLIC: "19443"
 volumes:
   data:

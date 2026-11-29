@@ -39,6 +39,7 @@ from fastapi.staticfiles import StaticFiles
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))  # python -I laesst das Skriptverzeichnis weg
 import demo_runs  # noqa: E402
+import voice_files  # noqa: E402
 HOME = Path.home()
 HERMES_URL = os.environ.get("HERMES_URL", "http://127.0.0.1:8642")
 STT_URL = os.environ.get("STT_URL", "http://127.0.0.1:8178/v1/audio/transcriptions")
@@ -138,6 +139,11 @@ async def brain_probe() -> tuple[bool, dict]:
 
 PIPER_VOICE = os.environ.get(
     "PIPER_VOICE", str(HOME / ".hermes/cache/piper-voices/de_DE-thorsten-medium.onnx"))
+# Stimmen nur über voice_files (v0.7.8): Name statt Pfad, Ordner und Dateien ohne Symlink-Folgen geöffnet. Im Container
+# setzt start-ui NUORB_VOICE_DIR=/opt/models/voices (Modell-Volume gehört hermes); ohne die Variable (eigene Installation)
+# der Ordner von PIPER_VOICE, einmal beim Start aufgelöst.
+VOICE_DIR = os.environ.get("NUORB_VOICE_DIR") or os.path.realpath(os.path.dirname(PIPER_VOICE))
+DEFAULT_VOICE = voice_files.voice_name(PIPER_VOICE) or "de_DE-thorsten-medium"
 HOST = os.environ.get("UI_HOST", "0.0.0.0")
 PORT = int(os.environ.get("UI_PORT", "8443"))
 # demo = simulierte Runs (kein LLM-Aufruf, Standard!), live = echte Hermes-Runs
@@ -222,7 +228,7 @@ PERSONA = (
 # Geschrieben von nuorb-admin (atomar). Wird bei Bedarf gelesen (mtime-Cache); fehlt die Datei oder ist ein Feld
 # ungueltig, gelten die Konstanten/Umgebungsvariablen oben. Felder:
 #   mode: "live"|"demo"   persona: str (<= 4000 Z.; jede Aenderung kostet einmal ~8 s Prompt-Cache)
-#   piper_voice: Name in ~/.hermes/cache/piper-voices/ oder absoluter .onnx-Pfad   length_scale: 0.5–2.0
+#   piper_voice: Stimmname im Stimmen-Ordner (VOICE_DIR; ältere Pfade: nur der Name zählt)   length_scale: 0.5–2.0
 #   reasoning_voice: bool (Denkphase bei Sprach-Runs; Standard false)
 #   brain_mode: "local"|"auto"|"remote", brain_model: str  (nur Anzeige/Status; die Umschaltung macht nuorb-admin)
 UI_CONFIG = Path(os.environ.get("UI_CONFIG", str(HOME / ".config/nuorb/ui.json")))
@@ -283,13 +289,11 @@ def cur_reasoning() -> bool:
 
 
 def cur_voice() -> str:
-    v = cfg().get("piper_voice")
-    if isinstance(v, str) and v.strip():
-        v = v.strip()
-        path = Path(v) if v.startswith("/") else HOME / ".hermes/cache/piper-voices" / (v if v.endswith(".onnx") else v + ".onnx")
-        if path.is_file() and Path(str(path) + ".json").is_file():
-            return str(path)
-    return PIPER_VOICE
+    """Name der aktiven Stimme (ui.json, sonst PIPER_VOICE). Nur Namen, geöffnet wird immer in VOICE_DIR."""
+    name = voice_files.voice_name(cfg().get("piper_voice"))
+    if name and voice_files.voice_ready(VOICE_DIR, name):
+        return name
+    return DEFAULT_VOICE
 
 
 def cur_length_scale() -> float:
@@ -456,7 +460,7 @@ async def status():
         "brain_server": (bdata or {}).get("server"),
         "hermes": hermes, "stt": stt, "stt_backend": (sdata or {}).get("backend"),
         "tts": tts_engine.ready, "time": datetime.now().isoformat(timespec="seconds"), "mode": cur_mode(),
-        "voice": Path(tts_engine.path).stem,
+        "voice": tts_engine.name,
         "wake_word": cfg().get("wake_word") is True,
         **ui_cfg(), "onboarding": onboarding_due(), "onboarded": not onboarding_due(), "user_name": None,
         "features": {"zuhause": feature("zuhause"), "geraet": feature("geraet"), "cloud_weiche": feature("cloud_weiche")},
@@ -1213,20 +1217,27 @@ def _ort_explicit_threads(ort) -> None:
     ort._nuorb_threads = True
 
 
+def _load_piper(name: str):
+    """PiperVoice aus VOICE_DIR/<name>.onnx(.json), über die geprüften Deskriptoren (voice_files.voice_paths)."""
+    from piper import PiperVoice
+    with voice_files.voice_paths(VOICE_DIR, name) as (model, config):
+        return PiperVoice.load(model, config_path=config)
+
+
 class PiperTTS:
-    def __init__(self, path: str):
-        self.path = path
+    def __init__(self, name: str):
+        self.name = name
         self.voice = None
         self.ready = False
         self._lock = asyncio.Lock()
-        self._extra = (None, None)  # (Pfad, PiperVoice): hoechstens EINE Probehoer-Stimme zusaetzlich im Speicher
+        self._extra = (None, None)  # (Name, PiperVoice): hoechstens EINE Probehoer-Stimme zusaetzlich im Speicher
 
     def load(self):
         want = cur_voice()
-        if self.voice is not None and want != self.path:  # Stimme in ui.json geaendert
-            print(f"Piper: wechsle Stimme {Path(self.path).stem} -> {Path(want).stem}", flush=True)
+        if self.voice is not None and want != self.name:  # Stimme in ui.json geaendert
+            print(f"Piper: wechsle Stimme {self.name} -> {want}", flush=True)
             self.voice, self.ready = None, False
-        self.path = want
+        self.name = want
         if self.voice is None:
             try:  # keine Telemetrie von onnxruntime
                 import onnxruntime
@@ -1234,20 +1245,18 @@ class PiperTTS:
                 _ort_explicit_threads(onnxruntime)
             except (ImportError, AttributeError) as exc:   # ältere onnxruntime ohne diese Schalter
                 print(f"Piper: onnxruntime-Einstellung übersprungen ({exc.__class__.__name__})", flush=True)
-            from piper import PiperVoice
-            self.voice = PiperVoice.load(self.path)
+            self.voice = _load_piper(self.name)
             self.ready = True
         return self.voice
 
-    def synth(self, text: str, path: str | None = None, length_scale: float | None = None) -> bytes:
-        """path/length_scale nur fuer diesen Aufruf (Probehoeren in der Verwaltung); Standard-Stimme bleibt geladen."""
+    def synth(self, text: str, name: str | None = None, length_scale: float | None = None) -> bytes:
+        """name/length_scale nur fuer diesen Aufruf (Probehoeren in der Verwaltung); Standard-Stimme bleibt geladen."""
         from piper import SynthesisConfig
         voice = self.load()
-        if path and path != self.path:
-            if self._extra[0] != path:
-                from piper import PiperVoice
-                print(f"Piper: Probehoer-Stimme {Path(path).stem}", flush=True)
-                self._extra = (path, PiperVoice.load(path))
+        if name and name != self.name:
+            if self._extra[0] != name:
+                print(f"Piper: Probehoer-Stimme {name}", flush=True)
+                self._extra = (name, _load_piper(name))
             voice = self._extra[1]
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
@@ -1259,19 +1268,19 @@ class PiperTTS:
 tts_engine = PiperTTS(cur_voice())
 
 
-def voice_ready(path: str) -> bool:
-    return Path(path).is_file() and Path(path + ".json").is_file()
+def voice_ready(name: str) -> bool:
+    return voice_files.voice_ready(VOICE_DIR, name)
 
 
 async def warm_voice() -> None:
     said = False
     while not voice_ready(cur_voice()):
         if not said:
-            print(f"Piper: waiting for voice download ({Path(cur_voice()).name}) – Sprachausgabe startet danach", flush=True)
+            print(f"Piper: waiting for voice download ({cur_voice()}) – Sprachausgabe startet danach", flush=True)
             said = True
         await asyncio.sleep(5)
     if said:
-        print(f"Piper: voice available ({Path(cur_voice()).name})", flush=True)
+        print(f"Piper: voice available ({cur_voice()})", flush=True)
     try:
         await asyncio.get_running_loop().run_in_executor(None, tts_engine.load)
     except Exception as exc:
@@ -1300,16 +1309,15 @@ def speakable(text: str) -> str:
 async def tts(request: Request):
     body = await request.json()
     text = speakable(str(body.get("text") or ""))
-    # Optional (Probehoeren aus nuorb-admin): voice = Name in ~/.hermes/cache/piper-voices, length_scale 0.6–1.6
-    path = ls = None
+    # Optional (Probehoeren aus nuorb-admin): voice = Stimmname in VOICE_DIR ([A-Za-z0-9_.-]), length_scale 0.6–1.6
+    name = ls = None
     if body.get("voice") is not None:
         v = str(body["voice"])
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", v):
+        if voice_files.voice_name(v) != v:
             raise HTTPException(400, "Stimme ungültig.")
-        cand = HOME / ".hermes/cache/piper-voices" / f"{v}.onnx"
-        if not (cand.is_file() and Path(str(cand) + ".json").is_file()):
+        if not voice_ready(v):
             raise HTTPException(404, "Stimme nicht gefunden.")
-        path = str(cand)
+        name = v
     if body.get("length_scale") is not None:
         try:
             ls = float(body["length_scale"])
@@ -1319,10 +1327,10 @@ async def tts(request: Request):
             raise HTTPException(400, "Tempo muss zwischen 0,6 und 1,6 liegen.")
     if not text:
         return Response(status_code=204)
-    if not voice_ready(path or cur_voice()):  # Stimme noch nicht heruntergeladen (Docker-Erststart)
+    if not voice_ready(name or cur_voice()):  # Stimme noch nicht heruntergeladen (Docker-Erststart)
         return JSONResponse({"detail": "voice not ready", "code": "voice_loading"}, status_code=503)
     async with tts_engine._lock:  # ein Synthese-Job zur Zeit; Saetze kommen ohnehin nacheinander
-        wav = await asyncio.get_running_loop().run_in_executor(None, tts_engine.synth, text, path, ls)
+        wav = await asyncio.get_running_loop().run_in_executor(None, tts_engine.synth, text, name, ls)
     return Response(wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 

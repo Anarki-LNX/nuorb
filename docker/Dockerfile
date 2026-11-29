@@ -14,7 +14,7 @@ COPY app/ /f/opt/nuorb/app/
 COPY rootfs/ /f/
 COPY licenses/ /f/usr/share/doc/nuorb/
 COPY patches/ /f/usr/share/doc/nuorb/patches/
-RUN mkdir -p /f/opt/nuorb/home/.config /f/opt/models /f/opt/nuorb-state \
+RUN mkdir -p /f/opt/nuorb/home/.config /f/opt/models /f/opt/nuorb-state /f/opt/coding \
  && mkdir -p /f/opt/nuorb/ui-home/.hermes/cache && ln -s /opt/models/voices /f/opt/nuorb/ui-home/.hermes/cache/piper-voices \
  && ln -s /opt/nuorb-state/policy /f/opt/nuorb-policy
 
@@ -42,7 +42,12 @@ RUN groupadd --system --gid 10010 nuorb \
       --shell /usr/sbin/nologin nuorb \
  && groupadd --system --gid 10011 nuorbpol \
  && useradd --system --uid 10011 --gid nuorbpol --home-dir /nonexistent --no-create-home \
-      --shell /usr/sbin/nologin nuorbpol
+      --shell /usr/sbin/nologin nuorbpol \
+ && groupadd --system --gid 10020 hermescode \
+ && useradd --system --uid 10020 --gid hermescode --home-dir /opt/coding/home --no-create-home \
+      --shell /usr/sbin/nologin hermescode
+# PK2: hermescode = Coding-Gateway (nur mit dem Sandbox-Overlay aktiv, app/nuorb_coding.py). Eigene Gruppe, nicht in
+# hermes oder nuorb; HERMES_HOME /opt/coding/home im Volume des Overlays (Einhängepunkt /opt/coding, root 0755).
 RUN /usr/bin/python3 -m venv /opt/nuorb/venv \
  && /opt/nuorb/venv/bin/pip install --no-cache-dir --disable-pip-version-check --require-hashes --no-deps -r /opt/nuorb/requirements.txt \
  && find /opt/nuorb/venv -name '__pycache__' -prune -exec rm -rf {} + \

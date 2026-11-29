@@ -8,8 +8,8 @@ export HERMES_HOME=/opt/data HERMES_BIN=/opt/hermes/bin/hermes
 export NUORB_MODELS=/opt/models
 export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 ORT_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_TELEMETRY=1
 export LANG=C.UTF-8
-: "${NUORB_LANG:=de}" "${UI_PORT:=8443}" "${ADMIN_PORT:=8444}" "${HERMES_API_PORT:=8642}" "${STT_ROUTER_PORT:=8178}"
-export NUORB_LANG UI_PORT ADMIN_PORT HERMES_API_PORT STT_ROUTER_PORT
+: "${NUORB_LANG:=de}" "${UI_PORT:=8443}" "${ADMIN_PORT:=8444}" "${HERMES_API_PORT:=8642}" "${STT_ROUTER_PORT:=8178}" "${LLMPROXY_PORT:=8650}"
+export NUORB_LANG UI_PORT ADMIN_PORT HERMES_API_PORT STT_ROUTER_PORT LLMPROXY_PORT   # LLMPROXY_PORT: nuorb-llmproxy, nur 127.0.0.1
 case "${NUORB_TLS:-selfsigned}" in off) SCHEME=http ;; *) SCHEME=https ;; esac
 # Ab v0.7.8: NuOrbs Zustand im eigenen Volume (gehört root, darunter nuorb/, hermes/, policy/; siehe app/nuorb_fsops.py).
 # Die Policy-Pfade (NUORB_POLICY_*) setzt das Dockerfile für alle Prozesse, auch für Hermes und seinen Hook.

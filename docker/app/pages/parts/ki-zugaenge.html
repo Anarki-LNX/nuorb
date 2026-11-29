@@ -1,0 +1,39 @@
+<!-- NuOrb (Docker): Bereich „ki-zugaenge“ im Admin-Panel (LLM-Proxy). Titel und Einleitung aus admin-extra.js, Logik in ki-zugaenge.js. -->
+<div class="nu-page span-12" data-noi18n>
+  <section class="panel">
+    <h2 data-t="h_clients">Access tokens</h2>
+    <p class="muted" data-t="intro">Coding runtime and background services reach the configured models only through the NuOrb proxy. The provider keys stay on this server; each service gets its own token with roles and a daily budget.</p>
+    <p class="warn" id="listMsg" hidden></p>
+    <div class="table-wrap"><table><thead><tr><th data-t="th_name">Name</th><th data-t="th_roles">Roles</th><th data-t="th_cloud">Cloud</th><th data-t="th_budget">Daily budget</th><th data-t="th_created">Created</th><th></th></tr></thead>
+      <tbody id="clientBody"></tbody></table></div>
+    <p class="muted" id="proxyInfo"></p>
+  </section>
+
+  <section class="panel" id="tokenBox" hidden>
+    <h2 data-t="h_token">New token (shown only once)</h2>
+    <p class="warn" data-t="token_once">Copy the token now. NuOrb stores only a fingerprint of it and cannot show it again.</p>
+    <p class="code mono" id="tokenText"></p>
+    <p class="muted mono" id="tokenHandoff" hidden></p>
+    <p><button class="btn" id="tokenHide" type="button" data-t="done">Done, hide</button></p>
+  </section>
+
+  <section class="panel">
+    <h2 data-t="h_new">New access</h2>
+    <div class="row"><label for="cName" data-t="f_name">Name</label><input id="cName" maxlength="60" autocomplete="off" placeholder="coding"></div>
+    <p data-t="f_roles">Roles (model per role under “Providers &amp; routing”)</p>
+    <div id="cRoles" class="choices"></div>
+    <div class="row"><label for="cTokens" data-t="f_tokens">Tokens per day (0 = no limit)</label><input id="cTokens" class="mono" inputmode="numeric" value="200000"></div>
+    <div class="row"><label for="cRequests" data-t="f_requests">Requests per day (0 = no limit)</label><input id="cRequests" class="mono" inputmode="numeric" value="500"></div>
+    <p><label class="check"><input type="checkbox" id="cCloud"> <span data-t="f_cloud">May use cloud models</span></label></p>
+    <p class="muted" data-t="cloud_note">Without this, the proxy only forwards to the local brain and endpoints in your home network. Requests marked as confidential always stay local.</p>
+    <p id="cHandoffRow"><label class="check"><input type="checkbox" id="cHandoff"> <span data-t="f_handoff">Hand over to the coding gateway (file, token not shown)</span></label></p>
+    <p><button class="btn primary" id="cCreate" type="button" data-t="create">Create access</button> <span id="cMsg" class="muted"></span></p>
+  </section>
+
+  <section class="panel">
+    <h2 data-t="h_usage">Usage (last 7 days)</h2>
+    <div class="table-wrap"><table><thead><tr><th data-t="th_day">Day</th><th data-t="th_client">Access</th><th data-t="th_role">Role</th><th data-t="th_requests">Requests</th><th data-t="th_tokens">Tokens</th><th data-t="th_targets">Targets</th><th data-t="th_notes">Notes</th></tr></thead>
+      <tbody id="usageBody"></tbody></table></div>
+    <p class="muted" data-t="usage_note">Tokens as reported by the provider; if a provider sends no count, NuOrb estimates (bytes / 4) and marks it. No conversation content is logged.</p>
+  </section>
+</div>

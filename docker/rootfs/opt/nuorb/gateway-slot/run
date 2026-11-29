@@ -1,6 +1,10 @@
 #!/command/with-contenv sh
 # shellcheck shell=sh
 set -e
+# NuOrb (Review Phase 1, P4): s6 startet mit umask 0, sonst legte das Gateway Dateien 0666 und Ordner 0777 an
+# (/tmp, Modell-Volume, /run/nuorb-guard). 022 statt 027: nuorb liest Stimmen im Modell-Volume über „andere“.
+# Wo Hermes Gruppenrechte braucht, setzt es die umask selbst (H:hermes_cli/config.py:753-762, umask 007).
+umask 022
 export HOME=/opt/data
 cd /opt/data
 export HERMES_S6_SUPERVISED_CHILD=1

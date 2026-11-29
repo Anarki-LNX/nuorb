@@ -23,6 +23,20 @@ if ! $PY -I /opt/nuorb/app/nuorb_fsops.py init; then
   exit 1
 fi
 
+# 1b. Coding-Profil (PK2, nur mit dem Sandbox-Overlay: NUORB_CODING=1 und Volume /opt/coding): /opt/coding für
+#    hermescode, config.yaml aus der Vorlage, Skills root-eigen und leer, Schlüssel, Ordner des Coding-Hook-Sockets.
+#    Ohne Overlay: nichts, der Dienst nuorb-coding-gw bleibt aus. Scheitert es: Coding aus, der Rest läuft weiter.
+rm -f /run/nuorb/coding-ready
+$PY -I /opt/nuorb/app/nuorb_coding.py prepare || echo "[nuorb-init] coding profile not prepared, coding gateway off"
+#    LLM-Zugang des Coding-Gateways: beim ersten Start ein Proxy-Token (Rollen coding, architecture, tests, docs, ohne
+#    Cloud) als nuorb ausgeben und übergeben (llmproxy-out/coding.token). Vorhandenes bleibt (auch ein widerrufenes:
+#    dann neu im Panel ausgeben). Prüfung auf ein Token: test -e, root liest die Datei nicht.
+if [ -f /run/nuorb/coding-ready ] && [ ! -e "$NUORB_STATE_ROOT/llmproxy-out/coding.token" ] && [ ! -L "$NUORB_STATE_ROOT/llmproxy-out/coding.token" ]; then
+  setpriv --reuid="$NU" --regid="$NU" --init-groups --inh-caps=-all \
+    $PY -I /opt/nuorb/app/nuorb_llmproxy.py issue coding --roles coding,architecture,tests,docs --handoff \
+    || echo "[nuorb-init] LLM proxy token for the coding gateway not issued (admin panel: AI access)"
+fi
+
 # 2. Bereich von hermes im Zustands-Volume und im Modell-Volume: hermes legt seine Ordner selbst an, ohne Fähigkeiten,
 #    über Deskriptoren (nuorb_fsops.py hermes-dirs, Befund B): Symlink, Datei oder fremder Ordner an der Stelle von
 #    logs/stt, cache/weather, voices, stt wird beiseitegelegt (.nuorb-off-<Name>, nichts gelöscht) und neu angelegt,
@@ -65,7 +79,7 @@ done
 
 # 5. Die NuOrb-Dienste steuert nuorb (Panel: Neustart, Status), nicht hermes. Das Hermes-Image gibt allen statischen
 #    s6-Diensten die Gruppe hermes (cont-init 015-supervise-perms): für die NuOrb-Dienste zurück auf nuorb.
-for s in nuorb-ui nuorb-ui-log nuorb-admin nuorb-admin-log nuorb-stt nuorb-stt-log nuorb-hfs nuorb-policyd; do
+for s in nuorb-ui nuorb-ui-log nuorb-admin nuorb-admin-log nuorb-stt nuorb-stt-log nuorb-hfs nuorb-policyd nuorb-coding-gw; do
   sup=/run/s6-rc/servicedirs/$s/supervise
   if [ ! -d "$sup" ] || [ -L "$sup" ]; then continue; fi
   chown root:"$NU" "$sup" && chmod 0750 "$sup"

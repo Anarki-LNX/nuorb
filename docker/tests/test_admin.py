@@ -445,6 +445,89 @@ class Kontextgrenze(unittest.TestCase):
                       (static / "i18n-en.js").read_text(encoding="utf-8"))
 
 
+class AnbieterPanel(unittest.TestCase):
+    """PK4: /api/providers*. Schlüssel nur „gesetzt“, nie im Klartext in Antworten oder Diffs; Modelllisten gegen
+    einen Fake-Server (httpx.MockTransport); Cloud-Ziele im Routing nur mit Bestätigung. Platzhalter-Schlüssel."""
+    KEY = "sk-proj-" + "Q" * 40
+
+    def setUp(self):
+        cfg = adm.FILES["config"][0]
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text("model:\n  provider: custom:pc-ollama\n  default: qwen3:8b\nproviders:\n  pc-ollama:\n"
+                       "    name: Ollama\n    api: http://192.168.1.50:11434/v1\n")
+        adm.FILES["env"][0].write_text(f"API_SERVER_KEY=intern\nOPENAI_API_KEY={self.KEY}\n")
+        adm.ROUTING_FILE.unlink(missing_ok=True)
+        adm.prov._CACHE.clear()
+        self.c = angemeldet("192.168.1.120")
+
+    def test_uebersicht_ohne_klartext(self):
+        r = self.c.get("/api/providers")
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        by = {x["id"]: x for x in d["catalog"]}
+        self.assertTrue(by["openai"]["key_set"])
+        self.assertFalse(by["deepseek"]["key_set"])
+        self.assertEqual(set(by), {"openai", "openrouter", "deepseek", "gemini", "mistral", "anthropic"})
+        self.assertNotIn(self.KEY, r.text)
+        self.assertNotIn("intern", r.text)
+        self.assertEqual({x["role"] for x in d["roles"]}, set(adm.prov.ROLES))
+
+    def test_schluessel_setzen_mit_pruefmuster(self):
+        self.assertEqual(self.c.post("/api/providers/key", json={"provider": "deepseek", "value": "falsch"}).status_code, 400)
+        self.assertEqual(self.c.post("/api/providers/key", json={"provider": "local", "value": "x" * 30}).status_code, 400)
+        neu = "sk-" + "R" * 32
+        r = self.c.post("/api/providers/key", json={"provider": "deepseek", "value": neu})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertNotIn(neu, r.text)                     # Diff maskiert
+        self.assertIn("DEEPSEEK_API_KEY", r.json()["diff"])
+        self.assertEqual(self.c.post(f"/api/change/{r.json()['preview']}/apply").status_code, 200)
+        self.assertIn(f"DEEPSEEK_API_KEY={neu}", adm.FILES["env"][0].read_text())
+        self.assertNotIn(neu, self.c.get("/api/providers").text)
+
+    def test_modellliste_mit_fake_server(self):
+        import httpx
+        seen = []
+
+        def h(req):
+            seen.append(req.headers.get("authorization"))
+            return httpx.Response(200, json={"data": [{"id": "gpt-test"}]})
+        orig = adm.prov.list_models
+
+        async def fake(t, k, **kw):
+            return await orig(t, k, transport=httpx.MockTransport(h), **kw)
+        adm.prov.list_models = fake
+        try:
+            r = self.c.post("/api/providers/models", json={"target": "openai"})
+            self.assertEqual(r.json()["models"], [{"id": "gpt-test"}])
+            self.assertEqual(seen, ["Bearer " + self.KEY])
+            self.assertNotIn(self.KEY, r.text)
+            self.assertFalse(self.c.post("/api/providers/models", json={"target": "gemini"}).json()["ok"])  # kein Schlüssel
+            self.assertEqual(self.c.post("/api/providers/models", json={"target": "ep:nix"}).status_code, 404)
+        finally:
+            adm.prov.list_models = orig
+
+    def test_endpunkt_und_routing(self):
+        bad = self.c.post("/api/providers/endpoint", json={"name": "fremd", "url": "file:///etc/passwd"})
+        self.assertEqual(bad.status_code, 400)
+        r = self.c.post("/api/providers/endpoint", json={"name": "fremd", "label": "Fremd",
+                                                         "url": "https://llm.example.org/v1", "with_key": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["danger"])               # nicht im Heimnetz
+        self.assertEqual(self.c.post(f"/api/change/{r.json()['preview']}/apply").status_code, 200)
+        cfg = adm.FILES["config"][0].read_text()
+        self.assertIn("key_env: NUORB_EP_FREMD_API_KEY", cfg)
+        self.assertNotIn("key_cmd", cfg)
+        rt = {"roles": {"subagents": {"target": "ep:fremd", "model": "m1"}}, "fallback": []}
+        r = self.c.post("/api/providers/routing", json=rt)
+        self.assertEqual(r.status_code, 409)              # Cloud nicht bestätigt
+        self.assertFalse(adm.ROUTING_FILE.exists())
+        r = self.c.post("/api/providers/routing", json={**rt, "confirm_cloud": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("custom:fremd", r.json()["diff"])
+        self.assertEqual(self.c.post("/api/providers/endpoint", json={"name": "fremd", "remove": True}).status_code, 409)
+        self.assertEqual(self.c.post("/api/providers/routing", json={"roles": {"x": {}}}).status_code, 400)
+
+
 class PanelLaufzeit(unittest.TestCase):
     """Echte Läufe der Panel-Ergänzungen aus admin_main.py (guard_state, /api/mcp). admin_main bekommt ein eigenes
     server-Modul, damit die Routen von test_admin (adm) unverändert bleiben."""
@@ -517,6 +600,121 @@ class PanelLaufzeit(unittest.TestCase):
             self.assertIn("mcp_servers.x", d["guard"]["reason"])
         finally:
             self.os.environ.pop("NUORB_GUARD_MARK", None)
+
+    # ---------------------------------------------------------------- PK6: /api/projects/* (nur im Image vollständig)
+    def _projekte(self):
+        """Eigenes Register im Temp-Ordner (jc.J gibt es hier nicht), Sandbox nicht eingehängt."""
+        import base64
+        pj = self.am.nuorb_projects
+        d = self.T / f"proj{len(list(self.T.iterdir()))}"
+        (d / "state").mkdir(parents=True, mode=0o700)
+        (d / "ws").mkdir()
+        self.am._projects_reg = pj.Registry(d / "state", local_root=str(d / "ws"), sandbox_root="")
+        ed = base64.b64encode(b"\0\0\0\x0bssh-ed25519" + b"\0\0\0\x20" + bytes(range(32))).decode()
+        return pj, d, f"ssh-ed25519 {ed}"
+
+    class _Req:
+        def __init__(self, method="GET", body=None, **params):
+            self.method, self._body, self.path_params = method, body, params
+            self.client = type("C", (), {"host": "192.168.1.50"})()
+
+        async def json(self):
+            return self._body
+
+    def _ruf(self, fn, method="GET", body=None, **params):
+        return self.asyncio.run(fn(self._Req(method, body, **params)))
+
+    def _fehler(self, fn, code, method="POST", body=None, **params):
+        from fastapi import HTTPException
+        with self.assertRaises(HTTPException) as cm:
+            self._ruf(fn, method, body, **params)
+        self.assertEqual(cm.exception.status_code, code)
+        return cm.exception.detail
+
+    def test_projekte_routen_registriert(self):
+        want = {("/api/projects", "GET"), ("/api/projects/create", "POST"), ("/api/projects/remotes/preview", "POST"),
+                ("/api/projects/remotes/add", "POST"), ("/api/projects/remotes/{rid}/remove", "POST"),
+                ("/api/projects/{pid}", "GET"), ("/api/projects/{pid}/{op}", "POST")}
+        have = [(r.path, m) for r in self.am.app.routes if getattr(r, "path", "").startswith("/api/projects")
+                for m in (getattr(r, "methods", None) or ())]
+        self.assertTrue(want <= set(have), set(have))
+        pfade = [r.path for r in self.am.app.routes if getattr(r, "path", "").startswith("/api/projects")]
+        self.assertLess(pfade.index("/api/projects/remotes/add"), pfade.index("/api/projects/{pid}/{op}"))
+        self.assertIn("projekte", self.am.PARTS)
+
+    def test_projekte_ablauf(self):
+        am = self.am
+        pj, d, key = self._projekte()
+        o = self._ruf(am.projects_overview)
+        self.assertEqual((o["projects"], o["default_kind"]), ([], "sandbox"))
+        p = self._ruf(am.projects_create, "POST", {"name": "App", "kind": "local", "path": "app"})["project"]
+        self.assertTrue((d / "ws" / "app").is_dir())
+        self.assertIn("Komponente", self._fehler(am.projects_create, 400,
+                                                 body={"name": "X", "kind": "local", "path": "../x"}))
+        self.assertEqual(self._ruf(am.projects_get, pid=p["id"])["project"]["verified"], True)
+        self._fehler(am.projects_op, 404, body={}, pid=p["id"], op="delete")
+        for op in ("remove", "rebind"):
+            self._fehler(am.projects_op, 400, body={}, pid=p["id"], op=op)          # ohne confirm
+        self._ruf(am.projects_op, "POST", {"name": "App 2"}, pid=p["id"], op="rename")
+        r = self._ruf(am.projects_op, "POST", {"confirm": True}, pid=p["id"], op="remove")
+        self.assertTrue(r["files_kept"])
+        self.assertTrue((d / "ws" / "app").is_dir())                                   # nichts gelöscht
+        audit = (self.srv.DATA / "audit.log").read_text()
+        self.assertIn("Project remove", audit)
+
+    def test_projekte_remote_zweistufig(self):
+        am = self.am
+        pj, d, key = self._projekte()
+        b = {"name": "NAS", "host": "192.168.1.50", "user": "dev", "root": "/srv", "host_key": key}
+        fp = self._ruf(am.projects_remote_preview, "POST", dict(b))["preview"]["fingerprint"]
+        self.assertEqual(self._ruf(am.projects_overview)["remotes"], [])
+        self._fehler(am.projects_remote_add, 400, body=dict(b))
+        self._fehler(am.projects_remote_add, 400, body=dict(b, confirm_fingerprint="SHA256:x"))
+        w = self._ruf(am.projects_remote_add, "POST", dict(b, confirm_fingerprint=fp))["remote"]
+        self._fehler(am.projects_remote_add, 400, body=dict(b, host_key=""))
+        self._fehler(am.projects_remote_remove, 400, body={}, rid=w["id"])
+        self._ruf(am.projects_remote_remove, "POST", {"confirm": True}, rid=w["id"])
+
+    def test_projekte_register_manipuliert_409(self):
+        am = self.am
+        pj, d, _ = self._projekte()
+        self._ruf(am.projects_create, "POST", {"name": "A", "kind": "local", "path": "a"})
+        f = d / "state" / "projects" / "registry.json"
+        f.write_text('{"schema": 99, "workspaces": {}, "projects": {}}')
+        vorher = f.read_text()
+        self._fehler(am.projects_overview, 409, method="GET")
+        self._fehler(am.projects_create, 409, body={"name": "B", "kind": "local", "path": "b"})
+        self.assertEqual(f.read_text(), vorher)
+        self.assertFalse((d / "ws" / "b").exists())
+
+    # ---------------------------------------------------------------- LLM-Proxy: /api/llm-clients (nur im Image vollständig)
+    def test_ki_zugaenge_routen(self):
+        am = self.am
+        lp = am.nuorb_llmproxy
+        st = self.T / f"llmproxy{len(list(self.T.iterdir()))}"
+        alt = lp.STATE
+        lp.STATE = str(st)
+        try:
+            have = {(r.path, m) for r in am.app.routes if getattr(r, "path", "").startswith("/api/llm-clients")
+                    for m in (getattr(r, "methods", None) or ())}
+            self.assertTrue({("/api/llm-clients", "GET"), ("/api/llm-clients/create", "POST"),
+                             ("/api/llm-clients/{cid}/revoke", "POST")} <= have, have)
+            self.assertIn("ki-zugaenge", am.PARTS)
+            o = self._ruf(am.llm_clients_get)
+            self.assertEqual(o["clients"], [])
+            self._fehler(am.llm_clients_create, 400, body={"name": "x", "roles": ["coding"], "allow_cloud": True})
+            r = self._ruf(am.llm_clients_create, "POST", {"name": "coding", "roles": ["coding"]})
+            self.assertTrue(r["token"])
+            o = self._ruf(am.llm_clients_get)
+            self.assertNotIn(r["token"], str(o))
+            self._fehler(am.llm_clients_revoke, 400, body={}, cid=r["id"])
+            self._ruf(am.llm_clients_revoke, "POST", {"confirm": True}, cid=r["id"])
+            self.assertEqual(self._ruf(am.llm_clients_get)["clients"], [])
+            audit = (self.srv.DATA / "audit.log").read_text()
+            self.assertIn("LLM client created", audit)
+            self.assertNotIn(r["token"], audit)
+        finally:
+            lp.STATE = alt
 
 
 if __name__ == "__main__":

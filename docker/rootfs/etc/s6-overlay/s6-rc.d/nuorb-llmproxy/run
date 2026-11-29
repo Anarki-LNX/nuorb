@@ -1,0 +1,11 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+. /opt/nuorb/bin/nuorb-env
+drop_init_env
+exec 2>&1
+# LLM-Proxy für Coding-Runtime und Hintergrunddienste (app/nuorb_llmproxy.py): als nuorb ohne jede Fähigkeit, nur
+# 127.0.0.1:$LLMPROXY_PORT. config.yaml und .env liest er nur über den Hermes-Dateidienst (nuorb-hfs, lesend wie das
+# Panel), Zustand (clients.json mit Token-Hashes, usage.jsonl) in /opt/nuorb-state/nuorb/llmproxy (nur nuorb).
+# Genau ein Prozess: die Tageszähler des Budgets leben in diesem Prozess. Ohne Clients nimmt er nichts an (401).
+umask 027
+exec setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=-all $PY -I /opt/nuorb/app/nuorb_llmproxy.py serve

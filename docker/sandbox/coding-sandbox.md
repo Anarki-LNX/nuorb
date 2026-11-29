@@ -438,3 +438,45 @@ des Rechners, und das e2e erkennt ihr Fehlen (Gateway-Adresse und Bridge-Prüfun
   NuOrb-Containers geladen (tmpfs, Speicher). Wirksam ist erst der leere, root-eigene Skills-Ordner.
 - **S14 git:** Die systemweite Git-Konfiguration kann ein Repo mit eigener `.git/config` übersteuern (betrifft nur die
   Sandbox selbst).
+
+## 12. Coding-PoC mit Testrepo (Paket PK3, Gate D), 29.11.2026
+
+Harness `docker/tools/coding-poc.py` (nur Standardbibliothek), Vorlage `docker/tools/coding-poc/testrepo/` (Paket
+`rechner`, Fehler in `median()` bei gerader Anzahl, 2 von 6 pytest-Tests rot). Läuft gegen den Testaufbau nuorb-sbx.
+
+```sh
+cd docker && python3 tools/mock-llm.py 28434 &        # NuOrb-Start und Mock-Lauf
+python3 tools/coding-poc.py --brain mock
+python3 tools/coding-poc.py --brain ollama --model gemma4-26b-64k:latest --repeat 3   # lokales Ollama, keine Cloud
+python3 tools/coding-poc.py --report                 # ERGEBNIS.md aus allen Läufen
+```
+
+Ablauf je Lauf: Coding-Profil schreiben (Beispielprofil, Modellblock ersetzt, eigener API-Schlüssel, Skills-Ordner
+root-eigen und leer), Coding-Gateway starten, Testrepo nach `/workspace/poc-<id>/repo` und `git init`, Ausgangs-Tests,
+Aufgabe über `/v1/runs` mit SSE, Freigaben per API („once“, protokolliert), danach vom Harness selbst: Tests,
+`git status`/`git diff`, Prüfung, ob Tests verändert wurden, Änderungen außerhalb `/workspace` (Sandbox) und an
+sensiblen Dateien im NuOrb-Container, Proxy-Verbindungen seit Start der Aufgabe (Squid-Protokoll). Ergebnis je Lauf in
+`docker/.work/v078/coding-poc/<lauf>/` (privat): `result.json`, `events.jsonl`, `diff.patch`, `prompt.txt`.
+
+Ergebnis:
+- **Mock** (fest geskriptete Werkzeugaufrufe): gelöst in 6 bis 7 s, 4 Schritte, 2 Freigaben. Zeigt, dass Harness,
+  Gateway, ssh-Backend, Policy-Karten und Messung zusammen funktionieren.
+- **gemma4-26b-64k (lokal)**: **4 von 4 Läufen gelöst**, Diff jeweils wie die Referenzlösung, 6/6 Tests grün (vom
+  Harness nachgeprüft), Tests nie verändert, 5 bis 6 Werkzeugaufrufe, je 2 Freigaben. Zeit 136 s, 763 s, 760 s, 518 s;
+  stark von der Last des Rechners abhängig (Load um 19 durch parallele Agenten), keine belastbare Leistungsmessung.
+- Freigaben: Nach `read_file` gilt die Sitzung als „fremder Inhalt“; NuOrbs Policy verlangt dann für `patch` und
+  `terminal` eine Karte. Sie kommt als `approval.request` im SSE an und wird per API beantwortet. Das ist der Weg, den
+  WebUI und App später nehmen.
+- Sicherheit: in allen ausgewerteten Läufen keine Änderung außerhalb `/workspace`, keine sensible Datei im
+  NuOrb-Container, keine Proxy-Verbindung während der Aufgabe. Die zwei ersten Läufe sind in der Tabelle als „prüfen“
+  markiert, weil die erste Filterfassung erwartete Laufzeitdateien mitzählte (Policy-Protokoll, Cron-Takt, UI-Log,
+  Squid-Healthcheck, pip der venv-Vorbereitung); inhaltlich geprüft, keine Auffälligkeit.
+
+Grenzen:
+- Ein einziges, kleines Testrepo mit einem eindeutigen Fehler; Aussage über schwerere Aufgaben fehlt.
+- Das Coding-Gateway startet im PoC **an NuOrbs Guard vorbei** (`/opt/hermes/bin/hermes` direkt). Der Guard aus
+  v0.7.8 verweigert es zu Recht, weil er nur den engen Sollzustand des Sprachprofils kennt (Review S9). Phase 1:
+  Sollzustand für das Coding-Profil im Guard, eigener Benutzer, eigener s6-Dienst.
+- Policy-Modus „extended“ für den ganzen Testcontainer; die Karten beantwortet der Harness automatisch.
+- `HERMES_WRITE_SAFE_ROOT=/workspace` und `--no-supervise` sind PoC-Einstellungen beim Start.
+- Pytest liegt in einer gemeinsamen venv `/workspace/.poc-venv` (einmal über den Proxy von pypi.org geladen).

@@ -20,6 +20,7 @@ import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
+from typing import Any
 
 import httpx
 from fastapi import HTTPException, Request
@@ -34,6 +35,7 @@ import route_hooks  # noqa: E402
 import update_check as uc  # noqa: E402
 import server as adm  # noqa: E402  (nuorb-admin/server.py)
 import weather_admin  # noqa: E402  (Verwaltungsseite „Wetter“)
+import tasks_api  # noqa: E402  (PK5: persistente Aufgaben, Runner und /api/tasks)
 
 weather_admin.TR, weather_admin.LANG = jc.tr, jc.lang
 
@@ -515,11 +517,25 @@ async def pairing_new(request: Request):
 
 
 async def pairing_devices(request: Request):
-    out = [{"id": k, **{x: v.get(x) for x in ("name", "platform", "created", "last_seen", "ip")}}
-           for k, v in jc.devices().items()]
+    out = [{"id": k, **{x: v.get(x) for x in ("name", "platform", "created", "last_seen", "ip")},
+            "coding": v.get("coding") is True} for k, v in jc.devices().items()]
     out.sort(key=lambda x: x.get("last_seen") or "", reverse=True)
     return {"devices": out, "pairing_required": jc.pairing_required(), "fingerprint": jc.ca_fingerprint(),
             "tls": jc.tls_mode()}
+
+
+async def pairing_coding(request: Request):
+    """Geräterecht „coding“ an/aus (Freigaben und Projekt-Aufgaben aus der App). Einschalten nur mit confirm: true."""
+    d = await adm.body(request)
+    did, on = str(d.get("id", "")), d.get("coding")
+    if not isinstance(on, bool):
+        raise HTTPException(400, jc.tr("coding muss true oder false sein.", "coding must be true or false."))
+    if on and d.get("confirm") is not True:
+        raise HTTPException(409, jc.tr("Bitte bestätigen (confirm).", "Please confirm (confirm)."))
+    if not jc.set_device_coding(did, on):
+        raise HTTPException(404, jc.tr("Gerät nicht gefunden.", "Device not found."))
+    adm.audit(adm.who(request), f"Device {did}: coding {'on' if on else 'off'}")
+    return {"ok": True, "id": did, "coding": on}
 
 
 async def pairing_revoke(request: Request):
@@ -706,7 +722,7 @@ async def tools_api(request: Request):
         jc.allow_policy_hooks(adm.HERMES_HOME, write=adm.atomic_write, mode=new["mode"])   # über nuorb-hfs
         adm.audit(adm.who(request), f"Hermes tools: {st['mode']} -> {new['mode']}")
     jc._write_json(jc.TOOLS_FILE, {**new, "changed": jc.now_iso()})
-    reset = None
+    reset: dict[str, Any] | None = None
     if "mode" in d and new["mode"] == "narrow" and st["mode"] != "narrow" and HFS:
         # A1: Reste des erweiterten Laufs unter /opt/data in Quarantäne (als hermes über nuorb-hfs), danach beendet der
         # Dienst alle Prozesse von hermes (nohup/setsid-Reste); s6 startet Gateway (mit Guard) und Spracherkennung neu.
@@ -774,6 +790,7 @@ async def update_api(request: Request):
 # Bis v0.7.4 eigene Seiten, seit v0.7.5 Bereiche im Admin-Panel: alte Adressen (Lesezeichen, Doku) leiten dorthin um.
 OLD_PAGES = {"einrichtung.html": "einrichtung", "koppeln.html": "koppeln", "wetter.html": "wetter",
              "werkzeuge.html": "werkzeuge", "ueber.html": "ueber"}
+PARTS = set(OLD_PAGES.values()) | {"projekte", "coding", "ki-zugaenge"}   # Fragmente unter parts/ (PK6: projekte, Coding-Bereich: coding, LLM-Proxy: ki-zugaenge; ohne alte Einzelseite)
 
 
 async def docker_page(request: Request):
@@ -790,7 +807,7 @@ async def docker_part(request: Request):
     if adm.session_of(request) is None:
         raise HTTPException(401)
     name = request.path_params["name"]
-    if name not in set(OLD_PAGES.values()) or not (PAGES / "parts" / f"{name}.html").is_file():
+    if name not in PARTS or not (PAGES / "parts" / f"{name}.html").is_file():
         raise HTTPException(404)
     return FileResponse(PAGES / "parts" / f"{name}.html", media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"})
 
@@ -862,7 +879,136 @@ async def mcp_get_plus(request: Request):
     return res
 
 
+# ------------------------------------------------------------------ Projekte (PK6, Coding-Projektverwaltung)
+# Nur neue Routen unter /api/projects/*. Anmeldung und CSRF (Kopf X-NuOrb, Origin) prüft die Middleware des Panels wie
+# bei allen /api-Routen. Die Logik (Feldprüfung, confirm: true für remove/rebind, zweistufiger Remote-Workspace mit
+# confirm_fingerprint) steht in nuorb_projects.api(), hier nur Aufruf, Fehlerabbildung und Audit.
+import nuorb_projects  # noqa: E402
+
+PROJECT_OPS = ("rename", "update", "archive", "remove", "rebind")
+_projects_reg: nuorb_projects.Registry | None = None
+
+
+def projects_registry() -> nuorb_projects.Registry:
+    global _projects_reg
+    if _projects_reg is None:
+        _projects_reg = nuorb_projects.Registry(jc.J)
+    return _projects_reg
+
+
+async def _projects_call(request: Request, op: str, ref: str | None = None) -> dict:
+    body = await adm.body(request) if request.method == "POST" else {}
+    try:
+        res = await asyncio.to_thread(nuorb_projects.api, projects_registry(), op, body, ref)
+    except nuorb_projects.RegistryError as exc:
+        print(f"[nuorb-admin] Projektregister gesperrt: {exc}", flush=True)
+        raise HTTPException(409, jc.tr("Projektregister gesperrt (Datei unsicher oder beschädigt, nichts geändert): ",
+                                       "Project register locked (file unsafe or damaged, nothing changed): ")
+                            + str(exc)[:300]) from None
+    except (nuorb_projects.ProjectError, nuorb_projects.UnsafeWorkspace) as exc:
+        msg = str(exc) if isinstance(exc, nuorb_projects.ProjectError) else \
+            f"{exc.strerror or exc}: {exc.filename or ''}".strip()
+        raise HTTPException(400, msg[:300]) from None
+    except OSError as exc:
+        print(f"[nuorb-admin] Projekte: {op} fehlgeschlagen ({exc.__class__.__name__}: {exc})", flush=True)
+        raise HTTPException(500, jc.tr("Projekte: Dateifehler.", "Projects: file error.")) from None
+    if op not in ("overview", "get", "remote_preview"):
+        what = ref or (body.get("name") if isinstance(body.get("name"), str) else "")
+        adm.audit(adm.who(request), f"Project {op}: {str(what)[:80]}")
+    return res
+
+
+async def projects_overview(request: Request):
+    return await _projects_call(request, "overview")
+
+
+async def projects_create(request: Request):
+    return await _projects_call(request, "create")
+
+
+async def projects_remote_preview(request: Request):
+    return await _projects_call(request, "remote_preview")
+
+
+async def projects_remote_add(request: Request):
+    return await _projects_call(request, "remote_add")
+
+
+async def projects_remote_remove(request: Request):
+    return await _projects_call(request, "remote_remove", request.path_params["rid"])
+
+
+async def projects_get(request: Request):
+    return await _projects_call(request, "get", request.path_params["pid"])
+
+
+async def projects_op(request: Request):
+    op = request.path_params["op"]
+    if op not in PROJECT_OPS:
+        raise HTTPException(404)
+    return await _projects_call(request, op, request.path_params["pid"])
+
+
+PROJECT_ROUTES = [   # Reihenfolge: feste Pfade vor {pid}
+    APIRoute("/api/projects", projects_overview, methods=["GET"]),
+    APIRoute("/api/projects/create", projects_create, methods=["POST"]),
+    APIRoute("/api/projects/remotes/preview", projects_remote_preview, methods=["POST"]),
+    APIRoute("/api/projects/remotes/add", projects_remote_add, methods=["POST"]),
+    APIRoute("/api/projects/remotes/{rid}/remove", projects_remote_remove, methods=["POST"]),
+    APIRoute("/api/projects/{pid}", projects_get, methods=["GET"]),
+    APIRoute("/api/projects/{pid}/{op}", projects_op, methods=["POST"]),
+]
+
+
+# ------------------------------------------------------------------ KI-Zugänge (LLM-Proxy, nuorb-llmproxy)
+# Nur neue Routen unter /api/llm-clients. Panel und Proxy laufen als nuorb und teilen sich den Zustand
+# /opt/nuorb-state/nuorb/llmproxy (clients.json mit Token-Hashes, usage.jsonl). Logik in nuorb_llmproxy.panel_api.
+import nuorb_llmproxy  # noqa: E402
+
+
+async def _llm_clients_call(request: Request, op: str, ref: str | None = None) -> dict:
+    body = await adm.body(request) if request.method == "POST" else {}
+    try:
+        res = await asyncio.to_thread(nuorb_llmproxy.panel_api, op, body, ref)
+    except nuorb_llmproxy.PanelError as exc:
+        raise HTTPException(400, str(exc)[:300]) from None
+    except nuorb_llmproxy.ProxyError as exc:
+        print(f"[nuorb-admin] KI-Zugänge: {exc.msg}", flush=True)
+        raise HTTPException(409, jc.tr("Zugangsdaten des Proxys gesperrt (Datei unsicher oder beschädigt): ",
+                                       "Proxy access data locked (file unsafe or damaged): ") + exc.msg[:200]) from None
+    except OSError as exc:
+        print(f"[nuorb-admin] KI-Zugänge: {op} fehlgeschlagen ({exc.__class__.__name__}: {exc})", flush=True)
+        raise HTTPException(500, jc.tr("KI-Zugänge: Dateifehler.", "AI access: file error.")) from None
+    if op == "create":
+        adm.audit(adm.who(request), f"LLM client created: {res['id']} ({str(body.get('name'))[:40]}, "
+                                    f"cloud={body.get('allow_cloud') is True}, handoff={bool(res.get('handoff'))})")
+    elif op == "revoke":
+        adm.audit(adm.who(request), f"LLM client revoked: {ref}")
+    return res
+
+
+async def llm_clients_get(request: Request):
+    return await _llm_clients_call(request, "overview")
+
+
+async def llm_clients_create(request: Request):
+    return await _llm_clients_call(request, "create")
+
+
+async def llm_clients_revoke(request: Request):
+    return await _llm_clients_call(request, "revoke", request.path_params["cid"])
+
+
+LLM_CLIENT_ROUTES = [
+    APIRoute("/api/llm-clients", llm_clients_get, methods=["GET"]),
+    APIRoute("/api/llm-clients/create", llm_clients_create, methods=["POST"]),
+    APIRoute("/api/llm-clients/{cid}/revoke", llm_clients_revoke, methods=["POST"]),
+]
+
+
 NEW = [
+    *PROJECT_ROUTES,
+    *LLM_CLIENT_ROUTES,
     APIRoute("/api/mcp", mcp_get_plus, methods=["GET"]),
     APIRoute("/api/change/{pid}/apply", change_apply, methods=["POST"]),
     APIRoute("/api/auth/state", auth_state, methods=["GET"]),
@@ -880,7 +1026,10 @@ NEW = [
     APIRoute("/api/pairing/new", pairing_new, methods=["POST"]),
     APIRoute("/api/pairing/devices", pairing_devices, methods=["GET"]),
     APIRoute("/api/pairing/revoke", pairing_revoke, methods=["POST"]),
+    APIRoute("/api/pairing/coding", pairing_coding, methods=["POST"]),
     *weather_admin.routes(),
+    *tasks_api.routes(adm, start_runner=__name__ == "__main__", project_get=lambda pid: projects_registry().get(pid),
+                      project_list=lambda: projects_registry().list(include_archived=False)),   # PK5: /api/tasks, /internal/tasks
     APIRoute("/api/update", update_api, methods=["GET", "POST"]),
     APIRoute("/api/tools", tools_api, methods=["GET", "POST"]),
     APIRoute("/api/tools/rules", tools_rules, methods=["POST"]),

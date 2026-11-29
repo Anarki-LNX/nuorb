@@ -14,6 +14,8 @@ from __future__ import annotations
 import py_compile
 import re
 import unittest
+from pathlib import Path
+from typing import Any
 
 from _lade import APP, DOCKER, SRC
 
@@ -306,6 +308,192 @@ class MigrationsTests(unittest.TestCase):
                 self.assertIsNone(re.search(muster, src, re.I), f"{name}: {muster}")
             self.assertNotIn("/home/", src, name)
             self.assertNotIn(".work/v078", src, name)
+
+
+class StimmDateien(unittest.TestCase):
+    """v0.7.8 (Nebenfund B): Die Oberfläche (nuorb) öffnet Piper-Stimmen im Modell-Volume (gehört hermes) nur über
+    src/ui/voice_files.py: Name statt Pfad, Ordner und Dateien mit O_NOFOLLOW, nur reguläre Dateien, Größenlimit,
+    Übergabe an Piper über /proc/self/fd. Logik hier ohne fastapi/piper, der Server im Image in test_ui."""
+
+    T: Path
+    vf: Any   # Modul aus lade(), kein statischer Typ
+    os: Any
+
+    @classmethod
+    def setUpClass(cls):
+        import os
+        from _lade import lade, temp_ordner
+        cls.os = os
+        cls.vf = lade("voice_files_test", SRC / "ui/voice_files.py", {})
+        cls.T = temp_ordner("voices")
+
+    def ordner(self, name: str):
+        d = self.T / name / "voices"
+        d.mkdir(parents=True)
+        return d
+
+    def stimme(self, d, name="de_DE-thorsten-medium", model=b"ONNX", config=b'{"audio": {}}'):
+        (d / f"{name}.onnx").write_bytes(model)
+        (d / f"{name}.onnx.json").write_bytes(config)
+
+    def test_namen(self):
+        n = self.vf.voice_name
+        for ok, want in (("de_DE-thorsten-medium", "de_DE-thorsten-medium"), ("x.onnx", "x"),
+                         ("/opt/models/voices/a_b-c.onnx", "a_b-c"), ("v1.2", "v1.2")):
+            self.assertEqual(n(ok), want, ok)
+        for bad in ("", ".", "..", "../x", "a..b", ".versteckt", "a b", "a/../b/", "x.onnx.json", "ä", "a" * 81, None, 3, "/"):
+            self.assertIsNone(n(bad), bad)
+
+    def test_echte_stimme(self):
+        d = self.ordner("echt")
+        self.stimme(d)
+        self.assertTrue(self.vf.voice_ready(str(d), "de_DE-thorsten-medium"))
+        with self.vf.voice_paths(str(d), "de_DE-thorsten-medium") as (m, c):
+            self.assertRegex(m, r"^/proc/self/fd/\d+$")
+            with open(m, "rb") as f:
+                self.assertEqual(f.read(), b"ONNX")
+            with open(c, "rb") as f:
+                self.assertEqual(f.read(), b'{"audio": {}}')
+        self.assertFalse(self.vf.voice_ready(str(d), "fehlt"))
+
+    def test_symlink_als_stimmdatei(self):
+        d = self.ordner("link")
+        geheim = self.T / "link" / "internal.token"
+        geheim.write_text("GEHEIM")
+        (d / "falle.onnx").write_bytes(b"ONNX")
+        (d / "falle.onnx.json").symlink_to(geheim)
+        (d / "falle2.onnx").symlink_to(geheim)
+        (d / "falle2.onnx.json").write_text("{}")
+        (d / "shadow.onnx").write_bytes(b"x")
+        (d / "shadow.onnx.json").symlink_to("/etc/shadow")
+        for name in ("falle", "falle2", "shadow"):
+            self.assertFalse(self.vf.voice_ready(str(d), name), name)
+            with self.assertRaises(self.vf.UnsafeVoice):
+                with self.vf.voice_paths(str(d), name):
+                    pass
+
+    def test_stimmen_ordner_als_symlink(self):
+        d = self.ordner("ordnerlink")
+        echt = self.T / "ordnerlink" / "nuorb-certs"
+        echt.mkdir()
+        self.stimme(echt)
+        d.rmdir()
+        d.symlink_to(echt)
+        self.assertFalse(self.vf.voice_ready(str(d), "de_DE-thorsten-medium"))
+        with self.assertRaises(self.vf.UnsafeVoice):
+            self.vf.open_voice(str(d), "de_DE-thorsten-medium")
+
+    def test_fifo_und_ordner_blockieren_nicht(self):
+        d = self.ordner("fifo")
+        (d / "f.onnx").write_bytes(b"x")
+        self.os.mkfifo(d / "f.onnx.json")
+        (d / "o.onnx").mkdir()
+        (d / "o.onnx.json").write_text("{}")
+        self.assertFalse(self.vf.voice_ready(str(d), "f"))     # kehrt sofort zurück (O_NONBLOCK, fstat)
+        self.assertFalse(self.vf.voice_ready(str(d), "o"))
+
+    def test_groessenlimit(self):
+        d = self.ordner("gross")
+        self.stimme(d, "g", config=b" " * (self.vf.MAX_CONFIG + 1))
+        self.assertFalse(self.vf.voice_ready(str(d), "g"))
+        with open(d / "m.onnx", "wb") as f:
+            f.truncate(self.vf.MAX_MODEL + 1)                     # dünn besetzt, belegt keinen Platz
+        (d / "m.onnx.json").write_text("{}")
+        self.assertFalse(self.vf.voice_ready(str(d), "m"))
+
+    def test_deskriptoren_werden_geschlossen(self):
+        d = self.ordner("fds")
+        self.stimme(d)
+        vorher = len(self.os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            self.vf.voice_ready(str(d), "de_DE-thorsten-medium")
+            self.vf.voice_ready(str(d), "fehlt")
+            with self.vf.voice_paths(str(d), "de_DE-thorsten-medium"):
+                pass
+        self.assertEqual(len(self.os.listdir("/proc/self/fd")), vorher)
+
+    def test_server_nutzt_nur_voice_files(self):
+        src = (SRC / "ui/server.py").read_text(encoding="utf-8")
+        code = "\n".join(l.split("#", 1)[0] for l in src.splitlines())
+        self.assertIn("import voice_files", code)
+        self.assertEqual(code.count("PiperVoice.load("), 1)                 # nur in _load_piper
+        load = code[code.index("def _load_piper"):code.index("class PiperTTS")]
+        self.assertIn("voice_files.voice_paths(VOICE_DIR, name)", load)
+        self.assertIn("config_path=config", load)
+        self.assertNotIn(".is_file()", code[code.index("def cur_voice"):code.index("def cur_length_scale")])
+        self.assertNotIn('piper-voices" /', code)                           # kein Pfad mehr aus dem Stimmnamen
+        tts = code[code.index("async def tts("):code.index('@app.get("/nuorb-ca.crt")')]
+        self.assertIn("voice_files.voice_name(v) != v", tts)
+        start = (DOCKER / "rootfs/opt/nuorb/bin/start-ui").read_text(encoding="utf-8")
+        self.assertIn("export NUORB_VOICE_DIR=/opt/models/voices", start)
+        self.assertIn('"voice_files.py"', (DOCKER / "tools/prepare-src.py").read_text(encoding="utf-8"))
+
+
+class CodingBereich(unittest.TestCase):
+    """Coding-Bereich Phase 1 (Masterauftrag Abschnitt 20): Seite im Panel, Hash mit Unterpfad, Weiterleitung der Oberfläche."""
+    PAGES = APP / "pages"
+
+    def test_js_syntax(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node fehlt")
+        for p in (self.PAGES / "coding.js", self.PAGES / "admin-extra.js", SRC / "admin/static/admin.js"):
+            r = subprocess.run([node, "--check", str(p)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, f"{p.name}: {r.stderr}")
+
+    def test_nur_textcontent_und_keine_gedankenstriche(self):
+        js = (self.PAGES / "coding.js").read_text(encoding="utf-8")
+        html = (self.PAGES / "parts/coding.html").read_text(encoding="utf-8")
+        for verboten in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function", "document.write", "onclick="):
+            self.assertNotIn(verboten, js)
+            self.assertNotIn(verboten, html)
+        self.assertNotRegex(html, r"<script|\son[a-z]+=")
+        for name, text in (("coding.js", js), ("coding.html", html)):
+            self.assertNotRegex(text, "[\u2013\u2014]", f"{name}: Gedankenstrich")
+            self.assertNotRegex(text, "(?i)jarvis")
+
+    def test_ids_der_seite_passen(self):
+        js = (self.PAGES / "coding.js").read_text(encoding="utf-8")
+        html = (self.PAGES / "parts/coding.html").read_text(encoding="utf-8")
+        ids = set(re.findall(r'id="([^"]+)"', html))
+        benutzt = set(re.findall(r'\$\("(cd[A-Za-z]+)"\)', js))
+        self.assertTrue(benutzt)
+        self.assertEqual(benutzt - ids, set(), "coding.js greift auf Elemente zu, die das Fragment nicht hat")
+        en = re.search(r"const EN = \{(.*?)\n  \};", js, re.S).group(1)
+        de = re.search(r"const DE = \{(.*?)\n  \};", js, re.S).group(1)
+        keys = lambda t: set(re.findall(r"(\w+):", t))
+        self.assertEqual(keys(en), keys(de), "EN und DE vollständig")
+        self.assertEqual(set(re.findall(r'data-t="([^"]+)"', html)) - keys(en), set())
+
+    def test_freigabe_trifft_genau_die_angezeigte(self):
+        js = (self.PAGES / "coding.js").read_text(encoding="utf-8")
+        self.assertIn("const body = { decision, request_id: pa.request_id };", js)
+        self.assertNotIn("choice:", js)
+        self.assertNotRegex(js, r"[{,]\s*key:")
+
+    def test_navigation_und_fragment(self):
+        extra = (self.PAGES / "admin-extra.js").read_text(encoding="utf-8")
+        self.assertRegex(extra, r'(?s)id: "coding", group: "Coding".*?render: page\("coding"\)')
+        self.assertRegex((APP / "admin_main.py").read_text(encoding="utf-8"), r'PARTS = .*"coding"')
+
+    def test_hash_mit_unterpfad_rueckwaertskompatibel(self):
+        t = (SRC / "admin/static/admin.js").read_text(encoding="utf-8")
+        self.assertIn('const hashView = () => location.hash.slice(1).split("/")[0];', t)
+        self.assertIn('window.addEventListener("hashchange", () => show(hashView()));', t)
+        self.assertIn('await show(hashView() || "uebersicht");', t)
+        self.assertNotIn("show(location.hash.slice(1)", t)
+        self.assertIn("sub: () =>", t)
+
+    def test_oberflaeche_leitet_nur_weiter(self):
+        ui = (APP / "ui_main.py").read_text(encoding="utf-8")
+        self.assertIn("*ui_tasks.install(ui, jc, _device)", ui)
+        fwd = (APP / "ui_tasks.py").read_text(encoding="utf-8")
+        self.assertNotIn("nuorb_tasks", fwd, "die Oberfläche hat keinen eigenen Aufgabenspeicher")
+        self.assertNotIn("quarantine", re.search(r"ACTIONS = \(([^)]*)\)", fwd).group(1))
+        self.assertIn('"/internal/tasks"', fwd)
+        self.assertIn('"X-NuOrb-Device": device', fwd)
 
 
 if __name__ == "__main__":

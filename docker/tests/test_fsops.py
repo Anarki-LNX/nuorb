@@ -390,6 +390,9 @@ class GatewaySlots(unittest.TestCase):
             self.assertIn(f'"{line}"', text)
             self.assertIn(line, (Path(self.VORLAGE) / "run").read_text())
         self.assertIn('gateway_cmd = "hermes gateway run --replace"', text)
+        # Abweichung von Hermes' Rendering, gewollt (Review Phase 1, P4): umask vor dem Start
+        run = (Path(self.VORLAGE) / "run").read_text()
+        self.assertLess(run.index("\numask 022\n"), run.index("hermes gateway run"))
 
     def test_profile_gateways_run(self):
         from _lade import DOCKER
@@ -539,7 +542,8 @@ class LaufzeitOrdner(unittest.TestCase):
             fs.run_dirs(IDS)   # zweiter Start: vorhandene Ordner werden genommen
         finally:
             fs.RUN = alt
-        for name, mode in (("nuorb", 0o755), ("nuorb-guard", 0o755), ("nuorb-policy", 0o750), ("nuorb-hfs", 0o2750)):
+        for name, mode in (("nuorb", 0o755), ("nuorb-guard", 0o755), ("nuorb-policy", 0o750), ("nuorb-hfs", 0o2750),
+                           ("nuorb-policy-grant", 0o750)):
             st = (run / name).stat()
             self.assertEqual(stat.S_IMODE(st.st_mode), mode, name)
 
@@ -906,6 +910,11 @@ class HermesOrdner(unittest.TestCase):
     an. Symlink, Datei oder Ordner mit falschem Modus an der Stelle: beiseite bzw. Modus fest, nichts gelöscht, Ziele
     von Symlinks unberührt, idempotent."""
 
+    d: Path
+    area: Path
+    models: Path
+    fremd: Path
+
     def setUp(self):
         self.d = neu(f"hermesdirs-{self._testMethodName}")
         self.area, self.models = self.d / "state-hermes", self.d / "models"
@@ -984,8 +993,12 @@ class HermesOrdner(unittest.TestCase):
 
     def test_fremder_besitzer_wird_beiseitegelegt(self):
         (self.area / "cache/weather").mkdir(parents=True)
-        with self.assertRaises(OSError):   # erwarteter Besitzer ein anderer: beiseite, neu anlegen scheitert (kein chown)
+        if os.geteuid() == 0:   # als root (Test-Image): neu anlegen gelingt mit dem erwarteten Besitzer
             fs.ensure_hermes_dirs(str(self.area), str(self.models), uid=U + 1)
+            self.assertEqual((self.area / "cache/weather").stat().st_uid, U + 1)
+        else:
+            with self.assertRaises(OSError):   # ohne root: beiseite, neu anlegen scheitert (kein chown)
+                fs.ensure_hermes_dirs(str(self.area), str(self.models), uid=U + 1)
         self.assertTrue((self.area / ".nuorb-off-cache/weather").is_dir())     # beiseite, nicht gelöscht
 
     def test_idempotent(self):

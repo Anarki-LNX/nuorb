@@ -46,6 +46,10 @@ def _list(v) -> list[str] | None:
     return [str(x) for x in v] if isinstance(v, list) else None
 
 
+def _dict(v) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
 def mode_of(pt: dict) -> str | None:
     api = _list(pt.get("api_server"))
     if api is None:
@@ -83,18 +87,18 @@ def toolset_problems(cfg: dict, data_dir: Path = DATA, policy_mode: str | None =
     for plat in pt:
         if plat not in want and _list(pt.get(plat)) != []:
             out.append(f"platform_toolsets.{plat} (unknown platform) must be an empty list, found {pt.get(plat)!r}")
-    agent = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+    agent = _dict(cfg.get("agent"))
     disabled = set(_list(agent.get("disabled_toolsets")) or [])
     missing = [t for t in jc.disabled_toolsets(mode) if t not in disabled]
     if missing:
         out.append(f"agent.disabled_toolsets lacks {', '.join(missing)} ({mode} mode)")
-    appr = cfg.get("approvals") if isinstance(cfg.get("approvals"), dict) else {}
+    appr = _dict(cfg.get("approvals"))
     for key in jc.APPROVAL_LIMITS:   # Hermes liest alles außer approve/off/allow/yes als deny (approval_context.py:369-376)
         if str(appr.get(key, "deny")).lower().strip() in {"approve", "off", "allow", "yes", "true"}:
             out.append(f"approvals.{key} must be deny (unattended runs must never approve)")
     if str(appr.get("mode", "manual")).lower().strip() in {"off", "false", "no", "0"}:
         out.append("approvals.mode must not be off")
-    cron = cfg.get("cron") if isinstance(cfg.get("cron"), dict) else {}
+    cron = _dict(cfg.get("cron"))
     if cron.get("allow_agent_scheduling"):
         out.append("cron.allow_agent_scheduling must be off")
     if strict:
@@ -372,7 +376,7 @@ def problems(data_dir: Path = DATA, check_service: bool = True) -> list[str]:
     out += profile_problems(data_dir, pmode != "extended")
     out += toolset_problems(cfg, data_dir, pmode)
     out += env_problems()
-    strict = pmode != "extended" or mode_of(cfg.get("platform_toolsets") if isinstance(cfg.get("platform_toolsets"), dict) else {}) != "extended"
+    strict = pmode != "extended" or mode_of(_dict(cfg.get("platform_toolsets"))) != "extended"
     if strict:
         out += [f"{k} is set in the environment (not allowed in narrow mode)" for k in jc.ENV_NARROW
                 if str(os.environ.get(k, "")).lower() in TRUTHY]

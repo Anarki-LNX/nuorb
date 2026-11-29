@@ -165,5 +165,37 @@ def host_anfrage(host):
     return TestClient(ui.app, base_url=BASE, client=("192.168.1.60", 1)).get("/api/info", headers={"Host": host})
 
 
+class Stimmen(unittest.TestCase):
+    """v0.7.8: Stimmen nur über voice_files (Name statt Pfad, kein Symlink aus dem Modell-Volume von hermes)."""
+
+    def setUp(self):
+        self.d = T / f"voices-{self._testMethodName}"
+        self.d.mkdir()
+        self.alt = ui.VOICE_DIR
+        ui.VOICE_DIR = str(self.d)
+        (T / "ui.json").write_text('{"piper_voice": "falle"}')
+        geheim = T / "geheim.token"
+        geheim.write_text("GEHEIM")
+        (self.d / "falle.onnx").write_bytes(b"x")
+        (self.d / "falle.onnx.json").symlink_to(geheim)
+
+    def tearDown(self):
+        ui.VOICE_DIR = self.alt
+        (T / "ui.json").unlink(missing_ok=True)
+
+    def post(self, body):
+        c = TestClient(ui.app, base_url=BASE, client=("192.168.1.60", 50000))
+        return c.post("/api/tts", json=body, headers={"Origin": BASE})
+
+    def test_falle_in_ui_json_gilt_nicht(self):
+        self.assertEqual(ui.cur_voice(), ui.DEFAULT_VOICE)
+        self.assertFalse(ui.voice_ready("falle"))
+
+    def test_probehoeren_mit_falle_oder_pfad(self):
+        self.assertEqual(self.post({"text": "Hallo", "voice": "falle"}).status_code, 404)
+        for bad in ("../falle", "/etc/shadow", "a b", ".x"):
+            self.assertEqual(self.post({"text": "Hallo", "voice": bad}).status_code, 400, bad)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -374,6 +374,7 @@ class Ids:
     hermes_g: int = 10000
     pol: int = 10011
     pol_g: int = 10011
+    hermescode_g: int | None = None   # Gruppe des Coding-Gateways (falls angelegt): liest Proxy-Tokens (llmproxy-out)
 
     @classmethod
     def from_system(cls) -> "Ids":
@@ -384,8 +385,12 @@ class Ids:
             pw = pwd.getpwnam(n)
             return pw.pw_uid, pw.pw_gid
         nu, he, po = u("nuorb"), u("hermes"), u("nuorbpol")
+        try:
+            hc = grp.getgrnam("hermescode").gr_gid
+        except KeyError:
+            hc = None
         return cls(0, 0, nu[0], grp.getgrnam("nuorb").gr_gid, he[0], grp.getgrnam("hermes").gr_gid, po[0],
-                   grp.getgrnam("nuorbpol").gr_gid)
+                   grp.getgrnam("nuorbpol").gr_gid, hc)
 
 
 # Dateien in nuorb/config, die Hermes lesen muss (MCP „nuorb“, Wetter, Stimme, Werkzeugmodus). Alles andere 0600.
@@ -439,12 +444,30 @@ def layout_dirs(ids: Ids) -> list[tuple[str, int, int, int]]:
         ("nuorb/logs/ui", ids.nuorb, ids.nuorb_g, 0o750),
         ("nuorb/logs/admin", ids.nuorb, ids.nuorb_g, 0o750),
         ("nuorb/legacy", ids.nuorb, ids.nuorb_g, 0o700),        # unveränderte Kopien aus v0.7.7 (policy-rules.json)
+        # PK6: Projektregister (nuorb_projects.py) und known_hosts je Remote-Workspace, nur nuorb
+        ("nuorb/projects", ids.nuorb, ids.nuorb_g, 0o700),
+        ("nuorb/projects/known_hosts", ids.nuorb, ids.nuorb_g, 0o700),
+        # LLM-Proxy (nuorb_llmproxy.py): clients.json (nur Hashes), usage.jsonl, nur nuorb
+        ("nuorb/llmproxy", ids.nuorb, ids.nuorb_g, 0o700),
+        ("nuorb/tasks", ids.nuorb, ids.nuorb_g, 0o700),         # PK5: Aufgaben (nuorb_tasks.py), nur nuorb
         ("hermes", ids.hermes, ids.nuorb_g, 0o750),             # Bereich von hermes: Cache, STT-Protokoll, Download-Stand
         # Policy (/opt/nuorb-policy zeigt im Image hierher): rules.json und mode.json schreibt das Panel (nuorb, 0644),
         # der Ordner ist für hermes nicht schreibbar (prüft nuorb_policyd.untrusted). Zustand nur nuorbpol.
         ("policy", ids.nuorb, ids.pol_g, 0o755),
         ("policy/state", ids.pol, ids.nuorb_g, 0o2750),         # nur der Policy-Dienst schreibt, das Panel liest (Gruppe)
     ]
+
+
+def workspace_dirs(ids: Ids) -> list[tuple[str, int, int, int]]:
+    """PK6: Wurzel lokaler Coding-Projekte (nuorb_projects.LOCAL_ROOT). Im Zustands-Volume, weil das Dateisystem des
+    Images schreibgeschützt ist (compose.yaml read_only); hermes kommt nicht hinein (0700 nuorb). Nicht Teil der
+    Migration (layout_dirs), ensure_layout legt sie bei jedem Start an. Nichts darunter wird angefasst."""
+    out = [("workspace", ids.nuorb, ids.nuorb_g, 0o700)]
+    # LLM-Proxy: Übergabe von Client-Tokens an das Coding-Gateway (hermescode). setgid, damit neue Dateien die Gruppe
+    # hermescode erben; nuorb schreibt sie 0640. hermes (Sprach-Gateway) ist nicht in der Gruppe und liest nichts.
+    if ids.hermescode_g is not None:
+        out.append(("llmproxy-out", ids.nuorb, ids.hermescode_g, 0o2750))
+    return out
 
 
 def _mkdirs(base: int, ids: Ids, only: str | None = None) -> None:
@@ -481,6 +504,8 @@ def ensure_layout(base: int, ids: Ids) -> None:
     """Feste Ordner mit Besitz und Modus, Lesedateien für Hermes (0640, Gruppe hermes), Regeldatei für nuorbpol.
     Idempotent, bei jedem Start. Nichts rekursiv."""
     _mkdirs(base, ids)
+    for name, uid, gid, mode in workspace_dirs(ids):
+        os.close(mkdir_at(base, name, mode, uid, gid))
     cfd = open_dir("nuorb/config", dir_fd=base)
     try:
         for f in HERMES_READS:
@@ -839,6 +864,9 @@ def run_dirs(ids: Ids) -> None:
         # Ordner scheitert das Schreiben still und ein blockiertes Gateway gälte als gesund (wie v0.7.7: hermes, 0755).
         os.close(mkdir_at(rfd, "nuorb-guard", 0o755, ids.hermes, ids.hermes_g))
         os.close(mkdir_at(rfd, "nuorb-policy", 0o750, ids.pol, ids.hermes_g))    # hermes verbindet sich (Gruppe)
+        # Freigaben (PK7): nur nuorb (Panel, Aufgabenverwaltung) erreicht diesen Socket, hermes nicht (nicht in der
+        # Gruppe nuorb); der Dienst prüft zusätzlich SO_PEERCRED
+        os.close(mkdir_at(rfd, "nuorb-policy-grant", 0o750, ids.pol, ids.nuorb_g))
         os.close(mkdir_at(rfd, "nuorb-hfs", 0o2750, ids.hermes, ids.nuorb_g))    # Dienst als hermes, Panel (Gruppe)
     finally:
         os.close(rfd)
@@ -945,7 +973,7 @@ def init(ids: Ids | None = None) -> int:
     ids = ids or Ids.from_system()
     # setgid auf Ordner fremder Gruppen setzen dürfen (ohne CAP_FSETID): root nimmt die Gruppen kurz auf
     try:
-        os.setgroups(sorted({ids.hermes_g, ids.nuorb_g, ids.pol_g}))
+        os.setgroups(sorted({g for g in (ids.hermes_g, ids.nuorb_g, ids.pol_g, getattr(ids, "hermescode_g", None)) if g is not None}))
     except OSError as exc:
         log(f"setgroups failed ({exc}), setgid bits may be missing")
     if not is_mountpoint(STATE) and os.environ.get("NUORB_STATE_ALLOW_UNMOUNTED") != "1":
