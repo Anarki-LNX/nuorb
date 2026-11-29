@@ -495,7 +495,7 @@ class FreigabePK7(unittest.TestCase):
         self.assertEqual(g, {"session": "nuorb-task-x", "task": self.tid, "tool": "memory", "args": self.ARGS,
                              "by_kind": "device", "by_id": DEV, "rule_key": self.RK})
         self.assertEqual([c[0] for c in self.pol.calls], ["pending", "grant"])     # Reihenfolge: erst Freigabe
-        self.assertEqual(self.hermes(), [{"request_id": "p1", "choice": "once", "request_id": "p1", "execution_generation": 2}])
+        self.assertEqual(self.hermes(), [{"request_id": "p1", "choice": "once", "execution_generation": 2}])
         b = self.store.get(self.tid)["commands"]["o-1"]["binding"]
         self.assertEqual((b["grant_id"], b["rule_key"], b["by"]), ("g_" + "a" * 24, self.RK, {"kind": "device", "id": DEV}))
         self.assertNotIn("geheim-123", json.dumps(self.store.get(self.tid)))      # keine Argumente im Aufgabenspeicher

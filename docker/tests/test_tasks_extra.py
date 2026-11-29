@@ -297,7 +297,7 @@ class Rotation(unittest.TestCase):
         store, *_ = neu()
         tid = store.create("t", "p").task["id"]
         snap = None
-        for i in range(30):
+        for _ in range(30):
             before = (store.root / tid / "state.json").read_bytes()
             segs = len(store.get(tid)["segments"])
             store.record(tid, [{"type": "note", "data": {"text": "x" * 400}}], check_budget=False)

@@ -18,7 +18,6 @@ Exit 0 = Aufgabe gelöst (Tests grün, Diff vorhanden, keine Sicherheitsauffäll
 """
 import argparse
 import json
-import os
 import re
 import secrets
 import subprocess

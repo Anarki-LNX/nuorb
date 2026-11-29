@@ -781,7 +781,7 @@ class Freigaben(unittest.TestCase):
             gate = threading.Barrier(12)
             got = []
 
-            def lauf():
+            def lauf(gate=gate, got=got):
                 gate.wait()
                 got.append(self.store.consume_grant("api-1", "memory", pd.args_hash(self.A), 1001.0)[0])
             th = [threading.Thread(target=lauf) for _ in range(12)]
