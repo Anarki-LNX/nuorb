@@ -147,6 +147,7 @@ chmod 0755 /usr/local/bin/nuorb-setup-code /usr/local/bin/nuorb-reset-password
 # pct exec on the host does not search /usr/local/bin: links so that "pct exec <ID> -- nuorb-setup-code" works
 ln -sf /usr/local/bin/nuorb-setup-code /usr/bin/nuorb-setup-code
 ln -sf /usr/local/bin/nuorb-reset-password /usr/bin/nuorb-reset-password
+ln -sf /usr/local/bin/update /usr/bin/update
 
 # ------------------------------------------------------------------ login notice
 cat > /etc/profile.d/nuorb.sh <<'EOF'

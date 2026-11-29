@@ -726,6 +726,8 @@ start() {
   fi
   CNAME="$cname"
   ulog "started version $(get_env NUORB_VERSION) ($st)"
+  # Proxmox-Container aus der Vorlage: "update" auch nach pct enter finden (dort fehlt /usr/local/bin im Suchpfad)
+  if [ "$(id -u)" = 0 ] && [ -x /usr/local/bin/update ] && [ ! -e /usr/bin/update ]; then ln -s /usr/local/bin/update /usr/bin/update 2>/dev/null || true; fi
 }
 
 finish() {

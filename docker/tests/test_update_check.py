@@ -159,6 +159,20 @@ class UpdateAnfordern(unittest.TestCase):
         self.assertIsNone(st["pending"])
         self.assertIn("install.sh", st["commands"]["update"])
 
+    def test_alter_fehlschlag_nach_handupdate_verschwindet(self):
+        # Henrys Fall: Knopf auf v0.7.5 scheiterte, danach von Hand auf v0.7.6 aktualisiert
+        fehl = {"state": "failed", "release": "v0.7.5", "time": "2026-11-29T08:45:44Z", "message": "the installer stopped"}
+        self.hilfe(fehl)
+        os.environ["NUORB_BUILD"] = "0.7.6"
+        self.assertIsNone(uc.state()["helper"]["status"])
+        os.environ["NUORB_BUILD"] = "0.7.5"
+        self.assertIsNone(uc.state()["helper"]["status"])
+        os.environ["NUORB_BUILD"] = "0.7.3"   # die angeforderte Version läuft noch nicht: Fehler bleibt sichtbar
+        self.assertEqual(uc.state()["helper"]["status"]["state"], "failed")
+        (uc.CONTROL / "status" / "status.json").write_text(json.dumps({**fehl, "state": "done"}))
+        os.environ["NUORB_BUILD"] = "0.7.5"   # Erfolg bleibt sichtbar
+        self.assertEqual(uc.state()["helper"]["status"]["state"], "done")
+
     def test_symlinks_werden_nicht_gelesen(self):
         self.hilfe()
         (uc.CONTROL / "status" / "helper.json").unlink()
