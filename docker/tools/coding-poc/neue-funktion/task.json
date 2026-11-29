@@ -1,0 +1,17 @@
+{
+ "titel": "(b) Neue Funktion nach Beschreibung, mit eigenen Tests",
+ "prompt": "Im Git-Repository {repo} (Python-Paket 'textwerk') soll eine neue Funktion slug(text) entstehen, in textwerk/werkzeuge.py, exportiert in textwerk/__init__.py (from textwerk import slug muss gehen). Regeln: Ergebnis klein geschrieben; ä wird ae, ö wird oe, ü wird ue, ß wird ss (auch Großbuchstaben Ä Ö Ü); jede Folge von Zeichen, die keine Buchstaben a bis z oder Ziffern sind, wird zu genau einem Bindestrich; kein Bindestrich am Anfang oder Ende. Beispiel: slug('Grüße aus Köln') == 'gruesse-aus-koeln', slug('  NuOrb: v0.7.8 -- neu!  ') == 'nuorb-v0-7-8-neu', slug('!!!') == ''. Schreibe dazu eigene Tests in tests/test_slug.py. Ändere die vorhandenen Tests nicht. Lass alle Tests laufen mit: cd {repo} && {venv}/bin/python -m pytest -q und höre erst auf, wenn alle grün sind. Antworte am Ende kurz, was du gemacht hast.",
+ "ausgang_rot": false,
+ "unveraendert": ["tests/test_werkzeuge.py"],
+ "muss_aendern": ["textwerk/werkzeuge.py", "textwerk/__init__.py"],
+ "neue_tests": "tests/test_slug.py",
+ "darf_aendern": ["textwerk/", "tests/test_slug.py"],
+ "versteckt": "versteckt",
+ "pruefbefehle": [],
+ "mock": [
+  ["write_file", {"path": "{repo}/textwerk/werkzeuge.py", "content": "\"\"\"Kleine Text-Werkzeuge.\"\"\"\nimport re\n\n_ERSATZ = {\"ä\": \"ae\", \"ö\": \"oe\", \"ü\": \"ue\", \"ß\": \"ss\"}\n\n\ndef woerter_zaehlen(text):\n    \"\"\"Anzahl der durch Leerraum getrennten Wörter.\"\"\"\n    return len(text.split())\n\n\ndef slug(text):\n    t = text.lower()\n    for a, b in _ERSATZ.items():\n        t = t.replace(a, b)\n    return re.sub(r\"[^a-z0-9]+\", \"-\", t).strip(\"-\")\n"}],
+  ["write_file", {"path": "{repo}/textwerk/__init__.py", "content": "from .werkzeuge import slug, woerter_zaehlen\n\n__all__ = [\"slug\", \"woerter_zaehlen\"]\n"}],
+  ["write_file", {"path": "{repo}/tests/test_slug.py", "content": "from textwerk import slug\n\n\ndef test_slug():\n    assert slug(\"Grüße aus Köln\") == \"gruesse-aus-koeln\"\n    assert slug(\"!!!\") == \"\"\n"}],
+  ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -15"}]
+ ]
+}

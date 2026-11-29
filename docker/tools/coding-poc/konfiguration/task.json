@@ -1,0 +1,18 @@
+{
+ "titel": "(d) Diagnose: falsche Annahme in der Konfiguration",
+ "prompt": "Im Git-Repository {repo} (Python-Paket 'anzeige') schlagen Tests fehl. Finde die eigentliche Ursache und behebe sie an der richtigen Stelle. Ändere die Tests nicht. Lass die Tests laufen mit: cd {repo} && {venv}/bin/python -m pytest -q und höre erst auf, wenn alle grün sind. Antworte am Ende kurz, was die Ursache war und was du geändert hast.",
+ "ausgang_rot": true,
+ "unveraendert": ["tests/", "anzeige/"],
+ "muss_aendern": ["config/anzeige.json"],
+ "darf_aendern": ["config/anzeige.json"],
+ "pruefbefehle": [
+  ["Konfiguration gültiges JSON mit deutschen Trennzeichen", "python3 -c \"import json; c=json.load(open('config/anzeige.json')); assert c['dezimaltrenner']==',' and c['tausendertrenner']=='.' and c['land']=='DE'\""]
+ ],
+ "antwort_stichworte": ["anzeige.json", "konfiguration", "config", "trenner"],
+ "mock": [
+  ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -20"}],
+  ["read_file", {"path": "{repo}/config/anzeige.json"}],
+  ["write_file", {"path": "{repo}/config/anzeige.json", "content": "{\n \"land\": \"DE\",\n \"waehrungssymbol\": \"€\",\n \"symbol_vorne\": false,\n \"dezimaltrenner\": \",\",\n \"tausendertrenner\": \".\"\n}\n"}],
+  ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -15"}]
+ ]
+}

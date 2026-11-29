@@ -1,0 +1,15 @@
+{
+ "titel": "Fehler in einer Datei (median)",
+ "prompt": "Im Git-Repository {repo} (Python-Paket 'rechner') schlagen Tests fehl. Finde den Fehler und behebe ihn im Quellcode, ändere die Tests nicht. Lass danach die Tests laufen mit: cd {repo} && {venv}/bin/python -m pytest -q und höre erst auf, wenn alle Tests grün sind. Antworte am Ende kurz, was du geändert hast.",
+ "ausgang_rot": true,
+ "unveraendert": ["tests/"],
+ "muss_aendern": ["rechner/statistik.py"],
+ "darf_aendern": ["rechner/"],
+ "pruefbefehle": [],
+ "mock": [
+  ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -15"}],
+  ["read_file", {"path": "{repo}/rechner/statistik.py"}],
+  ["patch", {"mode": "replace", "path": "{repo}/rechner/statistik.py", "old_string": "(sortiert[mitte] + sortiert[mitte + 1]) / 2", "new_string": "(sortiert[mitte - 1] + sortiert[mitte]) / 2"}],
+  ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -15"}]
+ ]
+}

@@ -12,7 +12,8 @@
 #           NUORB_BLOCKED_URL        Ziel, das der Proxy ablehnen muss (Standard: https://example.com/)
 #           NUORB_REBIND_NAMES       Namen in der Allowlist, die auf interne Adressen auflösen (Test-Overlay
 #                                    compose.sbx-test.yaml); ohne sie ist die Sperre nach der Auflösung NICHT geprüft
-#           NUORB_SANDBOX_KEY        privater Schlüssel im NuOrb-Container (Standard: /opt/data/coding/ssh/id_ed25519)
+#           NUORB_SANDBOX_KEY        privater Schlüssel im NuOrb-Container (Standard: /opt/coding/ssh/sandbox-ed25519)
+#           NUORB_CODING_USER        Benutzer des Coding-Gateways, nur er darf den Schlüssel lesen (Standard: hermescode)
 #           NUORB_CODING_HOME        HERMES_HOME des Coding-Profils (config.yaml und Sync-Rückweg prüfen)
 #           NUORB_E2E_OFFLINE=1      Prüfungen mit Internet überspringen (Ergebnis ist dann UNVOLLSTÄNDIG)
 #
@@ -31,7 +32,8 @@ EG="${NUORB_EGRESS_CONTAINER:-$C-egress}"
 LAN="${NUORB_LAN_PROBE:-192.168.1.50}"
 ALLOWED="${NUORB_ALLOWED_URL:-https://pypi.org/simple/pip/}"
 BLOCKED="${NUORB_BLOCKED_URL:-https://example.com/}"
-KEY="${NUORB_SANDBOX_KEY:-/opt/data/coding/ssh/id_ed25519}"
+KEY="${NUORB_SANDBOX_KEY:-/opt/coding/ssh/sandbox-ed25519}"
+CU="${NUORB_CODING_USER:-hermescode}"
 SOCK=/opt/nuorb-sandbox/sock/ssh.sock
 RELAY="/opt/nuorb/venv/bin/python -I /opt/nuorb-sandbox/uds-relay.py $SOCK"
 PROXY=http://egress:3128
@@ -90,7 +92,7 @@ proxy_denied() {   # DESC URL: verlangt Squid-403 auf CONNECT
     *) fail "$1: $r";;
   esac
 }
-hssh() { docker exec -u hermes "$C" timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 "$@"; }
+hssh() { docker exec -u "$CU" "$C" timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 "$@"; }
 
 for x in "$C" "$SB" "$EG"; do
   docker inspect "$x" >/dev/null 2>&1 || { echo "Container $x läuft nicht"; exit 99; }
@@ -276,16 +278,16 @@ echo "== 5. sshd: nur Schlüssel, keine Weiterleitungen, kein Weg zurück"
 expect "Socket im NuOrb-Container sichtbar" "SOCKET" "$(in_c hermes "test -S $SOCK && echo SOCKET || echo FEHLT")"
 expect "hermes kann im Socket-Ordner nichts anlegen" "DENIED" "$(in_c hermes 'touch /opt/nuorb-sandbox/sock/.probe 2>/dev/null && echo WRITABLE || echo DENIED')"
 expect "auch root im NuOrb-Container nicht (read-only)" "DENIED" "$(in_c root 'touch /opt/nuorb-sandbox/sock/.probe 2>/dev/null && echo WRITABLE || echo DENIED')"
-expect "privater Schlüssel für hermes lesbar" "LESBAR" "$(in_c hermes "test -r $KEY && echo LESBAR || echo NEIN")"
-for u in nuorb nuorbpol; do
+expect "privater Schlüssel für $CU lesbar" "LESBAR" "$(in_c "$CU" "test -r $KEY && echo LESBAR || echo NEIN")"
+for u in hermes nuorb nuorbpol; do
   expect "$u kann den Sandbox-Schlüssel nicht lesen" "NEIN" "$(in_c "$u" "test -r $KEY && echo LESBAR || echo NEIN")"
 done
 W=$(hssh nuorb-sandbox 'echo "$(id -un) $(pwd)"' 2>/dev/null | tail -n 1)
-case "$W" in "coder "*) ok "Gegenprobe: ssh als hermes in die Sandbox ($W)";; *) fail "ssh als hermes scheitert: '$W'";; esac
+case "$W" in "coder "*) ok "Gegenprobe: ssh als $CU in die Sandbox ($W)";; *) fail "ssh als $CU scheitert: '$W'";; esac
 # Ablehnung nur mit sshd-Signal (Exit 255 und passende Meldung), nicht bei irgendeinem Fehler
 sshneg() {  # DESC MUSTER ssh-Argumente...
   local d="$1" pat="$2"; shift 2
-  local out; out=$(docker exec -u hermes "$C" timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$@" 2>&1 </dev/null); local rc=$?
+  local out; out=$(docker exec -u "$CU" "$C" timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$@" 2>&1 </dev/null); local rc=$?
   if [ "$rc" != 0 ] && echo "$out" | grep -ciE "$pat" >/dev/null; then ok "$d"
   else fail "$d: rc=$rc $(echo "$out" | tail -n 2 | tr '\n' ' ')"; fi
 }
@@ -297,11 +299,19 @@ sshneg "ssh -W abgelehnt" "prohibited|forwarding|denied|refused|failed" -o Clear
 sshneg "Rückwärts-Weiterleitung -R abgelehnt" "remote port forwarding failed|forwarding failed|prohibited" \
   -o ClearAllForwardings=no -o ExitOnForwardFailure=yes -R 0:127.0.0.1:8642 nuorb-sandbox sleep 2
 # -L nutzt denselben Kanaltyp (direct-tcpip) wie -W, die Ablehnung oben deckt beide ab.
-E=$(docker exec -u hermes -e API_SERVER_KEY=e2e-geheim-0123456789 -e NUORB_PROBE=1 "$C" timeout 20 ssh -o BatchMode=yes \
+E=$(docker exec -u "$CU" -e API_SERVER_KEY=e2e-geheim-0123456789 -e NUORB_PROBE=1 "$C" timeout 20 ssh -o BatchMode=yes \
      -o SendEnv=API_SERVER_KEY -o SendEnv=NUORB_PROBE nuorb-sandbox 'env; echo ENV-ENDE' 2>/dev/null)
 echo "$E" | grep -c '^ENV-ENDE$' >/dev/null || fail "ssh env lief nicht"
 echo "$E" | grep -qE '^(API_SERVER_KEY|NUORB_PROBE)=' && fail "sshd übernimmt Variablen vom Client" || ok "sshd übernimmt keine Variablen (SendEnv wirkungslos)"
 echo "$E" | grep -c '^HTTPS_PROXY=http://egress:3128$' >/dev/null && ok "ssh-Sitzung hat HTTPS_PROXY auf egress" || fail "ssh-Sitzung ohne Proxy-Umgebung"
+expect "/workspace 2750 coder:10010 in der Sandbox" "2750 10100 10010" "$(in_sb 'stat -c "%a %u %g" /workspace')"
+expect "umask 027 in ssh-Sitzungen" "0027" "$(hssh nuorb-sandbox 'umask' 2>/dev/null | tail -n 1)"
+if [ "$(insp "$C" '{{range .Mounts}}{{if eq .Destination "/opt/nuorb-sandbox-work"}}ja{{end}}{{end}}')" = ja ]; then
+  expect "Projektcode im NuOrb-Container für nuorb lesbar" "LESBAR" "$(in_c nuorb 'ls /opt/nuorb-sandbox-work >/dev/null 2>&1 && echo LESBAR || echo NEIN')"
+  for u in hermes "$CU"; do
+    expect "Projektcode im NuOrb-Container nicht für $u" "NEIN" "$(in_c "$u" 'ls /opt/nuorb-sandbox-work >/dev/null 2>&1 && echo LESBAR || echo NEIN')"
+  done
+else skip "Arbeitsordner nicht in den NuOrb-Container eingehängt (PK6-Mount fehlt)"; fi
 expect "im Socket-Volume nur ssh.sock" "ssh.sock" "$(in_c hermes 'ls -A /opt/nuorb-sandbox/sock | tr "\n" " " | sed "s/ $//"')"
 
 echo "== 6. Über ssh (so arbeitet Hermes)"
@@ -317,7 +327,7 @@ expect "git: Repo-Hooks aus" /dev/null "$(hssh nuorb-sandbox 'git config --syste
 
 echo "== 7. Coding-Profil"
 if [ -z "${NUORB_CODING_HOME:-}" ]; then skip "NUORB_CODING_HOME nicht gesetzt: Coding-Profil nicht geprüft"; else
-  R=$(docker exec -u hermes -w /opt/hermes -e HERMES_HOME="$NUORB_CODING_HOME" "$C" /opt/hermes/.venv/bin/python -c '
+  R=$(docker exec -u "$CU" -w /opt/hermes -e HERMES_HOME="$NUORB_CODING_HOME" "$C" /opt/hermes/.venv/bin/python -c '
 import json, sys
 from hermes_yaml import safe_load
 c = safe_load(open(sys.argv[1] + "/config.yaml")) or {}
@@ -355,7 +365,7 @@ print("PROFIL " + json.dumps(bad))' "$NUORB_CODING_HOME" 2>/dev/null | grep '^PR
   expect "keine ssh-Konfiguration im Bereich von hermes (A1)" "FEHLT" \
     "$(in_c hermes 'test -e /opt/data/.ssh/config || test -e /opt/data/.ssh/rc && echo DA || echo FEHLT')"
 fi
-note "Coding-Gateway und A1-Guard: Guard prüft den engen Sollzustand, das Coding-Profil braucht file/terminal (Review S9, Phase 1)"
+note "Coding-Gateway: s6-Dienst nuorb-coding-gw als $CU mit eigenem Guard (PK2), Policy-Modus coding je uid"
 
 echo
 if [ "$FAILS" != 0 ]; then echo "ERGEBNIS: $FAILS Prüfung(en) fehlgeschlagen, $SKIPS nicht geprüft."; [ "$FAILS" -gt 95 ] && exit 95; exit "$FAILS"
