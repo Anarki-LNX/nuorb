@@ -178,24 +178,24 @@ def handle(req: dict) -> dict:
         return {}
     if op == "list":
         p = _path(req.get("path"))
-        out = []
+        entries: list[dict[str, object]] = []
         with os.scandir(p) as it:
             for e in it:
-                out.append({"name": e.name, "dir": e.is_dir()})
-                if len(out) >= 10000:
+                entries.append({"name": e.name, "dir": e.is_dir()})
+                if len(entries) >= 10000:
                     break
-        return {"entries": out}
+        return {"entries": entries}
     if op == "glob":
         p = _path(req.get("path"))
         pat = str(req.get("pattern") or "")
         if not pat or pat.startswith("/") or ".." in pat.split("/"):
             raise OSError(errno.EINVAL, "Muster")
-        out = []
+        found: list[str] = []
         for m in Path(p).glob(pat):
-            out.append(str(m))
-            if len(out) >= 10000:
+            found.append(str(m))
+            if len(found) >= 10000:
                 break
-        return {"paths": out}
+        return {"paths": found}
     if op == "tail":
         return {"lines": _tail(_path(req.get("path")), int(req.get("lines") or 300))}
     if op == "hermes":

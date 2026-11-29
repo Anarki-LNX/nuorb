@@ -9,9 +9,10 @@ import os
 import tempfile
 import threading
 import unittest
+
 from pathlib import Path
 
-import yaml
+import yaml  # type: ignore[import-untyped]  # types-PyYAML ist in der CI nicht installiert, nur Tests
 
 from _lade import APP, lade, temp_ordner
 
@@ -678,6 +679,58 @@ class ProfileUndStartaufruf(unittest.TestCase):
         self.assertEqual(p[:3], ["/opt/nuorb/guard", "/opt/hermes/bin", "/opt/hermes/.venv/bin"])
         self.assertEqual(p[-1], "/opt/data/.local/bin")
         self.assertLess(p.index("/usr/bin"), p.index("/opt/data/.local/bin"))
+
+
+class AnbieterPK4(unittest.TestCase):
+    """PK4: Was das Panel für OpenAI, OpenRouter, DeepSeek, Gemini, Mistral und eigene Endpunkte schreibt, lässt den
+    Guard starten; key_cmd und andere Befehls- oder Umleitungswege nicht. Schlüssel sind Platzhalter."""
+    setUpClass = classmethod(Gateway.setUpClass.__func__)
+    tearDownClass = classmethod(Gateway.tearDownClass.__func__)
+    setUp = Gateway.setUp
+    schreibe = Gateway.schreibe
+    geaendert = Gateway.geaendert
+
+    @staticmethod
+    def anbieter(data):
+        data["providers"] = {
+            "mistral": {"name": "Mistral", "api": "https://api.mistral.ai/v1", "key_env": "MISTRAL_API_KEY"},
+            "localai": {"name": "LocalAI", "api": "http://192.168.1.50:8080/v1"},
+            "fremd": {"name": "Fremd", "api": "https://llm.example.org/v1", "key_env": "NUORB_EP_FREMD_API_KEY",
+                      "api_mode": "chat_completions"}}
+        data["fallback_providers"] = [{"provider": p, "model": "m"} for p in
+                                      ("openai-api", "openrouter", "deepseek", "gemini", "anthropic", "custom:mistral",
+                                       "custom:fremd")]
+        data["delegation"] = {"provider": "custom:mistral", "model": "mistral-large-latest"}
+        data["auxiliary"] = {"compression": {"provider": "gemini", "model": "gemini-x"}}
+
+    def test_alle_anbieter_starten(self):
+        (T / ".env").write_text("API_SERVER_KEY=x\n" + "".join(f"{n}=platzhalter\n" for n in (
+            "OPENAI_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "MISTRAL_API_KEY",
+            "ANTHROPIC_API_KEY", "NUORB_EP_FREMD_API_KEY")))
+        self.assertEqual(self.geaendert(self.anbieter), [])
+
+    def test_key_cmd_und_umleitungen_blockieren(self):
+        def mit(path, value):
+            def fn(data):
+                self.anbieter(data)
+                cur = data
+                *head, last = path.split(".")
+                for k in head:
+                    cur = cur.setdefault(k, {})
+                cur[last] = value
+            return fn
+        for path, value in (("providers.fremd.key_cmd", "cat /opt/data/.env"),
+                            ("providers.fremd.extra_headers", {"Authorization": "${API_SERVER_KEY}"}),
+                            ("providers.fremd.api_key", "${ANTHROPIC_API_KEY}"),
+                            ("providers.fremd.api", "file:///opt/data/.env"),
+                            ("providers.fremd.key_env", "API_SERVER_KEY"),
+                            ("delegation.base_url", "http://evil.example/v1"),
+                            # Review Phase 1, P1: Schlüsselname und Adresse an den Eintragsnamen gebunden
+                            ("providers.fremd.key_env", "ANTHROPIC_API_KEY"),
+                            ("providers.mistral.api", "https://evil.example/v1"),
+                            ("providers.mistral.key_env", "OPENAI_API_KEY")):
+            with self.subTest(path=path):
+                self.assertTrue(any("not on NuOrb's list" in p for p in self.geaendert(mit(path, value))))
 
 
 def setUpModule():

@@ -509,7 +509,8 @@ def main_finish(raw: str) -> None:
     if not isinstance(res, dict) or not res.get("first_config") or MARK.exists():
         return
     adm = admin_module()
-    ui = res.get("ui") if isinstance(res.get("ui"), dict) else {}
+    ui_raw = res.get("ui")
+    ui = ui_raw if isinstance(ui_raw, dict) else {}
     ui = {k: _clean(v) for k, v in ui.items() if k in UI_FIELDS}
     if ui:
         cur = adm.read_ui_settings()

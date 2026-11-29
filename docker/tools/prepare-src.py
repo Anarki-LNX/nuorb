@@ -57,12 +57,13 @@ def kopieren(q: Path) -> None:
     if ZIEL.exists():
         shutil.rmtree(ZIEL)
     (ZIEL / "ui").mkdir(parents=True)
-    for f in ("server.py", "demo_runs.py"):
+    for f in ("server.py", "demo_runs.py", "voice_files.py"):
         shutil.copy2(lay["ui"] / f, ZIEL / "ui" / f)
     shutil.copytree(lay["ui"] / "static", ZIEL / "ui/static",
                     ignore=shutil.ignore_patterns("mictest.html", "*.pyc", "__pycache__", ".*"))
     (ZIEL / "admin").mkdir()
     shutil.copy2(lay["admin"] / "server.py", ZIEL / "admin/server.py")
+    shutil.copy2(lay["admin"] / "providers.py", ZIEL / "admin/providers.py")   # PK4: Anbieter und Routing
     shutil.copytree(lay["admin"] / "static", ZIEL / "admin/static", ignore=shutil.ignore_patterns(".*"))
     (ZIEL / "stt").mkdir()
     shutil.copy2(lay["stt"], ZIEL / "stt/stt_router.py")

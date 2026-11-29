@@ -1,0 +1,382 @@
+"""NuOrb-Admin: Modellanbieter und Modellrouting (PK4, Phase 1). Reine Logik ohne Web-Rahmen, von server.py benutzt.
+
+Was hier steht
+  * CATALOG: die Cloud-Anbieter, die NuOrb im Panel anbietet, mit der Anbieter-ID von Hermes, Basis-URL, Name der
+    Schlüsselvariablen in .env, Prüfmuster für den Schlüssel, Weg zur Modellliste und Zugangsart/Kosten.
+      openai      Hermes „openai-api“ (nativ: Hermes nimmt für api.openai.com die Responses API, codex_responses)
+      openrouter  Hermes-Plugin „openrouter“ (Modelle mit „:free“ sind kostenlos, soweit OpenRouter sie anbietet)
+      deepseek    Hermes „deepseek“
+      gemini      Hermes „gemini“ (eigener Client, Google AI Studio)
+      mistral     kein eingebauter Hermes-Anbieter: als benannter Eintrag providers.mistral (OpenAI-kompatibel)
+      anthropic   wie bisher (ANTHROPIC_API_KEY), hier nur für Modellliste und Routing
+  * Eigene OpenAI-kompatible Endpunkte: beliebig viele benannte Einträge providers.<name> (api = http(s)-URL,
+    Schlüssel optional in NUORB_EP_<NAME>_API_KEY über key_env). Kein key_cmd, keine Kopfzeilen, kein extra_body:
+    die Erlaubnisliste in nuorb_common.CONFIG_ALLOW lässt nur diese Felder zu.
+  * Modelllisten: dynamisch über die /models-API des Anbieters, mit Zeitlimit, ohne Weiterleitungen, Cache (10 min).
+    Fehler werden ehrlich gemeldet (HTTP-Status, Zeitüberschreitung, kein JSON); der Schlüssel steht nie im Ergebnis.
+  * Routing: Datenmodell Aufgabentyp → (Ziel, Modell) und Fallback-Kette. Wirksam in Hermes (Phase 1) nur, was
+    Hermes selbst kann: fallback_providers, delegation.provider/model (Subagenten),
+    auxiliary.compression.provider/model (Zusammenfassungen). Allgemeine Assistenz bleibt beim Gehirn-Modus
+    („Modell & Fallback“). Alle anderen Rollen werden gespeichert und angezeigt (für die Coding-Runtime, PK2/PK3).
+    Cloud-Ziele brauchen beim Übernehmen eine ausdrückliche Bestätigung; eine automatische Wahl gibt es nicht.
+
+Keine Zugangsart außer offiziellen API-Schlüsseln (Masterauftrag §14): keine OAuth-Übernahme, keine Cookies.
+
+Restrisiko F4 (bewusst so entschieden): Variablen *_BASE_URL in .env bleiben im engen Modus erlaubt
+(nuorb_common.ENV_ALLOW_RE). Wer .env schreiben kann, kann damit einen Anbieter samt Schlüssel umleiten; im engen
+Modus schreibt nur das Panel .env, im erweiterten Modus liest die Shell die Schlüssel ohnehin direkt.
+"""
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import re
+import time
+import urllib.parse
+from typing import Any
+
+SCHEMA = 1
+MODELS_TTL = 600.0
+MODELS_TIMEOUT = 8.0
+MAX_MODELS = 2000
+MAX_ENDPOINTS = 20
+MAX_FALLBACK = 5
+
+CATALOG: dict[str, dict] = {
+    "openai": {"label": "OpenAI", "hermes": "openai-api", "base_url": "https://api.openai.com/v1",
+               "key_env": "OPENAI_API_KEY", "key_re": r"sk-(?!ant-|or-)[A-Za-z0-9_\-]{20,300}", "key_hint": "sk-…",
+               "models": "bearer", "access": "API-Schlüssel, Abrechnung nach Verbrauch über platform.openai.com. "
+               "Ein ChatGPT-Abo gilt hier nicht.", "native": "Responses API (Hermes: codex_responses)"},
+    "openrouter": {"label": "OpenRouter", "hermes": "openrouter", "base_url": "https://openrouter.ai/api/v1",
+                   "key_env": "OPENROUTER_API_KEY", "key_re": r"sk-or-[A-Za-z0-9_\-]{20,300}", "key_hint": "sk-or-…",
+                   "models": "bearer", "access": "API-Schlüssel, Guthaben bei OpenRouter. Modelle mit „:free“ "
+                   "kosten nichts (mit Ratenlimit), soweit OpenRouter sie anbietet.", "native": "Chat Completions"},
+    "deepseek": {"label": "DeepSeek", "hermes": "deepseek", "base_url": "https://api.deepseek.com/v1",
+                 "key_env": "DEEPSEEK_API_KEY", "key_re": r"sk-(?!ant-|or-)[A-Za-z0-9_\-]{20,300}", "key_hint": "sk-…",
+                 "models": "bearer", "access": "API-Schlüssel, Abrechnung nach Verbrauch über platform.deepseek.com.",
+                 "native": "Chat Completions"},
+    "gemini": {"label": "Google Gemini", "hermes": "gemini",
+               "base_url": "https://generativelanguage.googleapis.com/v1beta", "key_env": "GEMINI_API_KEY",
+               "key_re": r"AIza[A-Za-z0-9_\-]{30,60}", "key_hint": "AIza…", "models": "gemini",
+               "access": "API-Schlüssel aus Google AI Studio. Kostenlose Stufe mit Limits, sonst nach Verbrauch.",
+               "native": "Gemini API (eigener Client in Hermes)"},
+    "mistral": {"label": "Mistral", "hermes": "custom:mistral", "base_url": "https://api.mistral.ai/v1",
+                "key_env": "MISTRAL_API_KEY", "key_re": r"[A-Za-z0-9_\-]{20,300}", "key_hint": "",
+                "models": "bearer", "provider_entry": "mistral",
+                "access": "API-Schlüssel aus console.mistral.ai, nach Verbrauch.",
+                "native": "Chat Completions (OpenAI-kompatibel)"},
+    "anthropic": {"label": "Anthropic Claude", "hermes": "anthropic", "base_url": "https://api.anthropic.com/v1",
+                  "key_env": "ANTHROPIC_API_KEY", "key_re": r"sk-ant-[A-Za-z0-9_\-]{20,300}", "key_hint": "sk-ant-…",
+                  "models": "anthropic", "access": "API-Schlüssel von console.anthropic.com, nach Verbrauch.",
+                  "native": "Messages API"},
+}
+RESERVED = set(CATALOG) | {"local", "custom", "openai-api", "auto"}
+
+ROLES = ("assistant", "coding", "architecture", "security_review", "tests", "docs", "subagents", "summaries",
+         "background")
+ROLE_LABELS = {"assistant": "Allgemeine Assistenz", "coding": "Coding", "architecture": "Architektur",
+               "security_review": "Security Review", "tests": "Testgenerierung", "docs": "Dokumentation",
+               "subagents": "Subagenten", "summaries": "Zusammenfassungen", "background": "Hintergrundaufgaben"}
+# Was Hermes heute selbst umsetzt (config.yaml); alles andere: nur gespeichert
+ROLE_HERMES = {"subagents": ("delegation.provider", "delegation.model"),
+               "summaries": ("auxiliary.compression.provider", "auxiliary.compression.model")}
+# Hermes-Standard, wenn keine Regel gesetzt ist (H:hermes_cli/config_defaults.py delegation, _aux): erben
+ROLE_HERMES_DEFAULT = {"subagents": "", "summaries": "auto"}
+
+_MODEL_RE = re.compile(r"[A-Za-z0-9._:/@+\-]{1,160}")
+_EP_RE = re.compile(r"[a-z][a-z0-9\-]{1,30}")
+
+
+class ProviderError(ValueError):
+    """Eingabe abgelehnt; Meldung ist für das Panel gedacht (nie mit Schlüssel)."""
+
+
+# ------------------------------------------------------------------ Prüfungen
+def check_url(url) -> str:
+    """http(s)-URL ohne Zugangsdaten, ohne Leerzeichen, ohne ${…}-Platzhalter. Endet nicht auf /."""
+    if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+        raise ProviderError("Adresse fehlt")
+    url = url.strip().rstrip("/")
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname or re.search(r"[\s\x00-\x1f\x7f]", url):
+        raise ProviderError("Adresse muss mit http:// oder https:// beginnen")
+    if u.username or u.password or "${" in url or "$(" in url or "`" in url:
+        raise ProviderError("Adresse ohne Zugangsdaten und ohne Platzhalter")
+    if u.query or u.fragment:
+        raise ProviderError("Adresse ohne ? und #")
+    return url
+
+
+def is_local_url(url: str) -> bool:
+    """Loopback, private Netze, .local/.lan/.home/.internal: kein Cloud-Ziel (für Datenschutz-Hinweise)."""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return host in ("localhost",) or host.endswith((".local", ".lan", ".home", ".internal", ".localhost",
+                                                         ".home.arpa"))
+
+
+def check_key(provider: str, value) -> str:
+    """Schlüssel nach Anbieter prüfen. Gibt den bereinigten Wert zurück, Meldung ohne den Wert."""
+    if not isinstance(value, str):
+        raise ProviderError("Schlüssel fehlt")
+    v = value.strip()
+    if not v or "\n" in v or "\r" in v or len(v) > 4096:
+        raise ProviderError("Schlüssel fehlt oder ist ungültig")
+    if provider in CATALOG:
+        if not re.fullmatch(CATALOG[provider]["key_re"], v):
+            hint = CATALOG[provider]["key_hint"]
+            raise ProviderError(f"Das sieht nicht wie ein Schlüssel von {CATALOG[provider]['label']} aus"
+                                + (f" ({hint})" if hint else ""))
+    elif not re.fullmatch(r"[\x21-\x7e]{8,4096}", v):
+        raise ProviderError("Schlüssel: nur sichtbare Zeichen ohne Leerzeichen")
+    return v
+
+
+def check_model(name) -> str:
+    if not isinstance(name, str) or not _MODEL_RE.fullmatch(name.strip()):
+        raise ProviderError("Ungültiger Modellname")
+    return name.strip()
+
+
+def check_endpoint_name(name) -> str:
+    if not isinstance(name, str) or not _EP_RE.fullmatch(name.strip()) or name.strip() in RESERVED:
+        raise ProviderError("Name: Kleinbuchstaben, Ziffern und -, 2 bis 31 Zeichen, nicht wie ein Anbieter")
+    return name.strip()
+
+
+def endpoint_key_env(name: str) -> str:
+    """Schlüsselvariable eines eigenen Endpunkts (fest aus dem Namen, passt zu nuorb_common.ENV_ALLOW_RE)."""
+    return "NUORB_EP_" + check_endpoint_name(name).upper().replace("-", "_") + "_API_KEY"
+
+
+def endpoint_entry(name: str, label: str, url: str, with_key: bool) -> dict:
+    """providers.<name> für config.yaml. Nur Felder der Erlaubnisliste."""
+    lab = " ".join(str(label or name).split())[:60]
+    if not lab or re.search(r"[\x00-\x1f\x7f]", lab):
+        raise ProviderError("Anzeigename ungültig")
+    e = {"name": lab, "api": check_url(url)}
+    if with_key:
+        e["key_env"] = endpoint_key_env(name)
+    return e
+
+
+# ------------------------------------------------------------------ Ziele (Anbieter + Endpunkte)
+def targets(providers_cfg: dict, local_provider: str) -> dict[str, dict]:
+    """Alle wählbaren Ziele: Katalog, lokales Gehirn, eigene Endpunkte aus config.yaml providers."""
+    out: dict[str, dict] = {}
+    for pid, c in CATALOG.items():
+        out[pid] = {"id": pid, "label": c["label"], "hermes": c["hermes"], "cloud": True, "kind": "catalog"}
+    out["local"] = {"id": "local", "label": "Lokales Gehirn", "hermes": f"custom:{local_provider}", "cloud": False,
+                    "kind": "local"}
+    for name, e in (providers_cfg or {}).items():
+        if name == local_provider or name in RESERVED or not isinstance(e, dict) or not _EP_RE.fullmatch(str(name)):
+            continue
+        url = str(e.get("api") or e.get("base_url") or "")
+        out[f"ep:{name}"] = {"id": f"ep:{name}", "label": str(e.get("name") or name), "hermes": f"custom:{name}",
+                             "cloud": not (url and is_local_url(url)), "kind": "endpoint", "url": url,
+                             # P1: Schlüsselname nur aus dem Eintragsnamen, nie aus dem Eintrag; steht dort ein
+                             # anderer (nicht gebundener) Name, gibt es keinen Schlüssel
+                             "key_env": endpoint_key_env(name) if e.get("key_env") == endpoint_key_env(name) else None}
+    return out
+
+
+# ------------------------------------------------------------------ Modelllisten
+_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _cache_key(target: str, url: str, key: str) -> str:
+    return f"{target}|{url}|{hashlib.sha256(key.encode()).hexdigest()[:16] if key else '-'}"
+
+
+def _clean_error(text: str, key: str) -> str:
+    t = re.sub(r"[\x00-\x1f\x7f]", " ", str(text))[:200]
+    if key and len(key) >= 6:
+        t = t.replace(key, "‹verborgen›")
+    return t
+
+
+def parse_models(kind: str, data) -> list[dict]:
+    """Antwort der /models-API in [{id, free?}] umwandeln (unbekannte Form: ProviderError)."""
+    out = []
+    if kind == "gemini":
+        items = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise ProviderError("Antwort ohne Modellliste")
+        for m in items:
+            if not isinstance(m, dict) or not isinstance(m.get("name"), str):
+                continue
+            if "generateContent" not in (m.get("supportedGenerationMethods") or []):
+                continue
+            mid = m["name"].removeprefix("models/")
+            out.append({"id": mid, "context": m.get("inputTokenLimit") if isinstance(m.get("inputTokenLimit"), int)
+                        else None})
+    else:
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise ProviderError("Antwort ohne Modellliste")
+        for m in items:
+            if not isinstance(m, dict) or not isinstance(m.get("id"), str):
+                continue
+            e = {"id": m["id"]}
+            ctx = m.get("context_length")
+            if isinstance(ctx, int) and not isinstance(ctx, bool):
+                e["context"] = ctx
+            if m["id"].endswith(":free"):
+                e["free"] = True
+            out.append(e)
+    out = [m for m in out if _MODEL_RE.fullmatch(m["id"])][:MAX_MODELS]
+    return sorted(out, key=lambda m: m["id"])
+
+
+def models_request(target: dict, key: str) -> tuple[str, dict]:
+    """(URL, Kopfzeilen) für die Modellliste eines Ziels."""
+    tid = target["id"]
+    if tid in CATALOG:
+        c = CATALOG[tid]
+        base, how = c["base_url"], c["models"]
+    else:
+        base, how = target.get("url") or "", "bearer"
+    base = check_url(base)
+    headers = {"Accept": "application/json"}
+    if how == "gemini":
+        return base + "/models?pageSize=1000", ({**headers, "x-goog-api-key": key} if key else headers)
+    if how == "anthropic":
+        return base + "/models?limit=1000", ({**headers, "x-api-key": key, "anthropic-version": "2023-06-01"}
+                                            if key else headers)
+    return base + "/models", ({**headers, "Authorization": f"Bearer {key}"} if key else headers)
+
+
+async def list_models(target: dict, key: str, *, refresh: bool = False, transport=None,
+                      timeout: float = MODELS_TIMEOUT, now=time.monotonic) -> dict:
+    """Modellliste live abfragen (oder aus dem Cache). Ergebnis {ok, models, error, cached, url}; nie der Schlüssel.
+    transport: für Tests (httpx.MockTransport)."""
+    import httpx
+    tid = target["id"]
+    try:
+        url, headers = models_request(target, key)
+    except ProviderError as exc:
+        return {"ok": False, "models": [], "error": str(exc), "cached": False}
+    if tid in CATALOG and tid != "openrouter" and not key:   # OpenRouter zeigt seine Liste auch ohne Schlüssel
+        return {"ok": False, "models": [], "error": "Kein Schlüssel gesetzt", "cached": False}
+    ck = _cache_key(tid, url, key)
+    hit = _CACHE.get(ck)
+    if hit and not refresh and now() - hit[0] < MODELS_TTL:
+        return {**hit[1], "cached": True}
+    shown = url.split("?", 1)[0]
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport) as c:
+            r = await c.get(url, headers=headers)
+    except httpx.TimeoutException:
+        return {"ok": False, "models": [], "error": f"Zeitüberschreitung nach {timeout:g} s ({shown})", "cached": False}
+    except httpx.HTTPError as exc:
+        return {"ok": False, "models": [], "error": _clean_error(f"nicht erreichbar ({exc.__class__.__name__})", key),
+                "cached": False}
+    if r.status_code >= 300:
+        reason = {401: "Schlüssel abgelehnt", 403: "kein Zugriff", 404: "keine Modellliste unter dieser Adresse",
+                  429: "Ratenlimit erreicht"}.get(r.status_code, "Fehler des Anbieters")
+        if 300 <= r.status_code < 400:
+            reason = "Weiterleitung (nicht gefolgt)"
+        return {"ok": False, "models": [], "error": f"HTTP {r.status_code}: {reason}", "cached": False}
+    try:
+        data = json.loads(r.content[: 8 << 20])
+        models = parse_models(CATALOG[tid]["models"] if tid in CATALOG else "bearer", data)
+    except (ValueError, ProviderError) as exc:
+        return {"ok": False, "models": [], "error": _clean_error(f"Antwort unbrauchbar ({exc})", key), "cached": False}
+    res = {"ok": True, "models": models, "error": None, "count": len(models)}
+    _CACHE[ck] = (now(), res)
+    return {**res, "cached": False}
+
+
+# ------------------------------------------------------------------ Routing
+def empty_routing() -> dict:
+    return {"schema": SCHEMA, "roles": {}, "fallback": []}
+
+
+def _check_rule(r, tg: dict, what: str) -> dict:
+    if not isinstance(r, dict) or set(r) - {"target", "model"}:
+        raise ProviderError(f"{what}: Ziel und Modell angeben")
+    if r.get("target") not in tg:
+        raise ProviderError(f"{what}: Ziel unbekannt")
+    return {"target": r["target"], "model": check_model(r.get("model"))}
+
+
+def check_routing(d, tg: dict) -> dict:
+    """Routing-Regeln prüfen und normalisieren. tg: targets(…)."""
+    if not isinstance(d, dict) or set(d) - {"schema", "roles", "fallback"}:
+        raise ProviderError("Routing: Aufbau unbekannt")
+    if d.get("schema", SCHEMA) != SCHEMA:
+        raise ProviderError("Routing: Schema unbekannt")
+    roles = d.get("roles") or {}
+    if not isinstance(roles, dict) or set(roles) - set(ROLES):
+        raise ProviderError("Routing: unbekannte Rolle")
+    out = empty_routing()
+    for role in ROLES:
+        if roles.get(role):
+            out["roles"][role] = _check_rule(roles[role], tg, ROLE_LABELS[role])
+    fb = d.get("fallback") or []
+    if not isinstance(fb, list) or len(fb) > MAX_FALLBACK:
+        raise ProviderError(f"Fallback-Kette: höchstens {MAX_FALLBACK} Einträge")
+    out["fallback"] = [_check_rule(r, tg, "Fallback") for r in fb]
+    return out
+
+
+def load_routing(raw: str | None, tg: dict) -> dict:
+    """Gespeicherte Regeln; unlesbar oder ungültig: leer (mit Hinweis), nie halb übernommen."""
+    if not raw:
+        return {**empty_routing(), "problem": None}
+    try:
+        return {**check_routing(json.loads(raw), tg), "problem": None}
+    except (ValueError, ProviderError) as exc:
+        return {**empty_routing(), "problem": f"Gespeicherte Routing-Regeln ungültig ({exc}), nicht angewendet"}
+
+
+def routing_changes(rt: dict, tg: dict) -> tuple[dict, list[str]]:
+    """config.yaml-Änderungen für den in Hermes wirksamen Teil, dazu Liste der Cloud-Ziele (für die Bestätigung).
+    Nicht wirksame Rollen bleiben nur gespeichert."""
+    ch: dict = {}
+    cloud: list[str] = []
+    for role, (pp, mp) in ROLE_HERMES.items():
+        r = rt["roles"].get(role)
+        ch[pp], ch[mp] = (tg[r["target"]]["hermes"], r["model"]) if r else (ROLE_HERMES_DEFAULT[role], "")
+        if r and tg[r["target"]]["cloud"]:
+            cloud.append(f"{ROLE_LABELS[role]}: {tg[r['target']]['label']}")
+    # Leere Kette: fallback_providers bleibt, wie der Gehirn-Modus ihn setzt (Claude-Ausweich-Block)
+    if rt["fallback"]:
+        ch["fallback_providers"] = [{"provider": tg[r["target"]]["hermes"], "model": r["model"]}
+                                    for r in rt["fallback"]]
+    for r in rt["fallback"]:
+        if tg[r["target"]]["cloud"]:
+            cloud.append(f"Fallback: {tg[r['target']]['label']}")
+    for r in [*rt["roles"].values(), *rt["fallback"]]:   # Mistral braucht den benannten Eintrag
+        entry = CATALOG.get(r["target"], {}).get("provider_entry")
+        if entry:
+            c = CATALOG[r["target"]]
+            ch[f"providers.{entry}"] = {"name": c["label"], "api": c["base_url"], "key_env": c["key_env"]}
+    return ch, sorted(set(cloud))
+
+
+def role_view(rt: dict, tg: dict, cfg: dict) -> list[dict]:
+    """Für das Panel: je Rolle Regel, ob Hermes sie umsetzt, und was Hermes heute tatsächlich nutzt."""
+    model = _v if isinstance(_v := cfg.get("model"), dict) else {}
+    out = []
+    for role in ROLES:
+        r = rt["roles"].get(role)
+        eff = None
+        if role == "assistant":
+            eff = {"provider": model.get("provider"), "model": model.get("default")}
+        elif role in ROLE_HERMES:
+            pp, mp = ROLE_HERMES[role]
+            cur: Any = cfg   # wird beim Abstieg dict oder None
+            for k in pp.split(".")[:-1]:
+                cur = cur.get(k) if isinstance(cur, dict) else None
+            if isinstance(cur, dict):
+                eff = {"provider": cur.get(pp.rsplit(".", 1)[1]) or None, "model": cur.get(mp.rsplit(".", 1)[1]) or None}
+        out.append({"role": role, "label": ROLE_LABELS[role], "rule": r,
+                    "cloud": bool(r and tg.get(r["target"], {}).get("cloud")),
+                    "applies": "hermes" if role in ROLE_HERMES else ("brain" if role == "assistant" else "stored"),
+                    "effective": eff})
+    return out

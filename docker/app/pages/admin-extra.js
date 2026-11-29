@@ -19,6 +19,12 @@
     "Einmal den Ort eintragen. Danach beantwortet NUORB Wetterfragen mit aktuellen Werten, Vorhersage und amtlichen Warnungen. Alle Abfragen gehen von diesem Server direkt an den Wetterdienst.": "Set your place once. NUORB then answers weather questions with current values, forecast and official warnings. All requests go from this server directly to the weather service.",
     "Welche Werkzeuge das Sprachmodell benutzen darf, wenn du mit NUORB sprichst: Shell, Dateien, Browser.": "Which tools the language model may use when you talk to NUORB: shell, files, browser.",
     "Version, Sprachmodelle mit Lizenzen und Updates.": "Version, speech models with licenses, and updates.",
+    "Projekte": "Projects",
+    "KI-Zugänge": "AI access",
+    "Zugänge für Coding-Runtime und Hintergrunddienste zum NuOrb-Proxy: Rollen, Cloud-Freigabe, Tagesbudget und Verbrauch. Die Schlüssel der Anbieter bleiben auf dem Server.": "Access for the coding runtime and background services to the NuOrb proxy: roles, cloud permission, daily budget and usage. Provider keys stay on the server.",
+    "Coding": "Coding",
+    "Aufgaben für den Coding-Agenten: Projekt wählen, Auftrag geben, Fortschritt verfolgen und Aktionen freigeben. Code ist hier nur lesbar.": "Tasks for the coding agent: choose a project, give an instruction, follow the progress and approve actions. Code is read only here.",
+    "Softwareprojekte für Coding-Aufgaben: Sandbox, dieser Server oder ein freigegebener Linux-Rechner. Entfernen löscht keine Dateien.": "Software projects for coding tasks: sandbox, this server or an authorized Linux machine. Removing deletes no files.",
   };
   if (window.I18N_EN) for (const [k, v] of Object.entries(EN)) window.I18N_EN[k] ||= v;
 
@@ -28,6 +34,8 @@
     cloud: '<path d="M7 18h10a4 4 0 0 0 .5-8 6 6 0 0 0-11.5 1.5A3.5 3.5 0 0 0 7 18z"/>',
     tool: '<path d="M14 6a4 4 0 0 0 5 5l-8 8a2 2 0 0 1-3-3l8-8a4 4 0 0 0-2-2z"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
+    code: '<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>',
+    gate: '<rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v2"/>',
   };
 
   // Skripte der Bereiche einmal laden (nuorb-lang.js zuerst), danach Fragment einsetzen und NuPages.<name>() aufrufen
@@ -59,6 +67,15 @@
     { id: "wetter", group: "Fähigkeiten", label: "Wetter", icon: "cloud", title: "Wetter", after: "smarthome",
       lead: "Einmal den Ort eintragen. Danach beantwortet NUORB Wetterfragen mit aktuellen Werten, Vorhersage und amtlichen Warnungen. Alle Abfragen gehen von diesem Server direkt an den Wetterdienst.", render: page("wetter") },
     { id: "werkzeuge-verweis", group: "Fähigkeiten", label: "Werkzeuge (unter Sicherheit)", icon: "tool", goto: "werkzeuge", after: "wetter" },
+    // PK6: eigene Gruppe „Coding“ zwischen Fähigkeiten und Sicherheit (projekte.js, API /api/projects/*)
+    { id: "projekte", group: "Coding", label: "Projekte", icon: "code", title: "Projekte", after: "werkzeuge-verweis",
+      lead: "Softwareprojekte für Coding-Aufgaben: Sandbox, dieser Server oder ein freigegebener Linux-Rechner. Entfernen löscht keine Dateien.", render: page("projekte") },
+    // Coding-Bereich (Masterauftrag Abschnitt 20): #coding und #coding/<projekt-id> (Teil nach „/“ liest coding.js über NuAdmin.sub())
+    { id: "coding", group: "Coding", label: "Coding", icon: "code", title: "Coding", after: "projekte",
+      lead: "Aufgaben für den Coding-Agenten: Projekt wählen, Auftrag geben, Fortschritt verfolgen und Aktionen freigeben. Code ist hier nur lesbar.", render: page("coding") },
+    // LLM-Proxy (nuorb-llmproxy): Client-Tokens, Rollen, Cloud-Freigabe, Tagesbudget, Verbrauch (ki-zugaenge.js)
+    { id: "ki-zugaenge", group: "Coding", label: "KI-Zugänge", icon: "gate", title: "KI-Zugänge", after: "coding",
+      lead: "Zugänge für Coding-Runtime und Hintergrunddienste zum NuOrb-Proxy: Rollen, Cloud-Freigabe, Tagesbudget und Verbrauch. Die Schlüssel der Anbieter bleiben auf dem Server.", render: page("ki-zugaenge") },
     { id: "werkzeuge", group: "Sicherheit", label: "Werkzeuge", icon: "tool", title: "Werkzeuge", after: "regeln",
       lead: "Welche Werkzeuge das Sprachmodell benutzen darf, wenn du mit NUORB sprichst: Shell, Dateien, Browser.", render: page("werkzeuge") },
     { id: "koppeln", group: "Geräte", label: "Gerät koppeln", icon: "phone", title: "Gerät koppeln", after: "sprache",

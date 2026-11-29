@@ -10,6 +10,7 @@ import re
 import stat
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from _lade import APP, lade, temp_ordner
@@ -19,10 +20,11 @@ pj = lade("nuorb_projects_test", APP / "nuorb_projects.py", {})
 
 ED = base64.b64encode(b"\0\0\0\x0bssh-ed25519" + b"\0\0\0\x20" + bytes(range(32))).decode()
 HOSTKEY = f"nas.example ssh-ed25519 {ED} kommentar"
+FP = pj.host_key_fingerprint(f"ssh-ed25519 {ED}")
 _n = [0]
 
 
-def umgebung() -> tuple[pj.Registry, Path, Path]:
+def umgebung() -> tuple[Any, Path, Path]:   # Any: pj kommt aus lade(), kein statischer Typ
     """Frischer Zustandsordner und Workspace-Wurzel je Test."""
     _n[0] += 1
     d = T / f"t{_n[0]}"
@@ -249,11 +251,19 @@ class Register(unittest.TestCase):
         """Kein Lösch- oder Umbenennungsaufruf im Modul (AST, Kommentare zählen nicht)."""
         import ast
         baum = ast.parse((APP / "nuorb_projects.py").read_text())
-        namen = {n.attr for n in ast.walk(baum) if isinstance(n, ast.Attribute)} | \
-            {n.id for n in ast.walk(baum) if isinstance(n, ast.Name)}
+        # Aufrufe auf os/fs/shutil/Path (Registry.remove/rename sind eigene Methoden und tragen nur aus)
+        modul = {f"{n.value.id}.{n.attr}" for n in ast.walk(baum)
+                 if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)}
+        namen = {n.id for n in ast.walk(baum) if isinstance(n, ast.Name)}
         for verboten in ("unlink", "rmdir", "remove", "removedirs", "rename", "renames", "replace", "rmtree",
-                         "remove_tree_at", "shutil", "truncate", "ftruncate"):
-            self.assertNotIn(verboten, namen, verboten)
+                         "remove_tree_at", "truncate", "ftruncate"):
+            for m in ("os", "fs", "shutil", "Path"):
+                self.assertNotIn(f"{m}.{verboten}", modul, verboten)
+        self.assertNotIn("shutil", namen)
+        # Methoden auf Pfadobjekten (x.unlink(), x.rmdir()) kommen gar nicht vor
+        attrs = {n.attr for n in ast.walk(baum) if isinstance(n, ast.Attribute)}
+        for verboten in ("unlink", "rmdir", "rmtree", "remove_tree_at", "removedirs", "truncate", "ftruncate"):
+            self.assertNotIn(verboten, attrs, verboten)
 
     def manipuliert(self, inhalt: bytes | str, modus: int = 0o600) -> None:
         reg, ws, d = umgebung()
@@ -265,7 +275,7 @@ class Register(unittest.TestCase):
         os.chmod(f, modus)
         vorher = f.read_bytes()
         for op in (reg.list, lambda: reg.create("Neu", "local", "neu"), reg.remotes,
-                   lambda: reg.add_remote("R", "nas.example", "dev", "/srv", HOSTKEY)):
+                   lambda: reg.add_remote("R", "nas.example", "dev", "/srv", HOSTKEY, confirm_fingerprint=FP)):
             with self.assertRaises(pj.RegistryError):
                 op()
         self.assertEqual(f.read_bytes(), vorher)     # fail closed: nichts überschrieben
@@ -350,7 +360,7 @@ class Remote(unittest.TestCase):
                     "ssh-ed25519 " + base64.b64encode(b"\0\0\0\x0bssh-ed25519\0").decode(),
                     HOSTKEY + "\nzweite " + HOSTKEY):
             with self.subTest(key=key), self.assertRaises(pj.ProjectError):
-                reg.add_remote("NAS", "nas.example", "dev", "/srv/code", key)
+                reg.add_remote("NAS", "nas.example", "dev", "/srv/code", key, confirm_fingerprint=FP)
         self.assertEqual(reg.remotes(), [])
         self.assertFalse(regdatei(d).exists() and json.loads(regdatei(d).read_text())["workspaces"])
 
@@ -361,8 +371,8 @@ class Remote(unittest.TestCase):
             args = dict(name="NAS", host="nas.example", user="dev", root="/srv/code", host_key=HOSTKEY)
             args.update(bad)
             with self.subTest(bad=bad), self.assertRaises(pj.ProjectError):
-                reg.add_remote(**args)
-        w = reg.add_remote("NAS", "192.168.1.50", "dev", "/srv/code", HOSTKEY, port=2222)
+                reg.add_remote(**args, confirm_fingerprint=FP)
+        w = reg.add_remote("NAS", "192.168.1.50", "dev", "/srv/code", HOSTKEY, port=2222, confirm_fingerprint=FP)
         self.assertEqual(w["host_key"], f"ssh-ed25519 {ED}")      # Hosts und Kommentar entfernt
         self.assertTrue(re.match(r"^SHA256:[A-Za-z0-9+/]{43}$", w["fingerprint"]))
         self.assertEqual(pj.known_hosts_line(w), f"[192.168.1.50]:2222 ssh-ed25519 {ED}")
@@ -390,6 +400,174 @@ class Remote(unittest.TestCase):
         self.assertFalse(reg.details(p["id"])["verified"])
         with self.assertRaises(pj.ProjectError):
             reg.create("S2", "sandbox", "../x")
+
+
+def mit_sandbox() -> tuple[pj.Registry, Path, Path]:
+    """Wie umgebung(), dazu eine Sandbox-Wurzel (im Image nur lesend eingehängt: hier 0555)."""
+    reg, ws, d = umgebung()
+    sb = d / "sandbox-work"
+    sb.mkdir()
+    return pj.Registry(d / "state", local_root=str(ws), sandbox_root=str(sb)), sb, d
+
+
+class SandboxLesend(unittest.TestCase):
+    def test_standard_ist_sandbox_und_pending(self):
+        reg, sb, _ = mit_sandbox()
+        os.chmod(sb, 0o555)
+        try:
+            p = pj.api(reg, "create", {"name": "S", "path": "app"})["project"]
+            self.assertEqual(p["kind"], "sandbox")
+            self.assertTrue(p["pending"])
+            self.assertEqual(p["coding"], f"#coding/{p['id']}")
+            self.assertFalse((sb / "app").exists())          # NuOrb legt in der Sandbox nichts an
+            det = reg.details(p["id"])
+            self.assertEqual(det["hint"], "wird beim ersten Lauf angelegt")
+            self.assertFalse(det["verified"])
+        finally:
+            os.chmod(sb, 0o755)
+        (sb / "app").mkdir()                                  # legt später der Coding-Agent als coder an
+        (sb / "app" / "main.py").write_text("x = 1\n")
+        det = reg.details(p["id"])
+        self.assertTrue(det["verified"])
+        self.assertFalse(det["pending"])
+        self.assertEqual(det["stats"]["files"], 1)
+        self.assertEqual(reg.get(p["id"])["ino"], (sb / "app").stat().st_ino)   # ab jetzt festgehalten
+        os.rename(sb / "app", sb / "alt")
+        (sb / "app").mkdir()
+        with self.assertRaises(pj.ProjectMoved):
+            reg.open_project(p["id"])
+
+    def test_sandbox_vorhanden_und_doppelt(self):
+        reg, sb, d = mit_sandbox()
+        (sb / "da").mkdir()
+        (sb / "link").symlink_to(d / "draussen")
+        p = reg.create("Da", "sandbox", "da", existing=True)
+        self.assertFalse(p["pending"])
+        with self.assertRaises(pj.ProjectError):
+            reg.create("Neu", "sandbox", "da/x2/../y")
+        reg2, sb2, _ = mit_sandbox()
+        (sb2 / "da").mkdir()
+        with self.assertRaises(pj.ProjectError):              # leer anlegen, gibt es aber schon
+            reg2.create("Da", "sandbox", "da")
+        with self.assertRaises(pj.ProjectError):              # vorhanden verlangt, fehlt
+            reg2.create("Fehlt", "sandbox", "fehlt", existing=True)
+        with self.assertRaises(pj.UnsafeWorkspace):
+            reg.create("Link", "sandbox", "link", existing=True)
+
+    def test_sandbox_nicht_eingehaengt(self):
+        _, _, d = umgebung()
+        reg = pj.Registry(d / "state", local_root=str(d / "ws"), sandbox_root=str(d / "fehlt"))
+        self.assertEqual(reg.root_state(), {"local": {"available": True}, "sandbox": {"available": False}})
+        p = reg.create("S", "sandbox", "x")
+        self.assertTrue(p["pending"])
+        with self.assertRaises(pj.ProjectError):
+            reg.create("S2", "sandbox", "y", existing=True)
+
+
+class RemoteZweistufig(unittest.TestCase):
+    def test_vorschau_dann_bestaetigen(self):
+        reg, _, d = umgebung()
+        b = {"name": "NAS", "host": "nas.example", "user": "dev", "root": "/srv/code", "host_key": HOSTKEY}
+        pv = pj.api(reg, "remote_preview", dict(b))["preview"]
+        self.assertEqual(pv["fingerprint"], FP)
+        self.assertEqual(pv["known_hosts"], f"nas.example ssh-ed25519 {ED}")
+        self.assertEqual(reg.remotes(), [])                   # Vorschau speichert nichts
+        for falsch in (None, "", "SHA256:falsch", FP.lower()):
+            with self.subTest(falsch=falsch), self.assertRaises(pj.ProjectError):
+                pj.api(reg, "remote_add", dict(b, confirm_fingerprint=falsch))
+        self.assertEqual(reg.remotes(), [])
+        w = pj.api(reg, "remote_add", dict(b, confirm_fingerprint=FP))["remote"]
+        kh = Path(reg.known_hosts_path(w["id"]))
+        self.assertEqual(kh.read_text(), f"nas.example ssh-ed25519 {ED}\n")
+        self.assertEqual(stat.S_IMODE(kh.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(kh.parent.stat().st_mode), 0o700)
+        self.assertTrue(str(kh).startswith(str(d / "state")))   # im eigenen Zustand, nicht unter /opt/data
+        with self.assertRaises(pj.ProjectError):
+            pj.api(reg, "remote_remove", {}, w["id"])         # ohne confirm
+        pj.api(reg, "remote_remove", {"confirm": True}, w["id"])
+        self.assertEqual(reg.remotes(), [])
+        self.assertTrue(kh.exists())                          # nichts gelöscht
+        with self.assertRaises(pj.ProjectError):
+            reg.known_hosts_path("../x")
+
+    def test_known_hosts_ordner_symlink(self):
+        reg, _, d = umgebung()
+        reg.list()
+        (d / "state" / "projects").mkdir(mode=0o700)
+        (d / "state" / "projects" / "known_hosts").symlink_to(d / "draussen")
+        with self.assertRaises(pj.RegistryError):
+            reg.add_remote("NAS", "nas.example", "dev", "/srv", HOSTKEY, confirm_fingerprint=FP)
+        self.assertEqual(reg.remotes(), [])
+        self.assertEqual(sorted(x.name for x in (d / "draussen").iterdir()), ["geheim.txt"])
+
+
+class PanelApi(unittest.TestCase):
+    def test_bestaetigung_fuer_remove_und_rebind(self):
+        reg, ws, _ = umgebung()
+        p = pj.api(reg, "create", {"name": "L", "kind": "local", "path": "l"})["project"]
+        for op in ("remove", "rebind"):
+            for body in ({}, {"confirm": False}, {"confirm": "true"}, {"confirm": 1}):
+                with self.subTest(op=op, body=body), self.assertRaises(pj.ProjectError):
+                    pj.api(reg, op, body, p["id"])
+        self.assertEqual(len(reg.list()), 1)
+        pj.api(reg, "rebind", {"confirm": True}, p["id"])
+        r = pj.api(reg, "remove", {"confirm": True}, p["id"])
+        self.assertTrue(r["files_kept"])
+        self.assertTrue((ws / "l").is_dir())
+
+    def test_felder_und_ids(self):
+        reg, _, _ = umgebung()
+        with self.assertRaises(pj.ProjectError):
+            pj.api(reg, "create", {"name": "X", "kind": "local", "path": "x", "ino": 1})   # unbekanntes Feld
+        with self.assertRaises(pj.ProjectError):
+            pj.api(reg, "create", {"name": "X", "kind": "local", "path": "x", "existing": "ja"})
+        with self.assertRaises(pj.ProjectError):
+            pj.api(reg, "create", ["kein", "objekt"])
+        for ref in (None, "../x", "p_123", "r_" + "0" * 16):
+            with self.subTest(ref=ref), self.assertRaises(pj.ProjectError):
+                pj.api(reg, "get", {}, ref)
+        with self.assertRaises(pj.ProjectError):
+            pj.api(reg, "remote_remove", {"confirm": True}, "p_" + "0" * 16)
+        with self.assertRaises(pj.ProjectError):
+            pj.api(reg, "gibtsnicht", {}, "p_" + "0" * 16)
+        p = pj.api(reg, "create", {"name": "X", "kind": "local", "path": "x"})["project"]
+        with self.assertRaises(pj.ProjectError):
+            pj.api(reg, "update", {"path": "../y"}, p["id"])
+        self.assertEqual(pj.api(reg, "rename", {"name": "Y"}, p["id"])["project"]["name"], "Y")
+        self.assertTrue(pj.api(reg, "archive", {"archived": True}, p["id"])["project"]["archived"])
+        o = pj.api(reg, "overview")
+        self.assertEqual(o["default_kind"], "sandbox")
+        self.assertEqual([x["name"] for x in o["projects"]], ["Y"])
+        self.assertTrue(pj.api(reg, "get", {}, p["id"])["project"]["verified"])
+
+
+class Layout(unittest.TestCase):
+    """nuorb_fsops legt projects/, projects/known_hosts/ und die lokale Workspace-Wurzel an (nuorb 0700)."""
+
+    def test_layout_enthaelt_projektordner(self):
+        fs = lade("nuorb_fsops_pk6", APP / "nuorb_fsops.py", {})
+        U, G = os.getuid(), os.getgid()
+        ids = fs.Ids(U, G, U, G, U, G, U, G)
+        rows = {r[0]: r[1:] for r in fs.layout_dirs(ids) + fs.workspace_dirs(ids)}
+        for rel in ("nuorb/projects", "nuorb/projects/known_hosts", "workspace"):
+            self.assertIn(rel, rows)
+            self.assertEqual(rows[rel][2], 0o700)
+        _, _, d = umgebung()
+        st = d / "zustand"
+        st.mkdir()
+        base = os.open(str(st), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fs.ensure_layout(base, ids)
+        finally:
+            os.close(base)
+        for rel in ("nuorb/projects", "nuorb/projects/known_hosts", "workspace"):
+            self.assertEqual(stat.S_IMODE((st / rel).stat().st_mode), 0o700, rel)
+        reg = pj.Registry(st / "nuorb", local_root=str(st / "workspace"), sandbox_root="")
+        p = reg.create("L", "local", "l")
+        self.assertTrue((st / "workspace" / "l").is_dir())
+        self.assertFalse(p["pending"])
+        self.assertTrue(pj.LOCAL_ROOT.endswith("/workspace"))
+        self.assertEqual(pj.SANDBOX_ROOT, os.environ.get("NUORB_SANDBOX_WORKSPACE", "/opt/nuorb-sandbox-work"))
 
 
 if __name__ == "__main__":

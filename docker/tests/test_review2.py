@@ -21,9 +21,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+
 from pathlib import Path
 
-import yaml
+import yaml  # type: ignore[import-untyped]  # types-PyYAML ist in der CI nicht installiert, nur Tests
 
 from _attest import FAKE_GH, Api
 from _lade import APP, DOCKER, lade, temp_ordner
@@ -156,6 +157,8 @@ class A1_1_Wrapper(unittest.TestCase):
     """Der Wrapper vor /opt/hermes/bin/hermes muss den Guard für jedes „gateway run“ ausführen, auch mit -p/--profile.
     Stellvertreter: Python (Guard) schlägt fehl, Hermes schreibt nur HERMES-RAN."""
 
+    d: Path   # Wrapper-Ordner, in setUpClass gesetzt (für mypy deklariert)
+
     @classmethod
     def setUpClass(cls):
         d = Path(tempfile.mkdtemp(prefix="wrap-", dir=T))
@@ -239,14 +242,18 @@ class A1_3_KeyCmd(Basis):
 
 
 # ------------------------------------------------------------------ A1-4 Secret-Quellen mit Befehl
+def _dict(v) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
 def secret_befehle(cfg: dict) -> list[str]:
-    s = cfg.get("secrets") if isinstance(cfg.get("secrets"), dict) else {}
+    s = _dict(cfg.get("secrets"))
     out = []
-    c = s.get("command") if isinstance(s.get("command"), dict) else {}
+    c = _dict(s.get("command"))
     if c.get("enabled") and str(c.get("command") or "").strip():
         out.append("secrets.command")
     for k in ("onepassword", "bitwarden"):
-        e = s.get(k) if isinstance(s.get(k), dict) else {}
+        e = _dict(s.get(k))
         if e.get("enabled") and str(e.get("binary_path") or "").strip():
             out.append(f"secrets.{k}.binary_path")
     return out

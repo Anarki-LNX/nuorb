@@ -130,6 +130,7 @@ async function restartUnit(id, skipConfirm = false) {
 const VIEWS = [
   { id: "uebersicht", group: "System", label: "Übersicht", icon: "home", title: "Übersicht", lead: "Zustand von Gehirn, Diensten und Smartphones auf einen Blick.", render: viewOverview },
   { id: "modell", group: "Gehirn", label: "Modell & Fallback", icon: "brain", title: "Modell & Fallback", lead: "Welches Sprachmodell NUORB nutzt und worauf es ausweicht, wenn der PC aus ist.", render: viewModel },
+  { id: "anbieter", group: "Gehirn", label: "Anbieter & Routing", icon: "plug", title: "Anbieter & Routing", lead: "Cloud-Anbieter, eigene Endpunkte und welches Modell für welche Aufgabe.", render: viewProviders },
   { id: "persona", group: "Gehirn", label: "Persönlichkeit", icon: "soul", title: "Persönlichkeit", lead: "Wer NUORB ist und wie er spricht.", render: viewPersona },
   { id: "gedaechtnis", group: "Gehirn", label: "Gedächtnis", icon: "mem", title: "Gedächtnis", lead: "Was NUORB sich dauerhaft merkt: über sich, die Umgebung und dich.", render: viewMemory },
   { id: "skills", group: "Fähigkeiten", label: "Skills", icon: "skill", title: "Skills", lead: "Anleitungen, die NUORB bei Bedarf lädt. Aktivieren, deaktivieren, neue eintragen.", render: viewSkills },
@@ -172,7 +173,10 @@ function buildNav() {
 }
 // Nach dem Registrieren zusätzlicher Ansichten: Navigation neu, die offene Ansicht nur neu zeigen, wenn schon eine offen ist
 // (sonst startete hier die Übersicht und überschriebe später die Ansicht, die start() gerade lädt).
-window.NuAdmin = { rebuildNav: () => { if ($("#nav").children.length) { buildNav(); if (current) show(current); } }, current: () => current };
+// Hash „#ansicht/rest“: der Teil vor „/“ wählt die Ansicht, der Rest gehört ihr (z. B. #coding/<projekt-id>). Ohne „/“ wie bisher.
+const hashView = () => location.hash.slice(1).split("/")[0];
+window.NuAdmin = { rebuildNav: () => { if ($("#nav").children.length) { buildNav(); if (current) show(current); } }, current: () => current,
+                   sub: () => location.hash.slice(1).split("/").slice(1).join("/") };
 let rendering = false;
 // quiet = Hintergrund-Aktualisierung derselben Ansicht: kein „Lade …“, alte Ansicht bleibt bei Fehlern stehen.
 async function show(id, quiet = false) {
@@ -194,7 +198,7 @@ async function show(id, quiet = false) {
   rendering = true;
   try { await v.render(view); } catch (e) { setHTML(view, `<div class="panel span-12"><div class="note danger">${esc(e.message)}</div></div>`); } finally { rendering = false; }
 }
-window.addEventListener("hashchange", () => show(location.hash.slice(1)));
+window.addEventListener("hashchange", () => show(hashView()));
 function actions(html) { setHTML($("#pageActions"), html); return $("#pageActions"); }
 
 /* ------------------------------------------------------------ Orb + Statuschip */
@@ -259,6 +263,106 @@ async function viewOverview(view) {
 
 /* ------------------------------------------------------------ Gehirn & Modell */
 const usd = (n) => "$" + dec(n.toFixed(2));
+/* ------------------------------------------------------------ Anbieter & Routing (PK4) */
+// Schlüssel werden nie angezeigt, nur „gesetzt“. Speichern geht wie überall über Vorschau und Sicherung (change).
+// Modelllisten kommen live von der /models-API des Anbieters (Zeitlimit, Cache), Fehler stehen so da, wie sie kamen.
+async function viewProviders(view) {
+  const p = await api("/api/providers");
+  const models = {};   // Ziel -> geladene Modell-IDs (für die Auswahllisten im Routing)
+  const tgOpts = (sel) => `<option value="">(keine Regel)</option>` + p.targets.map((t) =>
+    `<option value="${esc(t.id)}" ${t.id === sel ? "selected" : ""}>${esc(t.label)}${t.cloud ? " · Cloud" : " · lokal"}</option>`).join("");
+  const keyCell = (id, set, hint) => `<span class="inline"><span class="tag ${set ? "cyan" : ""}">${set ? "gesetzt" : "nicht gesetzt"}</span>
+      <input class="mono grow" type="password" autocomplete="off" spellcheck="false" data-key="${esc(id)}" placeholder="${esc(hint || "")}">
+      <button class="btn ghost small" type="button" data-keysave="${esc(id)}">Speichern …</button>
+      ${set ? `<button class="btn ghost small" type="button" data-keydel="${esc(id)}">Entfernen …</button>` : ""}</span>`;
+  const applies = { hermes: "in Hermes wirksam", brain: "über Gehirn-Modus (Modell & Fallback)", stored: "gespeichert, noch nicht wirksam" };
+  const roleRow = (r) => `<tr><td>${esc(r.label)}</td><td class="small muted">${esc(applies[r.applies])}</td>
+      <td><select data-rt="${esc(r.role)}">${tgOpts(r.rule?.target)}</select></td>
+      <td><input class="mono" data-rm="${esc(r.role)}" list="dl-${esc(r.rule?.target || "")}" value="${esc(r.rule?.model || "")}" spellcheck="false"></td>
+      <td class="small mono">${r.effective && (r.effective.provider || r.effective.model) ? esc(`${r.effective.provider || "auto"} / ${r.effective.model || "-"}`) : "-"}</td></tr>`;
+  const fbRow = (f, i) => `<div class="inline mt" data-fbrow="${i}"><select data-ft="${i}">${tgOpts(f?.target)}</select>
+      <input class="mono grow" data-fm="${i}" list="dl-${esc(f?.target || "")}" value="${esc(f?.model || "")}" spellcheck="false"></div>`;
+  setHTML(view, `
+    <div class="panel span-12"><h3>Cloud-Anbieter</h3>
+      <p class="hint">Nur offizielle API-Schlüssel. Kosten fallen beim Anbieter nach Verbrauch an; ein Chat-Abo (z. B. ChatGPT Plus) gilt hier nicht.</p>
+      <div class="rows">${p.catalog.map((c) => `<div class="row"><div class="grow">
+        <div class="title">${esc(c.label)} <span class="muted small mono" data-noi18n>${esc(c.key_env)}</span></div>
+        <div class="meta">${esc(c.access)}</div><div class="meta">Schnittstelle: ${esc(c.native)}</div>
+        <div class="mt">${keyCell(c.id, c.key_set, c.key_hint)}</div>
+        <div class="small mt" data-mres="${esc(c.id)}"></div></div>
+        <button class="btn ghost small" type="button" data-models="${esc(c.id)}">Modelle laden</button></div>`).join("")}</div></div>
+    <div class="panel span-12"><h3>Eigene Endpunkte (OpenAI-kompatibel)</h3>
+      <p class="hint">Weitere Server mit /v1/models und /v1/chat/completions, z. B. LocalAI, vLLM oder ein Anbieter mit OpenAI-Schnittstelle. Das lokale Gehirn steht unter „Modell & Fallback“.</p>
+      <div class="rows">${p.endpoints.length ? p.endpoints.map((e) => `<div class="row"><div class="grow">
+        <div class="title">${esc(e.label)} <span class="tag">${e.cloud ? "Cloud" : "Heimnetz"}</span></div>
+        <div class="meta mono" data-noi18n>${esc(e.url)}</div>
+        ${e.key_env ? `<div class="mt">${keyCell(e.id, e.key_set, "")}</div>` : `<div class="meta">ohne Schlüssel</div>`}
+        <div class="small mt" data-mres="${esc(e.id)}"></div></div>
+        <span class="inline"><button class="btn ghost small" type="button" data-models="${esc(e.id)}">Modelle laden</button>
+        <button class="btn ghost small" type="button" data-epdel="${esc(e.name)}">Austragen …</button></span></div>`).join("") : `<div class="empty">Noch keine eigenen Endpunkte.</div>`}</div>
+      <div class="grid2 mt"><label class="field"><span>Name (für die Konfiguration)</span><input id="epName" class="mono" placeholder="localai" spellcheck="false"></label>
+        <label class="field"><span>Anzeigename</span><input id="epLabel" placeholder="LocalAI im Keller"></label></div>
+      <label class="field"><span>Adresse</span><input id="epUrl" class="mono" placeholder="http://192.168.1.50:8080/v1" spellcheck="false"></label>
+      <label class="small"><input type="checkbox" id="epKey"> Server verlangt einen API-Schlüssel</label>
+      <div class="inline mt"><span class="grow"></span><button class="btn primary" type="button" id="epSave">Eintragen …</button></div></div>
+    <div class="panel span-12"><h3>Modellrouting</h3>
+      <p class="hint">Welches Modell für welche Aufgabe. In Hermes wirksam sind heute Subagenten, Zusammenfassungen und die Fallback-Kette; die anderen Rollen werden gespeichert und später vom Coding-Bereich genutzt. Es gibt keine automatische Wahl: Cloud-Ziele musst du ausdrücklich bestätigen.</p>
+      ${p.problem ? `<div class="note warn">${esc(p.problem)}</div>` : ""}
+      <table><thead><tr><th>Aufgabe</th><th>Wirkung</th><th>Ziel</th><th>Modell</th><th>Heute in Hermes</th></tr></thead>
+        <tbody>${p.roles.map(roleRow).join("")}</tbody></table>
+      <h3 class="mt">Fallback-Kette <span class="muted small">(der Reihe nach, wenn das Hauptmodell nicht antwortet; leer = wie im Gehirn-Modus)</span></h3>
+      <div id="fbRows">${[0, 1, 2, 3, 4].map((i) => fbRow(p.fallback[i], i)).join("")}</div>
+      <div id="dls"></div>
+      <div class="note warn mt" id="cloudNote" hidden></div>
+      <label class="small mt"><input type="checkbox" id="rtCloud"> Ich weiß, dass bei Cloud-Zielen Gesprächstexte an diese Anbieter gehen.</label>
+      <div class="inline mt"><span class="grow"></span><button class="btn primary" type="button" id="rtSave">Übernehmen …</button></div></div>`);
+  const reload = () => show("anbieter", true);
+  const dls = () => setHTML($("#dls", view), Object.entries(models).map(([t, ms]) =>
+    `<datalist id="dl-${esc(t)}">${ms.map((m) => `<option value="${esc(m.id)}">${m.free ? "kostenlos" : ""}</option>`).join("")}</datalist>`).join(""));
+  // Datalist folgt dem gewählten Ziel
+  $$("select[data-rt], select[data-ft]", view).forEach((s) => s.addEventListener("change", () => {
+    const inp = s.dataset.rt ? $(`input[data-rm="${s.dataset.rt}"]`, view) : $(`input[data-fm="${s.dataset.ft}"]`, view);
+    inp.setAttribute("list", "dl-" + s.value);
+  }));
+  $$("[data-models]", view).forEach((b) => b.onclick = () => busy(b, async () => {
+    const id = b.dataset.models, out = $(`[data-mres="${id}"]`, view);
+    const r = await api("/api/providers/models", { method: "POST", body: { target: id, refresh: true } });
+    if (!r.ok) { setHTML(out, `<span class="danger-text">${esc(r.error || "Fehler")}</span>`); return; }
+    models[id] = r.models; dls();
+    const free = r.models.filter((m) => m.free).length;
+    setHTML(out, `<details><summary>${esc(T("{0} Modelle", [r.models.length]))}${free ? " · " + esc(T("{0} kostenlos", [free])) : ""}</summary>
+      <div class="mono small" data-noi18n>${r.models.slice(0, 400).map((m) => esc(m.id) + (m.context ? ` (${esc(m.context)})` : "")).join("<br>")}</div></details>`);
+  }));
+  $$("[data-keysave]", view).forEach((b) => b.onclick = () => {
+    const id = b.dataset.keysave, inp = $(`input[data-key="${id}"]`, view);
+    change(() => api("/api/providers/key", { method: "POST", body: { provider: id, value: inp.value } }), reload);
+    inp.value = "";
+  });
+  $$("[data-keydel]", view).forEach((b) => b.onclick = () =>
+    change(() => api("/api/providers/key", { method: "POST", body: { provider: b.dataset.keydel, remove: true } }), reload));
+  $$("[data-epdel]", view).forEach((b) => b.onclick = () =>
+    change(() => api("/api/providers/endpoint", { method: "POST", body: { name: b.dataset.epdel, remove: true } }), reload));
+  $("#epSave", view).onclick = () => change(() => api("/api/providers/endpoint", { method: "POST", body: {
+    name: $("#epName", view).value.trim(), label: $("#epLabel", view).value.trim(), url: $("#epUrl", view).value.trim(),
+    with_key: $("#epKey", view).checked } }), reload);
+  $("#rtSave", view).onclick = (e) => busy(e.target, async () => {
+    const roles = {}, fallback = [];
+    for (const s of $$("select[data-rt]", view)) {
+      const m = $(`input[data-rm="${s.dataset.rt}"]`, view).value.trim();
+      if (s.value && m) roles[s.dataset.rt] = { target: s.value, model: m };
+    }
+    for (const s of $$("select[data-ft]", view)) {
+      const m = $(`input[data-fm="${s.dataset.ft}"]`, view).value.trim();
+      if (s.value && m) fallback.push({ target: s.value, model: m });
+    }
+    let r;
+    try { r = await api("/api/providers/routing", { method: "POST", body: { roles, fallback, confirm_cloud: $("#rtCloud", view).checked } }); }
+    catch (err) { const n = $("#cloudNote", view); n.textContent = err.message; n.hidden = false; return; }
+    $("#cloudNote", view).hidden = true;
+    if (r.preview) change(async () => r, reload); else { toast("Gespeichert. In Hermes ändert sich nichts."); reload(); }
+  });
+}
+
 async function viewModel(view) {
   const [m, br] = await Promise.all([api("/api/models"), api("/api/brain")]);
   const cur = br.local_model || m.model.default || "";
@@ -852,7 +956,7 @@ async function start() {
   if (!st.loggedIn) return showLogin();
   $("#login").hidden = true; shell.dataset.auth = "in"; moveOrb(false);
   if (!$("#nav").children.length) buildNav();
-  await show(location.hash.slice(1) || "uebersicht");
+  await show(hashView() || "uebersicht");
   pollStatus();
 }
 buildNav(); tick(); setInterval(tick, 10000); setInterval(() => { if (shell.dataset.auth === "in" && !document.hidden) pollStatus(); }, 15000);

@@ -16,12 +16,20 @@ Umgebung (alle mit Standardwert):
                         daneben mode.json {"mode": "narrow"|"extended"} (schreibt nuorb_common.write_policy_mode)
   NUORB_POLICY_STATE    Zustand (nur dieser Dienst)      /opt/nuorb-policy/state   (marks/, log.jsonl)
   NUORB_POLICY_SUBJECT  Benutzer, gegen den geschützt wird  hermes
-  NUORB_POLICY_PROTECTED_PORTS  interne Dienste auf Loopback, nie freigebbar  8642,8443,8444
+  NUORB_POLICY_PROTECTED_PORTS  interne Dienste auf Loopback, nie freigebbar  8642,8443,8444,8650
+  NUORB_POLICY_GRANT_SOCKET     Socket für Freigaben (nur nuorb)  /run/nuorb-policy-grant/grant.sock
+  NUORB_POLICY_GRANTER          Benutzer, der Freigaben erteilen darf  nuorb
+  NUORB_POLICY_GRANT_TTL        Gültigkeit einer Freigabe in Sekunden (Standard, höchstens 3600)  600
 
 Protokoll auf dem Socket: eine JSON-Zeile hin, eine JSON-Zeile zurück.
   {"op": "pre"|"post", "payload": <Hook-Payload von Hermes>, "targets": [[host, port], ...]}
   {"op": "ping"}
   Antwort: {"ok": true, "directive": null | {"action": ...}} oder {"ok": false, "error": "..."}
+
+Freigaben (PK7, ab v0.7.8): zweiter Socket NUORB_POLICY_GRANT_SOCKET (Ordner nuorbpol:nuorb 0750, nur das Panel bzw.
+die Aufgabenverwaltung als nuorb, geprüft per SO_PEERCRED). Eine Freigabe gilt genau einmal, läuft ab und ist an
+Sitzung, Werkzeug und den Hash der normalisierten Argumente gebunden; Aufgabe, Erteiler (Gerät/Admin) und
+Erzeugungszeit werden mitgespeichert und protokolliert. Beschreibung der Anfragen: Abschnitt „Freigaben“ unten.
 
 Die Entscheidungslogik (decide, rules_state, home_targets, ...) besteht aus reinen Funktionen ohne Socket und
 ohne Dateizugriff und ist so direkt testbar (tests/test_policyd.py).
@@ -31,19 +39,23 @@ Aufruf:  nuorb_policyd.py serve        (als nuorbpol, vor dem Hermes-Gateway sta
 """
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import functools
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import stat
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 SOCKET_PATH = Path(os.environ.get("NUORB_POLICY_SOCKET", "/run/nuorb-policy/policy.sock"))
 RULES_FILE = Path(os.environ.get("NUORB_POLICY_RULES", "/opt/nuorb-policy/rules.json"))
@@ -55,8 +67,19 @@ SUBJECT_USER = os.environ.get("NUORB_POLICY_SUBJECT", "hermes")
 # Interne Dienste auf Loopback (Hermes-API mit Freigabe-Endpunkt, Oberfläche, Admin): Standardports plus die Ports
 # aus der Container-Umgebung (der Testcontainer nutzt 19642/19443/19444)
 PROTECTED_PORTS = frozenset(int(p) for p in ",".join([
-    os.environ.get("NUORB_POLICY_PROTECTED_PORTS", "8642,8443,8444"),
-    *(os.environ.get(k, "") for k in ("HERMES_API_PORT", "UI_PORT", "ADMIN_PORT"))]).split(",") if p.strip().isdigit())
+    os.environ.get("NUORB_POLICY_PROTECTED_PORTS", "8642,8443,8444,8650"),
+    *(os.environ.get(k, "") for k in ("HERMES_API_PORT", "UI_PORT", "ADMIN_PORT", "LLMPROXY_PORT"))]).split(",")
+    if p.strip().isdigit())
+# 8650 = LLM-Proxy (nuorb_llmproxy.py): Das Coding-Gateway spricht ihn selbst an (eigene Modellverbindung, kein
+# Werkzeugaufruf, läuft also nicht durch diese Prüfung). Werkzeuge dürfen ihn nie ansprechen, auch nicht im Coding:
+# terminal läuft dort per ssh in der Sandbox und hat auf 127.0.0.1 ohnehin nur deren eigene Loopback.
+
+GRANT_SOCKET_PATH = Path(os.environ.get("NUORB_POLICY_GRANT_SOCKET", "/run/nuorb-policy-grant/grant.sock"))
+# PK2: Hook-Socket des Coding-Gateways (Ordner nuorbpol:hermescode 0750, legt nuorb_coding.policy_run_dir an).
+# Der Modus „coding“ hängt NUR an der uid des Aufrufers (SO_PEERCRED), nie an diesem Socket oder an der Payload.
+CODING_SOCKET_PATH = Path(os.environ.get("NUORB_POLICY_CODING_SOCKET", "/run/nuorb-policy-coding/policy.sock"))
+CODING_USER = os.environ.get("NUORB_POLICY_CODING_USER", "hermescode")
+GRANTER_USER = os.environ.get("NUORB_POLICY_GRANTER", "nuorb")
 
 PROTOCOL = 1
 MARK_TTL = 24 * 3600
@@ -106,9 +129,15 @@ TIMEOUT_ARG = {"terminal": ("timeout",), "process_manage": ("timeout",), "execut
 # (H:tools/url_safety.py, H:cron/monitor.py:109).
 NET_TOOLS = frozenset({"terminal", "process_manage", "execute_code", "browser_exec", "browser_cdp"})
 SHELL_TOOLS = frozenset({"terminal", "process_manage"})
+# PK2: Modus „coding“ (nur für Aufrufe der uid hermescode). Datei- und Shellwerkzeuge laufen per ssh in der Sandbox
+# (H:tools/file_operations.py nutzt dasselbe Backend) und sind Standard „allow“; alles andere ist gesperrt, auch MCP,
+# Web/Browser (liefen lokal im NuOrb-Netz), execute_code (RPC zurück ins Gateway), memory, Skills, Cron, Unteragenten.
+CODING_TOOLS = frozenset({"terminal", "process_manage", "read_file", "write_file", "patch", "search_files", "todo",
+                          "todo_list", "clarify", "tool_search", "tool_describe", "tool_call"})
 
 SECRET_KEY = re.compile(r"(token|key|pass|secret|auth|cookie)", re.I)
 SECRET_VAL = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]+)")
+ARG_KEY_RE = re.compile(r"[A-Za-z0-9_.-]{1,40}")   # Argumentnamen im Protokoll; alles andere als „?“
 
 
 def is_mcp(tool: str) -> bool:
@@ -222,7 +251,7 @@ def rules_state(text: str | None, problem: str | None = None) -> dict:
     try:
         raw = json.loads(text)
     except ValueError as exc:
-        return {"rules": [], "status": "broken", "degraded": True, "problem": f"rules.json is not valid JSON ({exc.msg})"}
+        return {"rules": [], "status": "broken", "degraded": True, "problem": f"rules.json is not valid JSON ({getattr(exc, 'msg', exc)})"}
     items = raw.get("rules") if isinstance(raw, dict) else None
     if not isinstance(items, list):
         return {"rules": [], "status": "broken", "degraded": True, "problem": 'rules.json has no list "rules"'}
@@ -527,7 +556,7 @@ def session_keys(payload: dict) -> list[str]:
     (delegate_task) und Review-Forks die conversation_id der Elternsitzung (H:agent/prompt_cache_scope.py:43-50,
     H:tools/delegate_tool.py:365, H:agent/inline_tool_executors.py:23-32); so erbt das Kind die Marke der Eltern
     und umgekehrt markiert ein Kind, das fremden Inhalt liest, die Eltern."""
-    extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+    extra = _v if isinstance(_v := payload.get("extra"), dict) else {}
     keys = []
     for v in (payload.get("session_id"), extra.get("conversation_id"), extra.get("parent_session_id"),
               payload.get("parent_session_id")):
@@ -550,7 +579,7 @@ def unattended(payload: dict) -> str | None:
     approvals.cron_mode (H:tools/approval.py:1237-1254, H:tools/approval_context.py:180-182,369-381), und
     hermes_guard.py verlangt dort deny."""
     sid = payload.get("session_id")
-    extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+    extra = _v if isinstance(_v := payload.get("extra"), dict) else {}
     if not isinstance(sid, str) or not sid.strip():
         return "no session"
     if sid.startswith("cron_"):
@@ -561,18 +590,23 @@ def unattended(payload: dict) -> str | None:
 
 
 def decide(event: str, payload: dict, *, rules: dict, mode: str, mark: dict | None, targets: set,
-           now_ns: int, resolver=resolve) -> dict:
+           now_ns: int, resolver=resolve, granted: bool = False) -> dict:
     """Entscheidung für einen Hook-Aufruf. Reine Funktion: kein Socket, keine Dateien (bis auf DNS über resolver).
 
     rules: Ergebnis von rules_state(), mode: "narrow" | "extended" (alles andere zählt als narrow), mark: bestehende
     Marke der Sitzung/Unterhaltung (dict mit "tool") oder None, targets: erlaubte (host, port) aus der Konfiguration.
-    Rückgabe: {"directive": None|dict, "set_mark": bool, "level": str, "result": str, "reason": str}.
+    Rückgabe: {"directive": None|dict, "set_mark": bool, "level": str, "result": str, "reason": str}, dazu
+    "needs_grant": True, wenn nur eine Bestätigung fehlt (Karte oder unbeaufsichtigt): dann kann handle() eine
+    passende Freigabe verbrauchen und mit granted=True neu entscheiden.
     set_mark: der Aufruf liest (oder kann lesen) fremden Inhalt; die Marke wird VOR der Ausführung gesetzt, nicht
-    erst im post-Hook (M2: fällt post aus, bleibt die Sitzung trotzdem markiert)."""
+    erst im post-Hook (M2: fällt post aus, bleibt die Sitzung trotzdem markiert).
+    granted: für genau diesen Aufruf liegt eine verbrauchte Freigabe vor (PK7, handle). Sie ersetzt nur die
+    Bestätigung (approve), nie eine Sperre (deny, enger Modus, Heimnetz, eigene Skills, Cron im engen Modus)."""
     tool = payload.get("tool_name")
     raw_args = payload.get("tool_input")
     args: dict = raw_args if isinstance(raw_args, dict) else {}
-    narrow = mode != "extended"
+    coding = mode == "coding"   # nur von handle() aus der Peer-uid gesetzt (PK2)
+    narrow = mode not in ("extended", "coding")
 
     def out(directive, result, reason="", level="-", set_mark=False):
         return {"directive": directive, "set_mark": set_mark, "level": level, "result": result, "reason": reason}
@@ -584,7 +618,7 @@ def decide(event: str, payload: dict, *, rules: dict, mode: str, mark: dict | No
         return block("NuOrb: tool call without a tool name, refused.", "malformed payload") if event == "pre" else out(
             None, "ignored", "malformed payload")
     rule = rule_for(tool, rules["rules"])
-    level = rule["level"] if rule else default_level(tool)
+    level = rule["level"] if rule else ("allow" if coding else default_level(tool))
     effect = is_effect(tool)
     if rules.get("degraded") and effect and level in ("allow", "confirm_after_outside"):
         level = "confirm"   # M3: Regeln kaputt oder manipuliert, Wirkung nie ohne Bestätigung
@@ -593,6 +627,9 @@ def decide(event: str, payload: dict, *, rules: dict, mode: str, mark: dict | No
     if event == "post":
         return out(None, "marked" if source else "seen", "outside content read" if source else "", level, source)
 
+    if coding and tool not in CODING_TOOLS:
+        return block(f"{tool} is not available in NuOrb coding (only file, terminal and todo in the sandbox).",
+                     "coding mode", level)
     if narrow and narrow_forbidden(tool):
         return block(f"{tool} is not available in NuOrb's narrow tool mode. The admin can switch to extended "
                      "tools in the admin panel (Tools).", "narrow mode", level)
@@ -624,11 +661,11 @@ def decide(event: str, payload: dict, *, rules: dict, mode: str, mark: dict | No
         # gelesen hat (context_from, Skript-Ausgabe, Monitor-Diff, H:cron/scheduler.py Prompt-Aufbau).
         mark = mark or {"tool": f"unattended ({alone})"}
     need = confirm_reason is not None or level == "confirm" or (level == "confirm_after_outside" and mark is not None)
-    if need:
-        if alone:
-            return out({"action": "block", "message": f"NuOrb: {tool} needs a confirmation, but nobody is present to "
-                        f"give it ({alone}). Nothing was run."}, "block", f"unattended ({alone}), confirmation impossible",
-                       level)
+    if need and not granted:
+        if alone:   # eine vorab erteilte Freigabe für genau diesen Aufruf (PK7) kann hier gelten: needs_grant
+            return {**out({"action": "block", "message": f"NuOrb: {tool} needs a confirmation, but nobody is present "
+                           f"to give it ({alone}). Nothing was run."}, "block",
+                          f"unattended ({alone}), confirmation impossible", level), "needs_grant": True}
         if confirm_reason:
             why = confirm_reason
         elif rules.get("degraded"):
@@ -637,15 +674,123 @@ def decide(event: str, payload: dict, *, rules: dict, mode: str, mark: dict | No
             why = f"After reading outside content ({(mark or {}).get('tool')}), this action needs your confirmation."
         else:
             why = "NuOrb's tool rules ask for your confirmation for this action."
-        return out({"action": "approve", "message": why, "rule_key": f"nuorb:{tool}:{now_ns}"}, "confirm", why, level,
-                   source)
+        # rule_key: einmalig je Karte (kein „immer erlauben“), mit dem Argument-Hash zur Zuordnung (PK7)
+        return {**out({"action": "approve", "message": why, "rule_key": f"nuorb:{tool}:"
+                       f"{(args_hash(raw_args) or '-')[:16]}:{now_ns}"}, "confirm", why, level, source),
+                "needs_grant": True}
     limit = rule.get("timeout") if rule else None
     if limit and "timeout" in TIMEOUT_ARG.get(tool, ()):
         cur = args.get("timeout")
         if not isinstance(cur, (int, float)) or isinstance(cur, bool) or cur > limit:
             return out({"action": "modify", "args": {**args, "timeout": limit}}, "modify", f"timeout capped to {limit} s",
                        level, source)
+    if need:   # granted
+        return out(None, "allow", "granted (one-time approval bound to this call)", level, source)
     return out(None, "allow", "outside content may be read" if source else "", level, source)
+
+
+# ------------------------------------------------------------------ Freigaben (PK7)
+# Eine Freigabe sagt: „Diesen einen Werkzeugaufruf (Sitzung S, Werkzeug W, Argumente mit Hash H) darf Hermes einmal
+# ohne Karte ausführen.“ Erteilen darf sie nur nuorb (Panel, Aufgabenverwaltung) über den eigenen Socket, nie hermes
+# (Ein Agent erteilt sich keine Freigabe, Masterauftrag Abschnitt 29). Sie ersetzt nur eine Bestätigung, keine Sperre.
+#
+# Anfrage auf GRANT_SOCKET_PATH (eine JSON-Zeile), Peer muss uid von NUORB_POLICY_GRANTER sein:
+#   {"op": "grant", "session": "<session_id des Hermes-Laufs>", "task": "<Aufgaben-ID>", "tool": "<Werkzeugname>",
+#    "args": {<tool_input, genau wie Hermes ihn übergibt>}   oder   "args_sha256": "<args_hash(tool_input)>",
+#    "by": {"kind": "device"|"admin", "id": "<Gerät oder Admin>"}, "ttl": <Sekunden, optional, 10..3600>}
+#   -> {"ok": true, "grant": {"id", "session", "task", "tool", "args_sha256", "by", "created", "expires"}}
+#   optional "rule_key": "<rule_key der NuOrb-Karte>" (Karten-Freigabe, siehe unten)
+#   {"op": "revoke", "id": "<grant id>"}  -> {"ok": true, "revoked": true|false}   (z. B. Ablehnen, Abbruch)
+#   {"op": "pending", "session"?: "...", "rule_key"?: "..."}  (mindestens eins von beiden)
+#       -> {"ok": true, "pending": [{"session", "tool", "args" (Objekt oder null), "args_too_large", "args_sha256",
+#           "rule_key", "t"}]}: ausstehende Aufrufe, für die gerade eine Karte (approve) ausgegeben wurde
+#   {"op": "ping"}                        -> {"ok": true, "pong": true, "protocol": 1}
+#   Fehler: {"ok": false, "error": "..."} (falscher Peer, Feld fehlt/ungültig, zu viele offene Freigaben)
+# Bindung beim pre-Aufruf: payload.session_id == session (genau, keine Vererbung auf Unteragenten), tool_name == tool,
+# args_hash(tool_input) == args_sha256, jetzt < expires. Verbrauch per renameat in grants/used/ (atomar: von zwei
+# gleichzeitigen Aufrufen gewinnt genau einer). Aufgabe und Erteiler sind mitgespeichert und im Protokoll.
+# Karten-Freigabe (mit rule_key): Hermes führt nach „once“ auf seine Karte den Aufruf aus, OHNE pre erneut zu fragen
+# (H:hermes_cli/plugins.py:1225-1250). Eine normale Freigabe bliebe dann übrig und erlaubte einen zweiten gleichen
+# Aufruf. Darum: eine Freigabe mit rule_key wird nur angenommen, wenn genau dieser Aufruf als ausstehend gemerkt ist
+# (Sitzung, Werkzeug, Hash, rule_key), pre verbraucht sie NIE, und der post-Aufruf des ausgeführten Werkzeugs
+# entwertet sie (Protokoll „grant-executed“). Sie hält fest, wer genau welche Argumente freigegeben hat.
+# Ausstehende Aufrufe (pending/): je Karte eine Datei 0600 nur für diesen Dienst, mit den vollen normalisierten
+# Argumenten (können Geheimnisse enthalten: nur über den Freigabe-Socket an nuorb, im Protokoll nur der Hash),
+# höchstens MAX_PENDING Einträge (älteste zuerst weg), Argumente bis MAX_PENDING_ARGS, gültig PENDING_TTL.
+# Echtheit: jede Datei trägt einen HMAC mit einem Schlüssel, der nur im Speicher des Dienstes liegt. Eine geänderte,
+# untergeschobene oder kaputte Datei zählt nicht (fail closed). Folge: ein Neustart des Dienstes verwirft alle offenen
+# Freigaben (sie sind ohnehin nur Minuten gültig); die Karte erscheint dann wieder.
+GRANT_TTL_MAX = 3600
+GRANT_TTL_MIN = 10
+try:
+    GRANT_TTL = min(GRANT_TTL_MAX, max(GRANT_TTL_MIN, int(os.environ.get("NUORB_POLICY_GRANT_TTL", "600"))))
+except ValueError:
+    GRANT_TTL = 600
+MAX_GRANTS = 1000                 # offene Freigaben; darüber wird keine neue angenommen
+MAX_GRANT_FILE = 16 * 1024
+GRANT_ID_RE = re.compile(r"g_[0-9a-f]{24}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+BY_KINDS = ("device", "admin")
+# Grenze (Review Phase 1, P5, bewusst nur dokumentiert): Ein Prozess als hermes mit Codeausführung (erweiterter
+# Modus) kann über den Hook-Socket gefälschte pre-Aufrufe schicken und pending/ füllen; die ältesten Einträge fallen
+# heraus. Eine echte Karte ist dann nicht mehr zuordenbar und tasks_api gibt nichts frei (409): fail closed, nur DoS,
+# nie eine falsche Freigabe (die Karten-Freigabe verlangt Sitzung, Werkzeug, Hash und rule_key genau). Abhilfe später:
+# Begrenzung je Sitzung. Das Coding-Gateway (hermescode) hat keinen lokalen Code und kann das nicht.
+MAX_PENDING = 200
+MAX_PENDING_ARGS = 64 * 1024
+PENDING_TTL = GRANT_TTL_MAX
+RULE_KEY_RE = re.compile(r"nuorb:[A-Za-z0-9_.:\-]{1,200}:[0-9a-f-]{1,16}:[0-9]{1,24}")
+
+
+def normalize_args(args) -> str:
+    """Normalform der Argumente: JSON mit sortierten Schlüsseln, ohne Leerraum, Unicode unverändert (keine
+    Angleichung: zwei verschiedene Zeichenketten bleiben verschieden). NaN/Infinity und Nicht-JSON: ValueError."""
+    return json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def args_hash(args) -> str:
+    """SHA-256 (hex) der normalisierten Argumente; "" wenn sie sich nicht normalisieren lassen (dann keine Freigabe)."""
+    if not isinstance(args, dict):
+        return ""
+    try:
+        return hashlib.sha256(normalize_args(args).encode("utf-8")).hexdigest()
+    except (TypeError, ValueError):
+        return ""
+
+
+def _short_text(v, n: int = 200) -> str | None:
+    return v.strip() if isinstance(v, str) and v.strip() and len(v) <= n and "\0" not in v else None
+
+
+def grant_request(req: dict, now: float) -> dict:
+    """Freigabe-Anfrage prüfen und die gespeicherte Form bauen (ohne id/mac). ValueError mit Grund."""
+    session, task, tool = (_short_text(req.get(k)) for k in ("session", "task", "tool"))
+    if not session or not task or not tool:
+        raise ValueError("session, task and tool are required (non-empty strings, at most 200 characters)")
+    if "args" in req:
+        if "args_sha256" in req:
+            raise ValueError("give args or args_sha256, not both")
+        ah = args_hash(req["args"])
+        if not ah:
+            raise ValueError("args must be a JSON object")
+    else:
+        ah = req.get("args_sha256")
+        if not isinstance(ah, str) or not HEX64.fullmatch(ah):
+            raise ValueError("args or args_sha256 (64 lowercase hex) is required")
+    by = req.get("by")
+    if not (isinstance(by, dict) and by.get("kind") in BY_KINDS and _short_text(by.get("id"))):
+        raise ValueError('by must be {"kind": "device"|"admin", "id": "..."}')
+    ttl = req.get("ttl", GRANT_TTL)
+    if not isinstance(ttl, int) or isinstance(ttl, bool) or not GRANT_TTL_MIN <= ttl <= GRANT_TTL_MAX:
+        raise ValueError(f"ttl must be an integer between {GRANT_TTL_MIN} and {GRANT_TTL_MAX} seconds")
+    rk = req.get("rule_key")
+    if rk is not None and (not isinstance(rk, str) or not RULE_KEY_RE.fullmatch(rk)):
+        raise ValueError("rule_key must be the rule_key of a NuOrb card (nuorb:<tool>:<hash16>:<ns>)")
+    g = {"v": 1, "session": session, "task": task, "tool": tool, "args_sha256": ah,
+         "by": {"kind": by["kind"], "id": by["id"].strip()}, "created": now, "expires": now + ttl}
+    if rk:
+        g["rule_key"] = rk
+    return g
 
 
 def redact(value):
@@ -664,12 +809,15 @@ def short_hash(s: str) -> str:
 
 def log_entry(event: str, payload: dict, d: dict, peer: dict | None = None) -> dict:
     tool = str(payload.get("tool_name") or "")
-    e = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event, "tool": tool,
+    e: dict[str, Any] = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event, "tool": tool,
          "session": short_hash(str(payload.get("session_id") or "")),
          "level": d["level"], "result": d["result"], "reason": str(d["reason"])[:300]}
     args = payload.get("tool_input")
     if event == "pre" and isinstance(args, dict) and args:
-        e["args"] = json.dumps(redact(args), ensure_ascii=False)[:300]
+        # Grundsatz „nur Hash“ (PK7): keine Argumentwerte im Protokoll (sie können Geheimnisse in freiem Text tragen,
+        # die redact() nicht erkennt), nur der Hash der Normalform (wie in Freigaben) und die Namen der Schlüssel
+        e["args_sha256"] = args_hash(args) or "-"
+        e["arg_keys"] = [k if ARG_KEY_RE.fullmatch(k) else "?" for k in sorted(map(str, args))[:20]]
     if peer:
         e["peer"] = peer
     return e
@@ -759,11 +907,257 @@ class Store:
         self.log = state / "log.jsonl"
         self.lkg_file = state / "rules-lkg.json"   # letzter gültiger Regelstand (nur dieser Dienst schreibt)
         self.lock = threading.Lock()
+        self.grants = state / "grants"              # offene Freigaben (PK7), darunter used/ für verbrauchte
+        self.pending = state / "pending"            # ausstehende Karten mit vollen Argumenten (nur dieser Dienst)
+        self._grant_key = secrets.token_bytes(32)   # nur im Speicher: Neustart verwirft offene Freigaben
         self._lkg_lock = threading.Lock()
         self._lkg: list[dict] | None = None        # None = noch nicht geladen
 
     def prepare(self) -> None:
         self.marks.mkdir(parents=True, exist_ok=True, mode=0o750)
+        (self.grants / "used").mkdir(parents=True, exist_ok=True, mode=0o750)
+        self.pending.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    # ---------------------------------------------------------------- Freigaben (PK7)
+    @staticmethod
+    def _match(session: str, tool: str, ahash: str) -> str:
+        return hashlib.sha256(f"{session}\0{tool}\0{ahash}".encode("utf-8", "replace")).hexdigest()[:32]
+
+    def _mac(self, g: dict) -> str:
+        body = normalize_args({k: v for k, v in g.items() if k != "mac"})
+        return hmac.new(self._grant_key, body.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def _grants_dir(self) -> int:
+        """Ordner der Freigaben, ohne Symlink geöffnet. Für hermes schreibbar: OSError (keine Freigabe gilt)."""
+        fd = os.open(self.grants, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        if writable_by_subject(os.fstat(fd), subject_ids()):
+            os.close(fd)
+            raise PermissionError(f"{self.grants} is writable by {SUBJECT_USER}")
+        return fd
+
+    # ------------- ausstehende Aufrufe (Karten)
+    def _pending_dir(self) -> int:
+        fd = os.open(self.pending, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        st = os.fstat(fd)
+        if writable_by_subject(st, subject_ids()) or st.st_uid != os.geteuid():
+            os.close(fd)
+            raise PermissionError(f"{self.pending} not trusted")
+        return fd
+
+    @staticmethod
+    def _pending_name(rule_key: str) -> str:
+        return hashlib.sha256(rule_key.encode("utf-8", "replace")).hexdigest()[:40] + ".json"
+
+    def add_pending(self, session: str, tool: str, args, rule_key: str, now: float) -> None:
+        """Ausstehenden Aufruf zu einer Karte merken. Fehler stören die Entscheidung nie (die Karte gilt trotzdem)."""
+        if not (isinstance(session, str) and session and isinstance(rule_key, str) and RULE_KEY_RE.fullmatch(rule_key)):
+            return
+        ah = args_hash(args)
+        if not ah:
+            return
+        norm = normalize_args(args)
+        big = len(norm.encode("utf-8")) > MAX_PENDING_ARGS
+        e = {"v": 1, "session": session, "tool": tool, "args": None if big else norm, "args_too_large": big,
+             "args_sha256": ah, "rule_key": rule_key, "t": now}
+        e["mac"] = self._mac(e)
+        try:
+            self.pending.mkdir(parents=True, exist_ok=True, mode=0o700)
+            dfd = self._pending_dir()
+        except OSError:
+            return
+        try:
+            names = [n for n in os.listdir(dfd) if n.endswith(".json")]
+            if len(names) >= MAX_PENDING:   # Begrenzung: älteste (mtime) zuerst weg
+                aged = []
+                for n in names:
+                    try:
+                        aged.append((os.stat(n, dir_fd=dfd, follow_symlinks=False).st_mtime, n))
+                    except OSError:
+                        pass
+                for _t, n in sorted(aged)[:len(names) - MAX_PENDING + 1]:
+                    with contextlib.suppress(OSError):
+                        os.unlink(n, dir_fd=dfd)
+            name = self._pending_name(rule_key)
+            tmp = f".{name}.{secrets.token_hex(4)}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(e, ensure_ascii=False))
+            os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except OSError:
+            pass
+        finally:
+            os.close(dfd)
+
+    def _read_pending(self, dfd: int, name: str, now: float) -> dict | None:
+        e = self._read_grant(dfd, name, limit=MAX_PENDING_ARGS + 4096)   # gleiche Prüfung: regulär, eigen, HMAC
+        if e is None or not isinstance(e.get("t"), (int, float)) or not e["t"] - 5 <= now < e["t"] + PENDING_TTL:
+            return None
+        if name != self._pending_name(str(e.get("rule_key"))):
+            return None
+        return e
+
+    def list_pending(self, now: float, session: str | None = None, rule_key: str | None = None) -> list[dict]:
+        """Ausstehende Aufrufe (neueste zuerst, höchstens 50), nach Sitzung und/oder rule_key gefiltert."""
+        try:
+            dfd = self._pending_dir()
+        except OSError:
+            return []
+        out = []
+        try:
+            names = [self._pending_name(rule_key)] if rule_key else \
+                [n for n in os.listdir(dfd) if n.endswith(".json") and not n.startswith(".")]
+            for n in names:
+                e = self._read_pending(dfd, n, now)
+                if e is None or (session and e.get("session") != session) or (rule_key and e.get("rule_key") != rule_key):
+                    continue
+                args = None
+                if isinstance(e.get("args"), str):
+                    try:
+                        args = json.loads(e["args"])
+                    except ValueError:
+                        continue
+                out.append({"session": e["session"], "tool": e["tool"], "args": args,
+                            "args_too_large": bool(e.get("args_too_large")), "args_sha256": e["args_sha256"],
+                            "rule_key": e["rule_key"], "t": e["t"]})
+        finally:
+            os.close(dfd)
+        return sorted(out, key=lambda x: -x["t"])[:50]
+
+    def add_grant(self, g: dict, now: float) -> dict:
+        """Freigabe speichern (O_EXCL, Zufalls-ID, HMAC). Gibt die gespeicherte Freigabe zurück. ValueError/OSError.
+        Mit rule_key (Karten-Freigabe) nur, wenn genau dieser Aufruf als ausstehend gemerkt ist."""
+        if g.get("rule_key"):
+            hit = [e for e in self.list_pending(now, g["session"], g["rule_key"])
+                   if (e["tool"], e["args_sha256"]) == (g["tool"], g["args_sha256"])]
+            if not hit:
+                raise ValueError("no matching pending call for this rule_key (session, tool and arguments must match)")
+        g = {**g, "id": "g_" + secrets.token_hex(12)}
+        g["mac"] = self._mac(g)
+        self.prepare()
+        dfd = self._grants_dir()
+        try:
+            open_n = sum(1 for n in os.listdir(dfd) if n.endswith(".json"))
+            if open_n >= MAX_GRANTS:
+                self.expire_grants(now)
+                if sum(1 for n in os.listdir(dfd) if n.endswith(".json")) >= MAX_GRANTS:
+                    raise ValueError("too many open grants")
+            name = f"{self._match(g['session'], g['tool'], g['args_sha256'])}.{g['id']}.json"
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640, dir_fd=dfd)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(g, ensure_ascii=False))
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            os.close(dfd)
+        return g
+
+    def _read_grant(self, dfd: int, name: str, limit: int = MAX_GRANT_FILE) -> dict | None:
+        """Datei einer Freigabe lesen und prüfen (regulär, eigene, Größe, JSON, HMAC). None = zählt nicht."""
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > limit:
+                return None
+            g = json.loads(os.read(fd, limit + 1).decode("utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            return None
+        finally:
+            os.close(fd)
+        if not isinstance(g, dict) or not isinstance(g.get("mac"), str):
+            return None
+        if not hmac.compare_digest(g["mac"], self._mac(g)):
+            return None
+        return g
+
+    def consume_grant(self, session: str, tool: str, ahash: str, now: float, *, card: bool = False
+                      ) -> tuple[dict | None, list[str]]:
+        """Passende, unverbrauchte, gültige Freigabe atomar verbrauchen. (Freigabe oder None, Hinweise fürs Protokoll).
+        Jede Unstimmigkeit (Datei geändert oder untergeschoben, Felder passen nicht zum Namen) zählt nicht.
+        card=False (pre): nur Freigaben ohne rule_key. card=True (post): nur Karten-Freigaben (entwerten)."""
+        notes: list[str] = []
+        if not (session and tool and ahash):
+            return None, notes
+        prefix = self._match(session, tool, ahash) + "."
+        try:
+            dfd = self._grants_dir()
+        except OSError as exc:
+            return None, [f"grants not usable ({exc.__class__.__name__})"] if not isinstance(exc, FileNotFoundError) else []
+        try:
+            try:
+                ufd = os.open("used", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+            except OSError as exc:
+                return None, [f"grants/used not usable ({exc.__class__.__name__})"]
+            try:
+                for name in sorted(n for n in os.listdir(dfd) if n.startswith(prefix) and n.endswith(".json")):
+                    g = self._read_grant(dfd, name)
+                    if g is None:
+                        notes.append(f"grant file {name[:48]} ignored (damaged or not created by this service run)")
+                        continue
+                    if (g.get("session"), g.get("tool"), g.get("args_sha256")) != (session, tool, ahash) or \
+                            name != f"{prefix}{g.get('id')}.json":
+                        notes.append(f"grant {g.get('id')} ignored (fields do not match)")
+                        continue
+                    if bool(g.get("rule_key")) != card:
+                        continue   # Karten-Freigaben verbraucht pre nie (Hermes fragt nach „once“ nicht erneut)
+                    exp, created = g.get("expires"), g.get("created")
+                    if not isinstance(exp, (int, float)) or not isinstance(created, (int, float)) or \
+                            not created - 5 <= now < exp:
+                        continue   # abgelaufen (oder Uhr zurückgestellt): räumt expire_grants weg
+                    try:
+                        os.rename(name, name, src_dir_fd=dfd, dst_dir_fd=ufd)   # atomar: genau ein Gewinner
+                    except FileNotFoundError:
+                        continue   # ein gleichzeitiger Aufruf war schneller
+                    return {**g, "used": now}, notes
+            finally:
+                os.close(ufd)
+        finally:
+            os.close(dfd)
+        return None, notes
+
+    def revoke_grant(self, gid: str) -> bool:
+        if not isinstance(gid, str) or not GRANT_ID_RE.fullmatch(gid):
+            return False
+        try:
+            dfd = self._grants_dir()
+        except OSError:
+            return False
+        try:
+            for name in os.listdir(dfd):
+                if name.endswith(f".{gid}.json"):
+                    try:
+                        os.unlink(name, dir_fd=dfd)
+                        return True
+                    except FileNotFoundError:
+                        return False
+        finally:
+            os.close(dfd)
+        return False
+
+    def expire_grants(self, now: float) -> int:
+        """Abgelaufene offene Freigaben und alte verbrauchte (älter als GRANT_TTL_MAX) entfernen."""
+        n = 0
+        for d, limit in ((self.grants, 0), (self.grants / "used", GRANT_TTL_MAX), (self.pending, PENDING_TTL)):
+            try:
+                for f in d.glob("*.json"):
+                    try:
+                        st = f.lstat()
+                        if limit:
+                            old = now - st.st_mtime > limit
+                        else:
+                            g = json.loads(f.read_text(encoding="utf-8")) if stat.S_ISREG(st.st_mode) else {}
+                            old = not isinstance(g, dict) or not isinstance(g.get("expires"), (int, float)) \
+                                or now >= g["expires"]
+                        if old:
+                            f.unlink()
+                            n += 1
+                    except (OSError, ValueError):
+                        pass
+            except OSError:
+                pass
+        return n
 
     def lkg_rules(self) -> list[dict]:
         """Regeln des letzten gültigen Stands (A8): im Speicher, nach einem Neustart aus der Kopie im eigenen Zustand.
@@ -935,6 +1329,8 @@ def handle(req, store: Store, peer: dict | None = None, *, rules_path: Path = RU
     op = req.get("op")
     if op == "ping":
         return {"ok": True, "pong": True, "protocol": PROTOCOL}
+    if op in ("grant", "revoke"):
+        return {"ok": False, "error": "grants are only accepted on the grant socket (as nuorb)"}
     if op not in ("pre", "post"):
         return {"ok": False, "error": "unknown op"}
     payload = req.get("payload")
@@ -942,7 +1338,10 @@ def handle(req, store: Store, peer: dict | None = None, *, rules_path: Path = RU
         payload = {}
     now = time.time() if now is None else now
     rules = store.effective_rules(read_rules(rules_path))
-    mode = read_mode(mode_path)
+    # PK2: Modus je Aufrufer. hermescode (Coding-Gateway) bekommt „coding“, alle anderen den Modus aus mode.json.
+    # Ohne bekannte Peer-uid (Tests, fehlendes SO_PEERCRED) nie „coding“.
+    uid = (peer or {}).get("uid")
+    mode = "coding" if isinstance(uid, int) and uid in coding_uids() else read_mode(mode_path)
     keys = session_keys(payload)
     try:
         prefetch_dns(payload)   # DNS vor dem Lock: ein langsamer Name hält keine andere Entscheidung auf
@@ -950,8 +1349,36 @@ def handle(req, store: Store, peer: dict | None = None, *, rules_path: Path = RU
         return {"ok": False, "error": "address lookup too slow or too many names"}
     with store.lock:
         mark = store.marked(keys, now)
-        d = decide(op, payload, rules=rules, mode=mode, mark=mark, targets=valid_targets(req.get("targets")),
-                   now_ns=time.time_ns())
+        targets = valid_targets(req.get("targets"))
+        d = decide(op, payload, rules=rules, mode=mode, mark=mark, targets=targets, now_ns=time.time_ns())
+        grant_note = None
+        if op == "pre" and d.get("needs_grant"):   # nur wo sonst eine Bestätigung nötig wäre, nie bei einer Sperre
+            sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
+            g, notes = store.consume_grant(sid, str(payload.get("tool_name") or ""),
+                                           args_hash(payload.get("tool_input")), now)
+            for n in notes:
+                store.append_log({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": "grant", "tool":
+                                  str(payload.get("tool_name") or ""), "level": "-", "result": "grant-ignored",
+                                  "reason": n[:300]})
+            rk = (d["directive"] or {}).get("rule_key")
+            if not g and rk:
+                store.add_pending(sid, str(payload.get("tool_name") or ""), payload.get("tool_input"), rk, now)
+            if g:
+                d = decide(op, payload, rules=rules, mode=mode, mark=mark, targets=targets, now_ns=time.time_ns(),
+                           granted=True)
+                grant_note = (f"grant {g['id']} (task {str(g.get('task'))[:60]}, by {g['by'].get('kind')} "
+                              f"{str(g['by'].get('id'))[:60]})")
+                d = {**d, "reason": f"{d['reason']}; {grant_note}"}
+        if op == "post":   # ausgeführter Aufruf nach „once“ auf eine NuOrb-Karte: Karten-Freigabe entwerten
+            sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
+            g, _notes = store.consume_grant(sid, str(payload.get("tool_name") or ""),
+                                            args_hash(payload.get("tool_input")), now, card=True)
+            if g:
+                store.append_log({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": "grant",
+                                  "tool": str(payload.get("tool_name") or ""), "level": "-", "result": "grant-executed",
+                                  "reason": f"grant {g['id']} (card {str(g.get('rule_key'))[:80]}, task "
+                                            f"{str(g.get('task'))[:60]}, by {g['by'].get('kind')} "
+                                            f"{str(g['by'].get('id'))[:60]})"})
         failed = None
         if d["set_mark"] and (d["directive"] or {}).get("action") != "block":
             try:   # ohne Kennung gibt es nichts zu merken (unbeaufsichtigt zählt ohnehin als markiert)
@@ -970,17 +1397,86 @@ def handle(req, store: Store, peer: dict | None = None, *, rules_path: Path = RU
     return {"ok": True, "directive": d["directive"]}
 
 
-def serve(sock_path: Path = SOCKET_PATH, store: Store | None = None, ready: threading.Event | None = None,
-          stop: threading.Event | None = None) -> None:
-    import socketserver
+@functools.lru_cache(maxsize=1)
+def coding_uids() -> frozenset[int]:
+    """uid des Coding-Gateways (NUORB_POLICY_CODING_USER, Standard hermescode). Nie root, nie der geschützte Benutzer
+    (hermes): sonst bekäme das Sprach-Gateway den Coding-Modus. Unbekannt: leer (kein Coding-Modus)."""
+    import pwd
+    try:
+        uid = pwd.getpwnam(CODING_USER).pw_uid
+    except KeyError:
+        return frozenset()
+    sub = subject_ids()
+    if uid == 0 or (sub and uid == sub[0]):
+        return frozenset()
+    return frozenset({uid})
 
-    store = store or Store()
-    store.prepare()
-    bad = untrusted_state(store)
-    if bad:
-        print(f"[nuorb-policyd] NOT starting: {bad}. Fix the owner of the policy state (nuorb-init).",
-              file=sys.stderr, flush=True)
-        raise SystemExit(1)
+
+def granter_uids() -> set[int]:
+    """uid, die Freigaben erteilen darf (NUORB_POLICY_GRANTER, Standard nuorb). Nie der geschützte Benutzer und nie
+    root. Unbekannter Benutzer: leere Menge (keine Freigabe möglich, fail closed)."""
+    import pwd
+    try:
+        uid = pwd.getpwnam(GRANTER_USER).pw_uid
+    except KeyError:
+        return set()
+    sub = subject_ids()
+    if uid == 0 or (sub and uid == sub[0]):
+        return set()
+    return {uid}
+
+
+def handle_grant(req, store: Store, peer: dict | None, *, granters: set[int], now: float | None = None) -> dict:
+    """Anfrage auf dem Freigabe-Socket (ohne Socket testbar). peer: SO_PEERCRED (peer_info), Pflicht."""
+    now = time.time() if now is None else now
+    uid = (peer or {}).get("uid")
+    log = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": "grant", "level": "-"}
+    if not isinstance(uid, int) or uid not in granters:
+        store.append_log({**log, "tool": "", "result": "grant-refused", "reason": f"peer uid {uid} may not grant",
+                          "peer": peer or {}})
+        return {"ok": False, "error": "this peer may not grant approvals"}
+    if not isinstance(req, dict):
+        return {"ok": False, "error": "request must be a JSON object"}
+    op = req.get("op")
+    if op == "ping":
+        return {"ok": True, "pong": True, "protocol": PROTOCOL}
+    if op == "revoke":
+        done = store.revoke_grant(req.get("id"))
+        store.append_log({**log, "tool": "", "result": "grant-revoked" if done else "grant-revoke-missing",
+                          "reason": str(req.get("id"))[:40], "peer": peer})
+        return {"ok": True, "revoked": done}
+    if op == "pending":
+        sess, rk = req.get("session"), req.get("rule_key")
+        if sess is not None and not _short_text(sess):
+            return {"ok": False, "error": "session must be a non-empty string"}
+        if rk is not None and (not isinstance(rk, str) or not RULE_KEY_RE.fullmatch(rk)):
+            return {"ok": False, "error": "rule_key must be the rule_key of a NuOrb card"}
+        if not sess and not rk:
+            return {"ok": False, "error": "session or rule_key is required"}
+        items = store.list_pending(now, sess, rk)
+        store.append_log({**log, "tool": "", "result": "pending-read", "peer": peer,
+                          "reason": f"{len(items)} pending; " + ", ".join(i["args_sha256"][:16] for i in items[:10])})
+        return {"ok": True, "pending": items}
+    if op != "grant":
+        return {"ok": False, "error": "unknown op"}
+    try:
+        g = store.add_grant(grant_request(req, now), now)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    except OSError as exc:
+        return {"ok": False, "error": f"grant not stored ({exc.__class__.__name__})"}
+    store.append_log({**log, "tool": g["tool"], "session": short_hash(g["session"]), "result": "grant-created",
+                      "reason": f"grant {g['id']} task {g['task'][:60]} by {g['by']['kind']} {g['by']['id'][:60]} "
+                                f"args {g['args_sha256'][:16]} ttl {int(g['expires'] - g['created'])} s"
+                                + (f" card {g['rule_key'][:80]}" if g.get("rule_key") else ""),
+                      "peer": peer})
+    return {"ok": True, "grant": {k: g[k] for k in ("id", "session", "task", "tool", "args_sha256", "by", "created",
+                                                     "expires", "rule_key") if k in g}}
+
+
+def _unix_server(path: Path, handler_fn):
+    """Unix-Socket-Server (Threads, MAX_CONNECTIONS, eine JSON-Zeile je Verbindung). handler_fn(req, peer) -> dict."""
+    import socketserver
 
     class Handler(socketserver.StreamRequestHandler):
         timeout = 5
@@ -991,7 +1487,7 @@ def serve(sock_path: Path = SOCKET_PATH, store: Store | None = None, ready: thre
                 if len(line) > MAX_REQUEST:
                     resp = {"ok": False, "error": "request too large"}
                 else:
-                    resp = handle(json.loads(line or b"null"), store, peer_info(self.connection))
+                    resp = handler_fn(json.loads(line or b"null"), peer_info(self.connection))
             except (ValueError, UnicodeError):
                 resp = {"ok": False, "error": "request is not valid JSON"}
             except Exception as exc:   # nie abstürzen; der Client blockiert bei ok=false
@@ -1026,17 +1522,55 @@ def serve(sock_path: Path = SOCKET_PATH, store: Store | None = None, ready: thre
             finally:
                 self.slots.release()
 
-    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        if stat.S_ISSOCK(os.lstat(sock_path).st_mode):
-            sock_path.unlink()
+        if stat.S_ISSOCK(os.lstat(path).st_mode):
+            path.unlink()
     except FileNotFoundError:
         pass
-    old = os.umask(0o111)   # Socket 0666: wer ihn erreicht, bestimmt der Ordner (nuorbpol:hermes 0750)
+    old = os.umask(0o111)   # Socket 0666: wer ihn erreicht, bestimmt der Ordner
     try:
-        srv = Server(str(sock_path), Handler)
+        return Server(str(path), Handler)
     finally:
         os.umask(old)
+
+
+def serve(sock_path: Path = SOCKET_PATH, store: Store | None = None, ready: threading.Event | None = None,
+          stop: threading.Event | None = None, grant_path: Path | None = GRANT_SOCKET_PATH,
+          granters: set[int] | None = None, coding_path: Path | None = CODING_SOCKET_PATH) -> None:
+    store = store or Store()
+    store.prepare()
+    bad = untrusted_state(store)
+    if bad:
+        print(f"[nuorb-policyd] NOT starting: {bad}. Fix the owner of the policy state (nuorb-init).",
+              file=sys.stderr, flush=True)
+        raise SystemExit(1)
+
+    srv = _unix_server(sock_path, lambda req, peer: handle(req, store, peer))
+    extra = []
+    # Hook-Socket für das Coding-Gateway: nur wenn sein Ordner da ist (Sandbox-Overlay aktiv, nuorb-init)
+    if coding_path is not None and coding_path.parent.is_dir():
+        try:
+            csrv = _unix_server(coding_path, lambda req, peer: handle(req, store, peer))
+        except OSError as exc:
+            print(f"[nuorb-policyd] no coding socket ({exc.__class__.__name__}: {exc})", file=sys.stderr, flush=True)
+        else:
+            threading.Thread(target=csrv.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
+            extra.append((csrv, coding_path))
+            print(f"[nuorb-policyd] coding hooks on {coding_path} (mode coding for uid {sorted(coding_uids()) or 'none'})",
+                  file=sys.stderr, flush=True)
+    gsrv = None
+    if grant_path is not None:
+        allowed = granter_uids() if granters is None else set(granters)
+        try:
+            gsrv = _unix_server(grant_path, lambda req, peer: handle_grant(req, store, peer, granters=allowed))
+        except OSError as exc:   # ohne Freigabe-Socket gibt es keine Freigaben: Karten wie bisher (fail closed)
+            print(f"[nuorb-policyd] no grant socket ({exc.__class__.__name__}: {exc}), approvals only by card",
+                  file=sys.stderr, flush=True)
+        else:
+            threading.Thread(target=gsrv.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
+            print(f"[nuorb-policyd] grants on {grant_path} (granter uid {sorted(allowed) or 'none'})",
+                  file=sys.stderr, flush=True)
     print(f"[nuorb-policyd] listening on {sock_path}", file=sys.stderr, flush=True)
     if ready:
         ready.set()
@@ -1047,8 +1581,21 @@ def serve(sock_path: Path = SOCKET_PATH, store: Store | None = None, ready: thre
             srv.handle_request()
             if time.time() - last_expire > 600:
                 store.expire(time.time())
+                store.expire_grants(time.time())
                 last_expire = time.time()
     finally:
+        for xs, xp in extra:
+            xs.shutdown()
+            xs.server_close()
+            with contextlib.suppress(OSError):
+                xp.unlink()
+        if gsrv is not None:
+            gsrv.shutdown()
+            gsrv.server_close()
+            try:
+                grant_path.unlink()
+            except OSError:
+                pass
         srv.server_close()
         try:
             sock_path.unlink()
@@ -1059,7 +1606,7 @@ def serve(sock_path: Path = SOCKET_PATH, store: Store | None = None, ready: thre
 def untrusted_state(store: Store) -> str | None:
     """Der Zustand darf nicht von hermes schreibbar sein, sonst wären Marken und Protokoll fälschbar (H3)."""
     ids = subject_ids()
-    for p in (store.marks.parent, store.marks):
+    for p in (store.marks.parent, store.marks, store.grants, store.grants / "used", store.pending):
         try:
             if writable_by_subject(os.stat(p), ids):
                 return f"{p} is writable by {SUBJECT_USER}"

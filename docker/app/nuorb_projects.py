@@ -29,6 +29,30 @@ Regeln (verbindlich, siehe Masterauftrag §15/§16 und docs/ngen/p1/coding-sandb
     Pfade auf dem entfernten Rechner prüft dieses Modul nur lexikalisch.
   * **Sandbox-Workspaces:** Ist die Wurzel im NuOrb-Container eingehängt (NUORB_SANDBOX_WORKSPACE), gelten dieselben
     Prüfungen wie lokal. Sonst nur lexikalisch, im Ergebnis `verified: false` (Prüfung dann in der Sandbox).
+
+Entscheidungen des Leads (PK6-Folge, 2026-11-29):
+  Panel
+  1. API in admin_main.py unter /api/projects/* (Admin-Anmeldung und CSRF-Kopf X-NuOrb wie alle /api-Routen).
+     remove und rebind (und das Austragen eines Remote-Workspaces) verlangen zusätzlich `confirm: true` im Körper.
+     Die Logik dazu steht hier in `api()` (lokal testbar), admin_main ruft sie nur auf.
+  2. Remote-Workspace zweistufig: `POST /api/projects/remotes/preview` liefert den SHA256-Fingerabdruck, gespeichert
+     wird nur mit `confirm_fingerprint` gleich diesem Wert (Registry.add_remote prüft das selbst noch einmal).
+  3. Die spätere Coding-Ansicht trägt die Projekt-ID im Hash: #coding/<id> (CODING_HASH). Die Verwaltungsseite
+     „Projekte“ (pages/projekte.js) hat den Hash #projekte.
+  Sandbox
+  1. Phase 1: Sandbox-Projekte sind der Standard (DEFAULT_KIND). „local“ bleibt im Modell. Die lokale Wurzel legt
+     nuorb_fsops.init an (nuorb 0700), ebenso projects/ und projects/known_hosts/ (Layout). Abweichung vom Vorschlag
+     /opt/nuorb-workspace: das Dateisystem des Images ist schreibgeschützt (compose.yaml read_only), darum liegt die
+     Wurzel im Zustands-Volume unter /opt/nuorb-state/workspace (gleiche Platte, eigener Ordner, nuorb 0700).
+  2. Das Volume *_sandbox_work ist im NuOrb-Container NUR lesend unter /opt/nuorb-sandbox-work eingehängt
+     (sandbox/compose.sandbox.yaml). Prüfung und Details gehen damit am Deskriptor (verified: true). Ordner in der
+     Sandbox legt später der Coding-Agent über ssh als coder an (PK2); hier entsteht nur der Registereintrag mit dem
+     Hinweis „wird beim ersten Lauf angelegt“ (pending). Sobald der Ordner da ist, merkt sich das Register seine Inode.
+  3. Rechte für coder auf neu angelegten Ordnern: entfällt vorerst (NuOrb legt in der Sandbox nichts an).
+  4. known_hosts je Remote-Workspace schreibt NuOrb in den eigenen Zustand (projects/known_hosts/<id>, nuorb 0600),
+     nie unter /opt/data. Nur Datenablage, keine Verbindung. Beim Austragen bleibt die Datei liegen (nichts löschen;
+     ungenutzt, die ID wird nicht wiederverwendet).
+  5. rebind nach einer Wiederherstellung ist so gewollt; das Panel zeigt dazu einen Hinweis.
 """
 from __future__ import annotations
 
@@ -45,6 +69,7 @@ import secrets
 import stat
 import time
 from pathlib import Path
+from typing import Any
 
 import nuorb_fsops as fs
 
@@ -53,8 +78,12 @@ STATE = Path(os.environ["NUORB_STATE"]) if os.environ.get("NUORB_STATE") else \
     Path(os.environ.get("NUORB_STATE_ROOT", "/opt/nuorb-state")) / "nuorb"
 REG_DIR = "projects"
 REG_FILE = "registry.json"
-LOCAL_ROOT = os.environ.get("NUORB_WORKSPACE_ROOT", "/opt/nuorb-workspace")
-SANDBOX_ROOT = os.environ.get("NUORB_SANDBOX_WORKSPACE") or None
+KH_DIR = "known_hosts"
+_STATE_ROOT = os.environ.get("NUORB_STATE_ROOT", "/opt/nuorb-state")
+LOCAL_ROOT = os.environ.get("NUORB_WORKSPACE_ROOT", _STATE_ROOT + "/workspace")
+SANDBOX_ROOT = os.environ.get("NUORB_SANDBOX_WORKSPACE", "/opt/nuorb-sandbox-work")
+DEFAULT_KIND = "sandbox"
+CODING_HASH = "#coding/{id}"
 
 KINDS = ("local", "sandbox", "remote")
 MAX_REG = 1 << 20
@@ -394,7 +423,7 @@ class Registry:
                  sandbox_root: str | None = None, trusted: set[int] | None = None):
         self.state_dir = str(state_dir or STATE)
         self.roots = {"local": local_root if local_root is not None else LOCAL_ROOT,
-                      "sandbox": sandbox_root if sandbox_root is not None else SANDBOX_ROOT}
+                      "sandbox": (sandbox_root if sandbox_root is not None else SANDBOX_ROOT) or None}
         self.uid = os.geteuid()
         self.trusted = trusted if trusted is not None else {0, self.uid}
 
@@ -540,16 +569,58 @@ class Registry:
         return {"id": rid, "name": check_name(name), "host": check_host(host), "port": port, "user": user,
                 "root": check_abs_remote(root), "host_key": f"{typ} {b64}", "created": created}
 
-    def add_remote(self, name: str, host: str, user: str, root: str, host_key: str, port: int = 22) -> dict:
+    def preview_remote(self, name: str, host: str, user: str, root: str, host_key: str, port: int = 22) -> dict:
+        """Stufe 1: prüfen und den Fingerabdruck zeigen, nichts speichern."""
+        e = self._remote_entry(name, host, user, root, host_key, port, "r_" + "0" * 16, 0)
+        return {"name": e["name"], "host": e["host"], "port": e["port"], "user": e["user"], "root": e["root"],
+                "host_key": e["host_key"], "fingerprint": host_key_fingerprint(e["host_key"]),
+                "known_hosts": known_hosts_line(e)}
+
+    def add_remote(self, name: str, host: str, user: str, root: str, host_key: str, port: int = 22, *,
+                   confirm_fingerprint: str) -> dict:
+        """Stufe 2: speichern, nur wenn confirm_fingerprint gleich dem Fingerabdruck des Schlüssels ist. Schreibt
+        known_hosts/<id> (0600) für die spätere Verbindung."""
         entry = self._remote_entry(name, host, user, root, host_key, port, "r_" + secrets.token_hex(8),
                                    int(time.time()))
+        if not isinstance(confirm_fingerprint, str) or \
+                confirm_fingerprint.strip() != host_key_fingerprint(entry["host_key"]):
+            raise ProjectError("Fingerabdruck nicht bestätigt oder abweichend (erst Vorschau, dann bestätigen)")
         with self._txn() as data:
             if len(data["workspaces"]) >= MAX_REMOTES:
                 raise ProjectError("zu viele Remote-Workspaces")
             if any(w["name"].casefold() == entry["name"].casefold() for w in data["workspaces"].values()):
                 raise ProjectError("Remote-Workspace mit diesem Namen gibt es schon")
             data["workspaces"][entry["id"]] = entry
+            self._write_known_hosts(entry)   # vor dem Register: ohne Datei kein Eintrag
         return dict(entry, fingerprint=host_key_fingerprint(entry["host_key"]))
+
+    def _write_known_hosts(self, ws: dict) -> None:
+        base = fs.open_dir(self.state_dir, trusted=self.trusted)
+        try:
+            rfd = os.open(REG_DIR, fs.O_DIR, dir_fd=base)
+        finally:
+            os.close(base)
+        try:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(KH_DIR, 0o700, dir_fd=rfd)
+            kfd = os.open(KH_DIR, fs.O_DIR, dir_fd=rfd)
+        except OSError as exc:
+            raise RegistryError(f"known_hosts-Ordner unsicher ({exc.strerror or exc})") from None
+        finally:
+            os.close(rfd)
+        try:
+            st = os.fstat(kfd)
+            if st.st_uid != self.uid or stat.S_IMODE(st.st_mode) & 0o077:
+                raise RegistryError("known_hosts-Ordner: falscher Besitzer oder für andere zugänglich")
+            fs.write_at(kfd, ws["id"], (known_hosts_line(ws) + "\n").encode(), 0o600)
+        finally:
+            os.close(kfd)
+
+    def known_hosts_path(self, rid: str) -> str:
+        """Pfad der known_hosts-Datei eines Remote-Workspaces (für UserKnownHostsFile, StrictHostKeyChecking=yes)."""
+        if not isinstance(rid, str) or not _ID_R.match(rid):
+            raise ProjectError("Remote-Workspace unbekannt")
+        return f"{self.state_dir}/{REG_DIR}/{KH_DIR}/{rid}"
 
     def remove_remote(self, rid: str) -> None:
         """Nur austragen; nur wenn kein Projekt ihn nutzt."""
@@ -575,11 +646,30 @@ class Registry:
             if kind == "local":
                 raise ProjectError("lokale Workspace-Wurzel nicht eingerichtet")
             return None
-        rfd, dev, mnt = open_root(root)
+        try:
+            rfd, dev, mnt = open_root(root)
+        except FileNotFoundError:
+            if kind == "local":
+                raise ProjectError("lokale Workspace-Wurzel fehlt") from None
+            return None                      # Sandbox-Volume hier nicht eingehängt: nur lexikalisch
         try:
             return walk_at(rfd, rel, dev, mnt, create_last=create)
         finally:
             os.close(rfd)
+
+    def root_state(self) -> dict:
+        """Für das Panel: welche Wurzeln hier prüfbar sind."""
+        out = {}
+        for kind in ("local", "sandbox"):
+            root, ok = self._root(kind), False
+            if root:
+                try:
+                    os.close(open_root(root)[0])
+                    ok = True
+                except OSError:
+                    ok = False
+            out[kind] = {"available": ok}
+        return out
 
     def create(self, name: str, kind: str, path: str, *, workspace: str | None = None, existing: bool = False,
                git_remote: str | None = None, model: str | None = None, profile: str | None = None,
@@ -588,7 +678,7 @@ class Registry:
         existing=True: vorhandenen Ordner unter der Wurzel übernehmen. Remote: nur eintragen."""
         if kind not in KINDS:
             raise ProjectError("Typ: local, sandbox oder remote")
-        entry = {"id": "p_" + secrets.token_hex(8), "name": check_name(name), "kind": kind,
+        entry: dict[str, Any] = {"id": "p_" + secrets.token_hex(8), "name": check_name(name), "kind": kind,
                  "workspace": workspace if kind == "remote" else kind, "path": check_relpath(path),
                  "git_remote": check_git_remote(git_remote), "model": check_token(model, "Modell"),
                  "profile": check_token(profile, "Profil"), "description": check_description(description),
@@ -603,14 +693,35 @@ class Registry:
                     raise ProjectError("Projekt mit diesem Namen gibt es schon")
                 if p["workspace"] == entry["workspace"] and _overlap(p["path"], entry["path"]):
                     raise ProjectError(f"Arbeitsordner überschneidet sich mit Projekt {p['name']!r}")
-            fd = self._open_checked(kind, entry["path"], create=not existing)
+            if kind == "sandbox":
+                # Nur lesend eingehängt: NuOrb legt hier nichts an (das macht der Coding-Agent als coder, PK2)
+                try:
+                    fd = self._open_checked(kind, entry["path"])
+                except ProjectError:
+                    if existing:
+                        raise
+                    fd = None                       # gibt es noch nicht: wird beim ersten Lauf angelegt
+                else:
+                    if fd is not None and not existing:
+                        os.close(fd)
+                        raise ProjectError(f"Ordner {entry['path']} gibt es schon (für einen vorhandenen: aus Ordner "
+                                           "anlegen)")
+                if fd is None and existing:
+                    raise ProjectError("Sandbox-Volume hier nicht eingehängt: vorhandenen Ordner nicht prüfbar")
+            else:
+                fd = self._open_checked(kind, entry["path"], create=not existing)
             if fd is not None:
                 try:
                     entry["ino"] = _fstat(fd).st_ino
                 finally:
                     os.close(fd)
             data["projects"][entry["id"]] = entry
-        return dict(entry)
+        return self._public(entry)
+
+    @staticmethod
+    def _public(p: dict) -> dict:
+        """Eintrag für das Panel: dazu pending (Sandbox-Ordner noch nicht angelegt) und der Hash der Coding-Ansicht."""
+        return dict(p, pending=p["kind"] == "sandbox" and p["ino"] is None, coding=CODING_HASH.format(id=p["id"]))
 
     def _get(self, data: dict, pid: str) -> dict:
         if not isinstance(pid, str) or pid not in data["projects"]:
@@ -625,7 +736,7 @@ class Registry:
             if any(q is not p and q["name"].casefold() == n.casefold() for q in data["projects"].values()):
                 raise ProjectError("Projekt mit diesem Namen gibt es schon")
             p["name"] = n
-            return dict(p)
+            return self._public(p)
 
     def update(self, pid: str, **fields) -> dict:
         """git_remote, model, profile, description ändern (Pfad und Typ nie)."""
@@ -638,14 +749,14 @@ class Registry:
         with self._txn() as data:
             p = self._get(data, pid)
             p.update(vals)
-            return dict(p)
+            return self._public(p)
 
     def archive(self, pid: str, archived: bool = True) -> dict:
         with self._txn() as data:
             p = self._get(data, pid)
             p["archived"] = bool(archived)
             p["archived_at"] = int(time.time()) if archived else None
-            return dict(p)
+            return self._public(p)
 
     def remove(self, pid: str) -> dict:
         """Nur aus dem Register austragen. Dateien und Git-Repository bleiben unberührt."""
@@ -665,14 +776,26 @@ class Registry:
                 p["ino"] = _fstat(fd).st_ino
             finally:
                 os.close(fd)
-            return dict(p)
+            return self._public(p)
+
+    def _pin_first(self, pid: str) -> None:
+        with self._txn() as data:
+            p = self._get(data, pid)
+            if p["ino"] is not None:
+                return
+            fd = self._open_checked(p["kind"], p["path"])
+            if fd is not None:
+                try:
+                    p["ino"] = _fstat(fd).st_ino
+                finally:
+                    os.close(fd)
 
     def list(self, include_archived: bool = True) -> list[dict]:
-        ps = [dict(p) for p in self._read()["projects"].values() if include_archived or not p["archived"]]
+        ps = [self._public(p) for p in self._read()["projects"].values() if include_archived or not p["archived"]]
         return sorted(ps, key=lambda p: (p["archived"], p["name"].casefold()))
 
     def get(self, pid: str) -> dict:
-        return dict(self._get(self._read(), pid))
+        return self._public(self._get(self._read(), pid))
 
     def open_project(self, pid: str) -> int:
         """Geprüften Deskriptor des Projektordners. Der Aufrufer arbeitet nur noch relativ dazu (dir_fd) und schließt
@@ -691,12 +814,26 @@ class Registry:
 
     def details(self, pid: str, **limits) -> dict:
         p = self.get(pid)
-        out = dict(p, verified=False, stats=None, error=None)
+        out = dict(p, verified=False, stats=None, error=None, hint=None)
         if p["kind"] == "remote":
             ws = self._read()["workspaces"][p["workspace"]]
             out["remote"] = {"host": ws["host"], "port": ws["port"], "user": ws["user"],
                              "root": ws["root"], "fingerprint": host_key_fingerprint(ws["host_key"])}
             return out
+        if p["pending"]:
+            try:
+                fd = self._open_checked("sandbox", p["path"])
+            except ProjectError:
+                fd = None
+            except OSError as exc:
+                out["error"] = f"{exc.strerror or exc}: {exc.filename or ''}".strip()
+                return out
+            if fd is None:
+                out["hint"] = "wird beim ersten Lauf angelegt"
+                return out
+            os.close(fd)
+            self._pin_first(pid)              # Ordner ist inzwischen da: Inode ab jetzt festhalten
+            out.update(self.get(pid))
         try:
             fd = self.open_project(pid)
         except ProjectError as exc:
@@ -711,3 +848,85 @@ class Registry:
         finally:
             os.close(fd)
         return out
+
+
+# ------------------------------------------------------------------ API-Logik für das Panel (admin_main.py)
+# admin_main.py prüft Anmeldung und CSRF (Middleware des Panels) und ruft nur api() auf. Fehler: ProjectError und
+# UnsafeWorkspace → 400, RegistryError → 409 (Register gesperrt, fail closed), alles andere → 500.
+_BODY_CREATE = {"name", "kind", "path", "workspace", "existing", "git_remote", "model", "profile", "description"}
+_BODY_REMOTE = {"name", "host", "port", "user", "root", "host_key"}
+_BODY_UPDATE = {"git_remote", "model", "profile", "description"}
+
+
+def _only(body: dict, allowed: set[str]) -> dict:
+    if not isinstance(body, dict):
+        raise ProjectError("Ungültige Anfrage")
+    extra = set(body) - allowed
+    if extra:
+        raise ProjectError(f"Unbekannte Felder: {', '.join(sorted(map(str, extra)))[:200]}")
+    return body
+
+
+def _confirmed(body: dict) -> None:
+    if not isinstance(body, dict) or body.get("confirm") is not True:
+        raise ProjectError("Bitte bestätigen (confirm: true)")
+
+
+def _flag(v, what: str) -> bool:
+    if v is None:
+        return False
+    if type(v) is not bool:
+        raise ProjectError(f"{what}: true oder false")
+    return v
+
+
+def api(reg: Registry, op: str, body: dict | None = None, ref: str | None = None) -> dict:
+    """Eine Panel-Operation. op: overview, create, get, rename, update, archive, remove, rebind,
+    remote_preview, remote_add, remote_remove. ref: Projekt- bzw. Remote-ID aus dem Pfad."""
+    body = body if body is not None else {}
+    if op == "overview":
+        return {"projects": reg.list(), "remotes": reg.remotes(), "roots": reg.root_state(),
+                "default_kind": DEFAULT_KIND, "kinds": list(KINDS)}
+    if op == "create":
+        b = _only(body, _BODY_CREATE)
+        kind = b.get("kind") or DEFAULT_KIND
+        return {"project": reg.create(b.get("name"), kind, b.get("path"), workspace=b.get("workspace") or None,
+                                      existing=_flag(b.get("existing"), "existing"), git_remote=b.get("git_remote"),
+                                      model=b.get("model"), profile=b.get("profile"),
+                                      description=b.get("description") or "")}
+    if op == "remote_preview":
+        b = _only(body, _BODY_REMOTE)
+        return {"preview": reg.preview_remote(b.get("name"), b.get("host"), b.get("user"), b.get("root"),
+                                              b.get("host_key"), b.get("port", 22))}
+    if op == "remote_add":
+        b = _only(body, _BODY_REMOTE | {"confirm_fingerprint"})
+        return {"remote": reg.add_remote(b.get("name"), b.get("host"), b.get("user"), b.get("root"),
+                                         b.get("host_key"), b.get("port", 22),
+                                         confirm_fingerprint=b.get("confirm_fingerprint"))}
+    if op == "remote_remove":
+        _only(body, {"confirm"})
+        _confirmed(body)
+        if not isinstance(ref, str) or not _ID_R.match(ref):
+            raise ProjectError("Remote-Workspace unbekannt")
+        reg.remove_remote(ref)
+        return {"removed": ref}
+    if not isinstance(ref, str) or not _ID_P.match(ref):
+        raise ProjectError("Projekt unbekannt")
+    if op == "get":
+        return {"project": reg.details(ref)}
+    if op == "rename":
+        return {"project": reg.rename(ref, _only(body, {"name"}).get("name"))}
+    if op == "update":
+        return {"project": reg.update(ref, **_only(body, _BODY_UPDATE))}
+    if op == "archive":
+        b = _only(body, {"archived"})
+        return {"project": reg.archive(ref, _flag(b.get("archived", True), "archived"))}
+    if op == "remove":
+        _only(body, {"confirm"})
+        _confirmed(body)
+        return reg.remove(ref)
+    if op == "rebind":
+        _only(body, {"confirm"})
+        _confirmed(body)
+        return {"project": reg.rebind(ref)}
+    raise ProjectError("Unbekannte Operation")

@@ -1599,6 +1599,172 @@ async def models_unload(request: Request):
     return {"ok": r.status_code < 400}
 
 
+# ------------------------------------------------------------------ Anbieter und Modellrouting (PK4, Phase 1)
+# Logik in providers.py (Katalog, Prüfmuster, Modelllisten, Routing). Schlüssel nur in .env (Vorschau, Sicherung,
+# Übernehmen wie unter „Schlüssel“), im Panel nur „gesetzt“. Anbietereinträge in config.yaml nur mit den Feldern der
+# Erlaubnisliste (nuorb_common.CONFIG_ALLOW im Docker-Image): kein key_cmd, keine Kopfzeilen, base_url nur http(s).
+import providers as prov  # noqa: E402
+
+ROUTING_FILE = DATA / "routing.json"
+
+
+def prov_targets(cfg: dict | None = None) -> dict:
+    cfg = cfg if cfg is not None else to_plain(load_config_rt())
+    return prov.targets(cfg.get("providers") or {}, LOCAL_PROVIDER)
+
+
+def prov_key_env(tid: str, tg: dict) -> str | None:
+    if tid in prov.CATALOG:
+        return prov.CATALOG[tid]["key_env"]
+    t = tg.get(tid) or {}
+    return t.get("key_env") if t.get("kind") == "endpoint" else None
+
+
+def prov_routing(tg: dict) -> dict:
+    try:
+        raw = ROUTING_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raw = None
+    except OSError as exc:
+        return {**prov.empty_routing(), "problem": f"Routing-Regeln nicht lesbar ({exc.strerror})"}
+    return prov.load_routing(raw, tg)
+
+
+def env_change_preview(name: str, value: str, remove: bool, desc: str) -> dict:
+    """.env-Zeile setzen oder entfernen (gleiche Form wie /api/env/save), als Vorschau."""
+    lines, found = [], False
+    for n, _v, raw in read_env():
+        if n == name:
+            found = True
+            if not remove:
+                lines.append(f"{name}={value}")
+        else:
+            lines.append(raw)
+    if not found and not remove:
+        lines.append(f"{name}={value}")
+    if not found and remove:
+        raise HTTPException(404, "Variable nicht vorhanden.")
+    return make_preview("env", "\n".join(lines) + "\n", desc, "Wirkt nach Neustart des Hermes-Gateways.")
+
+
+@app.get("/api/providers")
+async def providers_get():
+    cfg = to_plain(load_config_rt())
+    tg = prov_targets(cfg)
+    rt = prov_routing(tg)
+    catalog = [{"id": pid, "label": c["label"], "hermes": c["hermes"], "access": c["access"], "native": c["native"],
+                "key_env": c["key_env"], "key_hint": c["key_hint"], "key_set": bool(env_value(c["key_env"]))}
+               for pid, c in prov.CATALOG.items()]
+    endpoints = [{"id": t["id"], "name": t["id"][3:], "label": t["label"], "url": t["url"], "cloud": t["cloud"],
+                  "key_env": t["key_env"], "key_set": bool(t["key_env"] and env_value(t["key_env"]))}
+                 for t in tg.values() if t["kind"] == "endpoint"]
+    return {"catalog": catalog, "endpoints": endpoints,
+            "targets": [{"id": t["id"], "label": t["label"], "cloud": t["cloud"]} for t in tg.values()],
+            "roles": prov.role_view(rt, tg, cfg), "fallback": rt["fallback"], "problem": rt.get("problem"),
+            "role_labels": prov.ROLE_LABELS}
+
+
+@app.post("/api/providers/key")
+async def providers_key(request: Request):
+    d = await body(request)
+    tid = str(d.get("provider", ""))
+    tg = prov_targets()
+    name = prov_key_env(tid, tg)
+    if not name:
+        raise HTTPException(400, "Für dieses Ziel gibt es kein Schlüsselfeld.")
+    if name in ENV_PROTECTED:
+        raise HTTPException(403, "Diese Variable ist gesperrt.")
+    remove = d.get("remove") is True
+    try:
+        value = "" if remove else prov.check_key(tid if tid in prov.CATALOG else "", d.get("value"))
+    except prov.ProviderError as exc:
+        raise HTTPException(400, str(exc)) from None
+    audit(who(request), f"Anbieter-Schlüssel {'entfernen' if remove else 'setzen'}: {name}")
+    return env_change_preview(name, value, remove, f"{name} {'entfernen' if remove else 'setzen'}")
+
+
+@app.post("/api/providers/models")
+async def providers_models(request: Request):
+    d = await body(request)
+    tid = str(d.get("target", ""))
+    cfg = to_plain(load_config_rt())
+    tg = prov_targets(cfg)
+    if tid not in tg:
+        raise HTTPException(404, "Ziel unbekannt.")
+    t = dict(tg[tid])
+    if tid == "local":
+        base = ollama_base(cfg)
+        if not base:
+            return {"ok": False, "models": [], "error": "Keine Adresse für das lokale Gehirn eingestellt.", "cached": False}
+        t["url"], key = base + "/v1", llm_key(cfg)
+    else:
+        ke = prov_key_env(tid, tg)
+        key = env_value(ke) if ke else ""
+    res = await prov.list_models(t, key, refresh=d.get("refresh") is True)
+    return {**res, "target": tid}
+
+
+@app.post("/api/providers/endpoint")
+async def providers_endpoint(request: Request):
+    """Eigenen OpenAI-kompatiblen Endpunkt eintragen, ändern oder austragen (config.yaml, Vorschau)."""
+    d = await body(request)
+    try:
+        name = prov.check_endpoint_name(d.get("name"))
+    except prov.ProviderError as exc:
+        raise HTTPException(400, str(exc)) from None
+    cfg = to_plain(load_config_rt())
+    existing = (cfg.get("providers") or {})
+    if name == LOCAL_PROVIDER:
+        raise HTTPException(400, "Das lokale Gehirn wird unter „Modell & Fallback“ eingestellt.")
+    path = f"providers.{name}"
+    if d.get("remove") is True:
+        if name not in existing:
+            raise HTTPException(404, "Endpunkt nicht vorhanden.")
+        rt = prov_routing(prov_targets(cfg))
+        used = [r for r in [*rt["roles"].values(), *rt["fallback"]] if r["target"] == f"ep:{name}"]
+        if used:
+            raise HTTPException(409, "Der Endpunkt wird im Routing benutzt. Erst dort ändern.")
+        return config_preview({path: None}, f"Endpunkt {name} austragen", allow_secret=(path,))
+    if name not in existing and sum(1 for k in existing if k != LOCAL_PROVIDER) >= prov.MAX_ENDPOINTS:
+        raise HTTPException(400, "Zu viele Endpunkte.")
+    try:
+        entry = prov.endpoint_entry(name, d.get("label") or name, d.get("url"), d.get("with_key") is True)
+    except prov.ProviderError as exc:
+        raise HTTPException(400, str(exc)) from None
+    danger = "" if prov.is_local_url(entry["api"]) else \
+        "Dieser Endpunkt liegt nicht im Heimnetz: Gesprächstexte gehen an diesen Dienst, sobald er im Routing genutzt wird."
+    audit(who(request), f"Endpunkt {name} eintragen: {entry['api']}")
+    return config_preview({path: entry}, f"Endpunkt {name} eintragen", "Wirkt nach Neustart des Hermes-Gateways.",
+                          danger=danger, allow_secret=(path,))
+
+
+@app.post("/api/providers/routing")
+async def providers_routing(request: Request):
+    """Routing-Regeln speichern; für den in Hermes wirksamen Teil eine Vorschau von config.yaml. Cloud-Ziele nur
+    mit confirm_cloud: true (nie automatisch)."""
+    d = await body(request)
+    cfg = to_plain(load_config_rt())
+    tg = prov_targets(cfg)
+    try:
+        rt = prov.check_routing({"roles": d.get("roles") or {}, "fallback": d.get("fallback") or []}, tg)
+    except prov.ProviderError as exc:
+        raise HTTPException(400, str(exc)) from None
+    ch, cloud = prov.routing_changes(rt, tg)
+    if cloud and d.get("confirm_cloud") is not True:
+        raise HTTPException(409, "Cloud-Ziele bestätigen: " + "; ".join(cloud))
+    atomic_write(ROUTING_FILE, json.dumps(rt, ensure_ascii=False, indent=1), 0o600)
+    audit(who(request), "Routing-Regeln gespeichert")
+    danger = ("Datenschutz: Diese Rollen schicken Gesprächstexte an Cloud-Anbieter: " + "; ".join(cloud)) if cloud else ""
+    try:
+        pv = config_preview(ch, "Modellrouting übernehmen", "Wirkt nach Neustart des Hermes-Gateways.", danger=danger,
+                            allow_secret=tuple(k for k in ch if k.startswith("providers.")))
+    except HTTPException as exc:
+        if exc.status_code == 409 and "Keine Änderung" in str(exc.detail):
+            return {"saved": True, "preview": None}
+        raise
+    return {"saved": True, **pv}
+
+
 # ------------------------------------------------------------------ Gehirn-Modus (Lokal / Automatisch / Remote)
 # Fallback und Projekt-Claude stehen als markierte Bloecke in config.yaml (Format der Sitzung sprachsteuerung,
 # scripts/steuerung-fallback-setzen.py). Wir schreiben exakt dasselbe Format, aber ueber Vorschau/Sicherung/Rueckgaengig.

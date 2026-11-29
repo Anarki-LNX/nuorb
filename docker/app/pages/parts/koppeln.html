@@ -25,8 +25,9 @@
 
   <section class="panel">
     <h2 data-t="h_dev">Paired devices</h2>
-    <table><thead><tr><th data-t="th_name">Name</th><th data-t="th_kind">Type</th><th data-t="th_seen">Last seen</th><th></th></tr></thead>
+    <table><thead><tr><th data-t="th_name">Name</th><th data-t="th_kind">Type</th><th data-t="th_seen">Last seen</th><th data-t="th_coding">Coding</th><th></th></tr></thead>
       <tbody id="devs"></tbody></table>
+    <p class="muted" data-t="coding_note">Coding: this device may approve actions of coding tasks and start tasks in projects. Off by default. Without it the device only sees its own tasks.</p>
     <p class="muted" id="pairingOff" hidden data-t="off">Pairing is not required (NUORB_REQUIRE_PAIRING=0): the UI is reachable from the whole home network without pairing.</p>
   </section>
 

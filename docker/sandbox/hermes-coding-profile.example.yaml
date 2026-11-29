@@ -85,6 +85,10 @@ gateway:
 delegation:
   worktree_isolation: false          # geht laut Hermes nur mit backend local
 
+# Keine Nachinstallation von Paketen oder Standard-Plugins im NuOrb-Container ohne Werkzeugaufruf (A1)
+security:
+  allow_lazy_installs: false
+
 approvals:
   mode: manual
   cron_mode: deny

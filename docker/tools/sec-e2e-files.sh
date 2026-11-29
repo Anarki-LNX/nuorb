@@ -127,7 +127,8 @@ dx 'for p in /proc/[0-9]*; do
     done' > "$PROCS" 2>/dev/null
 while read -r u e pr a c; do
   case "$c" in
-    *admin_main.py*) want=10010 ;; *ui_main.py*) want=10010 ;; *nuorb_policyd.py*) want=10011 ;;
+    *admin_main.py*) want=10010 ;; *ui_main.py*) want=10010 ;; *nuorb_llmproxy.py*) want=10010 ;;
+    *nuorb_policyd.py*) want=10011 ;;
     *nuorb_hfs.py*) want=10000 ;; *stt_router.py*) want=10000 ;; *"gateway run"*) want=10000 ;; *) want="" ;;
   esac
   if [ "$u" != 0 ] && { [ "$e" != 0000000000000000 ] || [ "$pr" != 0000000000000000 ] || [ "$a" != 0000000000000000 ]; }; then
@@ -138,6 +139,43 @@ while read -r u e pr a c; do
   fi
 done < "$PROCS"
 rm -f "$PROCS"
+
+echo "== 5b. LLM-Proxy (nuorb-llmproxy)"
+LP=$(dx '. /opt/nuorb/bin/nuorb-env; echo "$LLMPROXY_PORT"' 2>/dev/null)
+LPHEX=$(printf '%04X' "${LP:-0}")
+L=$N/llmproxy
+check "nuorb-llmproxy läuft (s6-svstat up)" "dx '/command/s6-svstat /run/service/nuorb-llmproxy | grep -q ^up'"
+check "Proxy-Prozess als nuorb ohne Fähigkeiten" "dx 'p=\$(pgrep -f \"^/opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_llmproxy.py serve\" | head -1); test -n \"\$p\" && \
+  test \"\$(awk \"/^Uid:/{print \\\$2}\" /proc/\$p/status)\" = 10010 && \
+  test \"\$(awk \"/^CapEff:/{print \\\$2}\" /proc/\$p/status)\" = 0000000000000000 && \
+  test \"\$(awk \"/^CapPrm:/{print \\\$2}\" /proc/\$p/status)\" = 0000000000000000'"
+check "genau ein Proxy-Prozess" "test \"\$(dx 'pgrep -f \"^/opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_llmproxy.py serve\" | wc -l')\" = 1"
+check "Proxy lauscht auf 127.0.0.1:$LP" "dx 'awk \"\\\$4==\\\"0A\\\" {print \\\$2}\" /proc/net/tcp | grep -qx 0100007F:$LPHEX'"
+deny "Proxy lauscht nicht auf anderen Adressen (IPv4)" "dx 'awk \"\\\$4==\\\"0A\\\" {print \\\$2}\" /proc/net/tcp | grep \":$LPHEX\$\" | grep -vq ^0100007F:'"
+deny "Proxy lauscht nicht auf IPv6" "dx 'awk \"\\\$4==\\\"0A\\\" {print \\\$2}\" /proc/net/tcp6 2>/dev/null | grep -q \":$LPHEX\$\"'"
+proxy_code() { as_hermes "/opt/nuorb/venv/bin/python -I -c 'import sys,urllib.request,urllib.error
+req = urllib.request.Request(\"http://127.0.0.1:$LP$1\", data=$2, headers={\"Content-Type\": \"application/json\"$3})
+try: print(urllib.request.urlopen(req, timeout=5).status)
+except urllib.error.HTTPError as e: print(e.code)'"; }
+check "hermes ohne Token: /v1/models 401" "test \"\$(proxy_code /v1/models None '')\" = 401"
+check "hermes ohne Token: /v1/chat/completions 401" \
+  "test \"\$(proxy_code /v1/chat/completions 'b\"{\\\"model\\\":\\\"nuorb/coding\\\",\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"x\\\"}]}\"' '')\" = 401"
+check "hermes mit erfundenem Token: 401" "test \"\$(proxy_code /v1/models None ', \"Authorization\": \"Bearer nuorbp_erfunden_erfunden\"')\" = 401"
+# Test-Client als nuorb anlegen, Rechte prüfen, wieder widerrufen
+OUT=$(as_nuorb '. /opt/nuorb/bin/nuorb-env; $PY -I /opt/nuorb/app/nuorb_llmproxy.py issue e2e-sec --roles coding' 2>/dev/null)
+CID=${OUT%% *}; TOK=${OUT#* }
+check "Test-Client angelegt" "test -n '$CID' && test -n '$TOK' && test '$CID' != '$TOK'"
+check "$L nuorb 0700" "dx 'test \"\$(stat -c %U:%a $L)\" = nuorb:700'"
+check "clients.json nuorb 0600" "dx 'test \"\$(stat -c %U:%a $L/clients.json)\" = nuorb:600'"
+check "usage.jsonl fehlt oder nuorb 0600" "dx 'test ! -e $L/usage.jsonl || test \"\$(stat -c %U:%a $L/usage.jsonl)\" = nuorb:600'"
+deny "Token steht nicht im Klartext in clients.json" "dx 'grep -qF \"$TOK\" $L/clients.json'"
+deny "hermes liest clients.json" "as_hermes 'cat $L/clients.json'"
+check "Token gilt (200 auf /v1/models)" "test \"\$(proxy_code /v1/models None ', \"Authorization\": \"Bearer $TOK\"')\" = 200"
+as_nuorb ". /opt/nuorb/bin/nuorb-env; \$PY -I /opt/nuorb/app/nuorb_llmproxy.py revoke $CID" >/dev/null 2>&1
+check "widerrufenes Token: 401" "test \"\$(proxy_code /v1/models None ', \"Authorization\": \"Bearer $TOK\"')\" = 401"
+check "Übergabeordner fehlt oder nuorb:hermescode 2750" \
+  "dx 'test ! -e $S/llmproxy-out || test \"\$(stat -c %U:%G:%a $S/llmproxy-out)\" = nuorb:hermescode:2750'"
+unset OUT CID TOK
 
 echo "== 6. Geheimnisse in Umgebungen"
 pid() { dx "pgrep -f '$1' | head -1"; }

@@ -1,0 +1,67 @@
+<!-- NuOrb (Docker): Bereich „projekte“ im Admin-Panel (PK6). Titel und Einleitung kommen aus der Navigation (admin-extra.js), die Logik aus projekte.js. -->
+<div class="nu-page span-12" data-noi18n>
+  <section class="panel">
+    <h2 data-t="h_list">Projects</h2>
+    <p class="muted" data-t="keep">Removing a project only takes it off this list. Files and Git repositories stay untouched.</p>
+    <p class="warn" id="listMsg" hidden></p>
+    <div class="table-wrap"><table><thead><tr><th data-t="th_name">Name</th><th data-t="th_kind">Type</th><th data-t="th_path">Folder</th><th data-t="th_state">State</th><th></th></tr></thead>
+      <tbody id="projBody"></tbody></table></div>
+    <p><label class="check"><input type="checkbox" id="showArchived"> <span data-t="show_archived">Show archived projects</span></label></p>
+  </section>
+
+  <section class="panel" id="detail" hidden>
+    <h2 id="dTitle"></h2>
+    <table><tbody id="dBody"></tbody></table>
+    <p class="warn" id="dWarn" hidden></p>
+    <p class="muted" id="dHint" hidden></p>
+    <p class="muted" data-t="rebind_note">After restoring a folder from a backup it has a new identity. Then use “Rebind” once so NuOrb accepts the restored folder.</p>
+    <p>
+      <button class="btn" id="dRename" type="button" data-t="rename">Rename</button>
+      <button class="btn" id="dArchive" type="button"></button>
+      <button class="btn" id="dRebind" type="button" data-t="rebind">Rebind</button>
+      <button class="btn" id="dRemove" type="button" data-t="remove">Remove from list</button>
+      <span id="dMsg" class="muted"></span>
+    </p>
+  </section>
+
+  <section class="panel">
+    <h2 data-t="h_new">New project</h2>
+    <div class="row"><label for="nName" data-t="f_name">Name</label><input id="nName" maxlength="80" autocomplete="off"></div>
+    <div class="row"><label for="nKind" data-t="f_kind">Type</label>
+      <select id="nKind"><option value="sandbox" data-t="k_sandbox">Sandbox (recommended)</option><option value="local" data-t="k_local">Local on this server</option><option value="remote" data-t="k_remote">Remote workspace</option></select></div>
+    <div class="row" id="nRemoteRow" hidden><label for="nRemote" data-t="f_remote">Remote workspace</label><select id="nRemote"></select></div>
+    <div class="row"><label for="nPath" data-t="f_path">Folder (relative to the workspace)</label><input id="nPath" class="mono" maxlength="1024" autocomplete="off" placeholder="my-app"></div>
+    <p><label class="check"><input type="checkbox" id="nExisting"> <span data-t="f_existing">Use an existing folder</span></label></p>
+    <p class="muted" id="nKindNote"></p>
+    <details><summary data-t="more">More fields</summary>
+      <div class="row"><label for="nGit" data-t="f_git">Git remote (optional)</label><input id="nGit" class="mono" maxlength="2048" autocomplete="off" placeholder="git@github.com:user/repo.git"></div>
+      <div class="row"><label for="nModel" data-t="f_model">Default model (optional)</label><input id="nModel" class="mono" maxlength="128" autocomplete="off"></div>
+      <div class="row"><label for="nProfile" data-t="f_profile">Default profile (optional)</label><input id="nProfile" class="mono" maxlength="128" autocomplete="off"></div>
+      <div class="row"><label for="nDesc" data-t="f_desc">Description (optional)</label><textarea id="nDesc" rows="3" maxlength="2000"></textarea></div>
+    </details>
+    <p><button class="btn primary" id="nCreate" type="button" data-t="create">Add project</button> <span id="nMsg" class="muted"></span></p>
+  </section>
+
+  <section class="panel">
+    <h2 data-t="h_remotes">Remote workspaces</h2>
+    <p class="muted" data-t="remote_note">A Linux machine you authorize for coding tasks. NuOrb stores the fixed host key and checks it on every connection. Nothing connects yet.</p>
+    <div class="table-wrap"><table><thead><tr><th data-t="th_name">Name</th><th data-t="th_host">Host</th><th data-t="th_root">Root folder</th><th data-t="th_fp">Host key fingerprint</th><th></th></tr></thead>
+      <tbody id="remBody"></tbody></table></div>
+    <details id="remNew"><summary data-t="add_remote">Add remote workspace</summary>
+      <div class="row"><label for="rName" data-t="f_name">Name</label><input id="rName" maxlength="80" autocomplete="off"></div>
+      <div class="row"><label for="rHost" data-t="f_host">Host name or IP address</label><input id="rHost" class="mono" maxlength="253" autocomplete="off" placeholder="192.168.1.50"></div>
+      <div class="row"><label for="rPort" data-t="f_port">SSH port</label><input id="rPort" class="mono" inputmode="numeric" maxlength="5" value="22"></div>
+      <div class="row"><label for="rUser" data-t="f_user">User</label><input id="rUser" class="mono" maxlength="32" autocomplete="off"></div>
+      <div class="row"><label for="rRoot" data-t="f_root">Root folder on that machine</label><input id="rRoot" class="mono" maxlength="1024" autocomplete="off" placeholder="/home/dev/src"></div>
+      <div class="row"><label for="rKey" data-t="f_key">Host key (one line from known_hosts or ssh-keyscan)</label><textarea id="rKey" class="mono" rows="3" spellcheck="false"></textarea></div>
+      <p class="muted" data-t="key_help">On that machine: cat /etc/ssh/ssh_host_ed25519_key.pub. Compare the fingerprint below with ssh-keygen -lf on that machine before you confirm.</p>
+      <p><button class="btn" id="rPreview" type="button" data-t="check">Check</button> <span id="rMsg" class="muted"></span></p>
+      <div id="rConfirm" hidden>
+        <p data-t="fp_lbl">Fingerprint (SHA256):</p>
+        <p class="code mono" id="rFp"></p>
+        <p class="muted mono" id="rKh"></p>
+        <p><button class="btn primary" id="rSave" type="button" data-t="confirm_save">Fingerprint matches: save</button></p>
+      </div>
+    </details>
+  </section>
+</div>

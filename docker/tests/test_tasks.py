@@ -573,12 +573,12 @@ class Adapter(unittest.TestCase):
         self.assertEqual(t["pending_approval"]["request_id"], "p9")
         with self.assertRaises(tk.TaskError):
             ad.respond_approval(tid, "always")              # nur once/deny
-        ad.respond_approval(tid, "once", key="a-1")
-        self.assertTrue(ad.respond_approval(tid, "once", key="a-1").replayed)
+        ad.respond_approval(tid, "once", key="a-1", request_id="p9", execution_generation=3)
+        self.assertTrue(ad.respond_approval(tid, "once", key="a-1", request_id="p9").replayed)
         self.assertEqual([c for c in fake.calls if c[0] == "approval"],
                          [("approval", "run_1", {"choice": "once", "request_id": "p9", "execution_generation": 3})])
         # Fortsetzung des Stroms (zweites Skript an denselben Run hängen)
-        fake.runs["run_1"]["events"] = fake.scripts.pop(0)
+        fake.runs["run_1"]["events"] += fake.scripts.pop(0)   # Strom geht weiter, Neuverbinden ab letzter seq
         t = ad.pump(tid)
         self.assertEqual(t["state"], "completed")
         self.assertEqual(t["actions"]["c1"]["status"], "done")

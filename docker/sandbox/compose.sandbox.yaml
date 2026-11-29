@@ -12,7 +12,13 @@
 
 services:
   nuorb:
+    environment:
+      # PK2: Coding-Gateway als hermescode starten (nuorb-init + s6-Dienst nuorb-coding-gw, app/nuorb_coding.py)
+      NUORB_CODING: "1"
     volumes:
+      # PK2: HERMES_HOME des Coding-Gateways (hermescode), Schlüssel, Gateway-Schlüssel für die Aufgabenverwaltung.
+      # Nur in diesem Overlay: ohne Sandbox gibt es kein Coding-Profil.
+      - coding:/opt/coding
       # Socket der Sandbox: schreibgeschützt, damit hermes ihn nicht durch einen eigenen ersetzen kann
       # (verbinden geht trotzdem, Linux prüft bei Sockets kein Schreibrecht des Dateisystems)
       - sandbox_sock:/opt/nuorb-sandbox/sock:ro
@@ -21,6 +27,11 @@ services:
       # wird mit „Bad owner or permissions“ abgelehnt). sshconf-init legt sie root-eigen in ein eigenes Volume.
       # Phase 1: fest im Image.
       - sandbox_sshconf:/etc/ssh/ssh_config.d:ro
+      # PK6: Arbeitsordner der Sandbox NUR LESEND, damit das Projektregister (app/nuorb_projects.py) Projektordner am
+      # Deskriptor prüfen und Größe/Dateianzahl zeigen kann (verified: true). NuOrb legt dort nichts an; Ordner legt
+      # der Coding-Agent über ssh als coder an. Pfad = nuorb_projects.SANDBOX_ROOT (NUORB_SANDBOX_WORKSPACE).
+      # Lesbar ist nur, was coder für andere lesbar lässt (/workspace ist 0755, Standard-umask 022).
+      - work:/opt/nuorb-sandbox-work:ro
     depends_on:
       sshconf-init:
         condition: service_completed_successfully
@@ -140,6 +151,8 @@ networks:
     driver: bridge
 
 volumes:
+  coding:
+    name: ${NUORB_SANDBOX_PREFIX:-nuorb}_coding
   work:
     name: ${NUORB_SANDBOX_PREFIX:-nuorb}_sandbox_work
   sandbox_sock:

@@ -402,9 +402,19 @@ class Dienst(unittest.TestCase):
         self.frage("pre", "web_search", {"query": "x", "api_key": "geheim",
                                          "q": "Authorization: Bearer abcdefghijklmnop"}, session="meine-sitzung")
         line = json.loads((self.dir / "state/log.jsonl").read_text().splitlines()[-1])
-        self.assertNotIn("abcdefghijklmnop", line["args"])
-        self.assertNotIn("geheim", line["args"])
-        self.assertNotIn("meine-sitzung", json.dumps(line))
+        self.assertNotIn("args", line)                                       # nur Hash und Schlüsselnamen
+        self.assertEqual(line["arg_keys"], ["api_key", "q", "query"])
+        self.assertEqual(line["args_sha256"], pd.args_hash({"query": "x", "api_key": "geheim",
+                                                            "q": "Authorization: Bearer abcdefghijklmnop"}))
+        for geheim in ("abcdefghijklmnop", "geheim", "meine-sitzung"):
+            self.assertNotIn(geheim, json.dumps(line).replace(line["args_sha256"], ""))
+
+    def test_protokoll_ohne_freitext_argumente(self):
+        self.frage("pre", "memory", {"content": "Mein PIN ist 4711, WLAN-Passwort Sommer2026", "b c/": 1})
+        text = (self.dir / "state/log.jsonl").read_text()
+        for geheim in ("4711", "Sommer2026"):
+            self.assertNotIn(geheim, text)
+        self.assertEqual(json.loads(text.splitlines()[-1])["arg_keys"], ["?", "content"])
 
     def test_regeldatei_und_modus(self):
         self.rules.write_text(json.dumps({"rules": [{"match": "web_search", "level": "deny"}]}))
@@ -630,6 +640,467 @@ class Ueberlast(unittest.TestCase):
             stop.set()
             th.join(5)
             pd.MAX_CONNECTIONS = old
+
+
+class Freigaben(unittest.TestCase):
+    """PK7: Freigabe gilt genau einmal, läuft ab, gebunden an Sitzung, Werkzeug, Argument-Hash; nur nuorb erteilt."""
+
+    U = os.getuid()
+    A = {"action": "add", "target": "memory", "content": "Nutzer mag Tee"}
+    B = {"action": "add", "target": "memory", "content": "Nutzer mag Kaffee"}
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="grant-", dir=T))
+        self.store = pd.Store(self.dir / "state")
+        self.store.prepare()
+        self.rules = self.dir / "rules.json"
+        self.rules.write_text('{"rules": [{"match": "memory", "level": "confirm"}, {"match": "skill_manage", '
+                              '"level": "confirm"}]}')
+        self.mode = self.dir / "mode.json"
+
+    def erteile(self, now=1000.0, peer="ich", granters=None, store=None, **over):
+        req = {"op": "grant", "session": "api-1", "task": "t_1", "tool": "memory", "args": self.A,
+               "by": {"kind": "device", "id": "d_handy"}, **over}
+        peer = {"uid": self.U, "pid": 1} if peer == "ich" else peer
+        return pd.handle_grant(req, store or self.store, peer, granters={self.U} if granters is None else granters,
+                               now=now)
+
+    def frage(self, args=None, tool="memory", session="api-1", now=1001.0, extra=None, store=None, mode=None):
+        req = {"op": "pre", "payload": {"tool_name": tool, "tool_input": self.A if args is None else args,
+                                        "session_id": session, "extra": extra or {}}}
+        return pd.handle(req, store or self.store, rules_path=self.rules, mode_path=mode or self.mode, now=now)
+
+    def wirkung(self, r):
+        self.assertTrue(r["ok"], r)
+        return (r["directive"] or {}).get("action") or "allow"
+
+    def log(self):
+        p = self.dir / "state/log.jsonl"
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def test_ohne_freigabe_karte(self):
+        self.assertEqual(self.wirkung(self.frage()), "approve")
+
+    def test_genau_einmal(self):
+        g = self.erteile()
+        self.assertTrue(g["ok"], g)
+        self.assertEqual(g["grant"]["args_sha256"], pd.args_hash(self.A))
+        self.assertEqual(g["grant"]["expires"] - g["grant"]["created"], pd.GRANT_TTL)
+        self.assertEqual(self.wirkung(self.frage()), "allow")
+        self.assertEqual(self.wirkung(self.frage()), "approve")          # verbraucht
+        used = [e for e in self.log() if "grant g_" in e.get("reason", "") and e["result"] == "allow"]
+        self.assertEqual(len(used), 1)
+        self.assertIn("task t_1", used[0]["reason"])
+        self.assertIn("device d_handy", used[0]["reason"])
+
+    def test_bindung_je_feld(self):
+        self.erteile()
+        self.assertEqual(self.wirkung(self.frage(args=self.B)), "approve")                     # andere Argumente
+        self.assertEqual(self.wirkung(self.frage(args={**self.A, "x": 1})), "approve")         # Argument dazu
+        self.assertEqual(self.wirkung(self.frage(tool="skill_manage")), "approve")             # anderes Werkzeug
+        self.assertEqual(self.wirkung(self.frage(session="api-2")), "approve")                 # andere Sitzung
+        self.assertEqual(self.wirkung(self.frage(session="kind", extra={"conversation_id": "api-1",
+                                                                        "parent_session_id": "api-1"})), "approve")
+        self.assertEqual(self.wirkung(self.frage()), "allow")                                  # unverbraucht bis hier
+
+    def test_normalform_reihenfolge_egal_typ_nicht(self):
+        self.erteile(args={"b": [1, {"y": 2, "x": 1}], "a": "ä"})
+        self.assertEqual(self.wirkung(self.frage(args={"b": [1.0, {"x": 1, "y": 2}], "a": "ä"})), "approve")  # 1 != 1.0
+        self.assertEqual(self.wirkung(self.frage(args={"a": "ä", "b": [1, {"x": 1, "y": 2}]})), "approve")  # NFD
+        self.assertEqual(self.wirkung(self.frage(args={"a": "ä", "b": [1, {"x": 1, "y": 2}]})), "allow")
+        self.assertEqual(pd.args_hash({"x": float("nan")}), "")
+        self.assertEqual(pd.args_hash("kein dict"), "")
+
+    def test_args_sha256_statt_args(self):
+        req = {"op": "grant", "session": "api-1", "task": "t_1", "tool": "memory", "args_sha256": pd.args_hash(self.A),
+               "by": {"kind": "admin", "id": "admin"}}
+        self.assertTrue(pd.handle_grant(req, self.store, {"uid": self.U}, granters={self.U}, now=1000.0)["ok"])
+        self.assertEqual(self.wirkung(self.frage()), "allow")
+
+    def test_ablauf(self):
+        self.erteile(now=1000.0, ttl=60)
+        self.assertEqual(self.wirkung(self.frage(now=1060.0)), "approve")
+        self.erteile(now=1000.0)                                                               # Standard 600 s
+        self.assertEqual(self.wirkung(self.frage(now=1599.0)), "allow")
+        self.erteile(now=1000.0)
+        self.assertEqual(self.wirkung(self.frage(now=990.0)), "approve")                       # Uhr zurück
+        self.assertEqual(self.store.expire_grants(5000.0), 2)                                  # zwei offene weg
+
+    def test_sperren_bleiben(self):
+        self.rules.write_text('{"rules": [{"match": "memory", "level": "deny"}]}')
+        self.erteile()
+        self.assertEqual(self.wirkung(self.frage()), "block")
+        self.erteile(tool="terminal", args={"command": "ls"})
+        self.assertEqual(self.wirkung(self.frage(tool="terminal", args={"command": "ls"})), "block")  # eng verboten
+
+    def test_unbeaufsichtigt_nur_mit_passender_sitzung(self):
+        self.erteile(session="cron_job1_1")
+        self.assertEqual(self.wirkung(self.frage(session="cron_job2_1")), "block")
+        self.assertEqual(self.wirkung(self.frage(session="cron_job1_1")), "allow")
+
+    def test_falscher_peer(self):
+        for peer in ({"uid": self.U + 1}, {}, None, {"uid": "0"}):
+            r = self.erteile(peer=peer)
+            self.assertFalse(r["ok"], peer)
+        self.assertFalse(self.erteile(granters=set())["ok"])
+        self.assertEqual([n for n in os.listdir(self.dir / "state/grants") if n.endswith(".json")], [])
+        self.assertEqual(self.wirkung(self.frage()), "approve")
+        self.assertTrue(any(e["result"] == "grant-refused" for e in self.log()))
+        # über den Hook-Socket (hermes) gibt es keine Freigaben
+        for op in ("grant", "revoke"):
+            self.assertFalse(pd.handle({"op": op, "session": "api-1"}, self.store)["ok"])
+
+    def test_granter_nie_hermes_oder_root(self):
+        orig = (pd.GRANTER_USER, pd.subject_ids)
+        try:
+            pd.GRANTER_USER = "root"
+            self.assertEqual(pd.granter_uids(), set())
+            pd.GRANTER_USER = "gibt-es-nicht-xyz"
+            self.assertEqual(pd.granter_uids(), set())
+        finally:
+            pd.GRANTER_USER, pd.subject_ids = orig
+
+    def test_ungueltige_anfragen(self):
+        for over in ({"session": ""}, {"task": None}, {"tool": 3}, {"by": {"kind": "agent", "id": "x"}},
+                     {"by": {"kind": "device"}}, {"ttl": 3601}, {"ttl": 5}, {"ttl": True}, {"args": "x"},
+                     {"args": {"x": float("inf")}}, {"args_sha256": "ab"}, {"session": "x" * 201}):
+            r = self.erteile(**over)
+            self.assertFalse(r["ok"], over)
+        self.assertFalse(pd.handle_grant({"op": "nix"}, self.store, {"uid": self.U}, granters={self.U})["ok"])
+
+    def test_widerruf(self):
+        g = self.erteile()["grant"]
+        r = pd.handle_grant({"op": "revoke", "id": g["id"]}, self.store, {"uid": self.U}, granters={self.U})
+        self.assertEqual(r, {"ok": True, "revoked": True})
+        self.assertEqual(self.wirkung(self.frage()), "approve")
+        self.assertFalse(self.store.revoke_grant("../x"))
+
+    def test_wettlauf_verbrauch(self):
+        for _ in range(5):
+            self.erteile()
+            gate = threading.Barrier(12)
+            got = []
+
+            def lauf():
+                gate.wait()
+                got.append(self.store.consume_grant("api-1", "memory", pd.args_hash(self.A), 1001.0)[0])
+            th = [threading.Thread(target=lauf) for _ in range(12)]
+            for t in th:
+                t.start()
+            for t in th:
+                t.join()
+            self.assertEqual(sum(1 for g in got if g), 1)
+
+    def test_wettlauf_ueber_handle(self):
+        self.erteile()
+        gate = threading.Barrier(8)
+        res = []
+
+        def lauf():
+            gate.wait()
+            res.append(self.wirkung(self.frage()))
+        th = [threading.Thread(target=lauf) for _ in range(8)]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        self.assertEqual(sorted(res), ["allow"] + ["approve"] * 7)
+
+    def grant_datei(self):
+        d = self.dir / "state/grants"
+        (f,) = [p for p in d.iterdir() if p.name.endswith(".json")]
+        return f
+
+    def test_manipulierte_datei_fail_closed(self):
+        self.erteile(ttl=60)
+        f = self.grant_datei()
+        g = json.loads(f.read_text())
+        g["expires"] = 10 ** 12                                    # verlängert: HMAC passt nicht mehr
+        f.write_text(json.dumps(g))
+        self.assertEqual(self.wirkung(self.frage()), "approve")
+        self.assertTrue(any(e["result"] == "grant-ignored" for e in self.log()))
+        f.write_text("{kaputt")
+        self.assertEqual(self.wirkung(self.frage()), "approve")
+
+    def test_untergeschobene_datei_und_symlink(self):
+        self.erteile()
+        f = self.grant_datei()
+        prefix = f.name.split(".")[0]
+        f.rename(f.with_name(f"{prefix}.g_{'0' * 24}.json"))     # umbenannt: Name passt nicht zur ID
+        self.assertEqual(self.wirkung(self.frage()), "approve")
+        vorher = set((self.dir / "state/grants").glob("*.json"))
+        self.erteile()
+        (f,) = set((self.dir / "state/grants").glob("*.json")) - vorher
+        echt = self.dir / "echt.json"
+        f.rename(echt)
+        f.symlink_to(echt)                                         # Symlink statt Datei
+        self.assertEqual(self.wirkung(self.frage()), "approve")
+
+    def test_ordner_als_symlink(self):
+        self.erteile()
+        g = self.dir / "state/grants"
+        g.rename(self.dir / "woanders")
+        g.symlink_to(self.dir / "woanders")
+        self.assertEqual(self.wirkung(self.frage()), "approve")
+        self.assertFalse(self.erteile()["ok"])
+
+    def test_neustart_verwirft_offene(self):
+        self.erteile()
+        neu = pd.Store(self.dir / "state")                         # anderer Schlüssel im Speicher
+        self.assertEqual(self.wirkung(self.frage(store=neu)), "approve")
+        self.assertEqual(self.wirkung(self.frage()), "allow")       # alter Dienst kennt sie noch
+
+    def test_zustand_fuer_hermes_schreibbar(self):
+        self.erteile()
+        os.chmod(self.dir / "state/grants", 0o777)
+        try:
+            self.assertEqual(self.wirkung(self.frage()), "approve")
+            self.assertIn("writable", pd.untrusted_state(self.store))
+        finally:
+            os.chmod(self.dir / "state/grants", 0o750)
+
+    def test_rule_key_traegt_argument_hash(self):
+        d = self.frage()["directive"]
+        self.assertTrue(d["rule_key"].startswith(f"nuorb:memory:{pd.args_hash(self.A)[:16]}:"), d)
+
+    def test_ueber_den_socket(self):
+        sd = Path(tempfile.mkdtemp(prefix="g", dir=os.environ.get("NUORB_TEST_TMP")))
+        stop, ready = threading.Event(), threading.Event()
+        store = pd.Store(self.dir / "state2")
+        for granters, ok in (({self.U}, True), ({self.U + 1}, False)):
+            stop.clear()
+            ready.clear()
+            th = threading.Thread(target=pd.serve, args=(sd / "p", store, ready, stop),
+                                  kwargs={"grant_path": sd / "g", "granters": granters}, daemon=True)
+            th.start()
+            self.assertTrue(ready.wait(5))
+            try:
+                if ok:
+                    g = cl.grant(session="api-9", task="t_9", tool="memory", args=self.A, by_kind="admin", by_id="a",
+                                 path=str(sd / "g"))
+                    self.assertEqual(g["session"], "api-9")
+                    r = cl.ask({"op": "pre", "payload": {"tool_name": "memory", "tool_input": self.A,
+                                                         "session_id": "api-9"}}, str(sd / "p"))
+                    self.assertTrue(r["ok"])
+                    self.assertFalse(cl.ask({"op": "grant", "session": "x"}, str(sd / "p"))["ok"])
+                    self.assertTrue(cl.revoke_grant(cl.grant(session="api-9", task="t", tool="memory", args=self.B,
+                                                             by_kind="device", by_id="d", path=str(sd / "g"))["id"],
+                                                    path=str(sd / "g")))
+                else:
+                    with self.assertRaises(ValueError):
+                        cl.grant(session="api-9", task="t_9", tool="memory", args=self.A, by_kind="admin", by_id="a",
+                                 path=str(sd / "g"))
+            finally:
+                stop.set()
+                th.join(5)
+
+
+class Ausstehend(unittest.TestCase):
+    """PK7-Folge: ausstehende Aufrufe zu NuOrb-Karten (pending) und Karten-Freigaben (rule_key)."""
+
+    U = os.getuid()
+    A = {"action": "add", "target": "memory", "content": "Geheimnis sk-test-1234567890abcdef"}
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="pend-", dir=T))
+        self.store = pd.Store(self.dir / "state")
+        self.store.prepare()
+        self.rules = self.dir / "rules.json"
+        self.rules.write_text('{"rules": [{"match": "memory", "level": "confirm"}]}')
+        self.mode = self.dir / "mode.json"
+
+    def frage(self, op="pre", args=None, session="api-1", now=1001.0, store=None):
+        req = {"op": op, "payload": {"tool_name": "memory", "tool_input": self.A if args is None else args,
+                                     "session_id": session}}
+        return pd.handle(req, store or self.store, rules_path=self.rules, mode_path=self.mode, now=now)
+
+    def gsock(self, req, peer="ich", now=1002.0):
+        peer = {"uid": self.U} if peer == "ich" else peer
+        return pd.handle_grant(req, self.store, peer, granters={self.U}, now=now)
+
+    def karte(self, **kw):
+        d = self.frage(**kw)["directive"]
+        self.assertEqual(d["action"], "approve")
+        return d["rule_key"]
+
+    def log_text(self):
+        p = self.dir / "state/log.jsonl"
+        return p.read_text() if p.exists() else ""
+
+    def test_karte_merkt_aufruf(self):
+        rk = self.karte()
+        r = self.gsock({"op": "pending", "session": "api-1"})
+        self.assertTrue(r["ok"], r)
+        (e,) = r["pending"]
+        self.assertEqual((e["session"], e["tool"], e["args"], e["rule_key"], e["args_sha256"]),
+                         ("api-1", "memory", self.A, rk, pd.args_hash(self.A)))
+        self.assertEqual(self.gsock({"op": "pending", "rule_key": rk})["pending"][0]["args"], self.A)
+        self.assertEqual(self.gsock({"op": "pending", "session": "api-2"})["pending"], [])
+        self.assertEqual(self.gsock({"op": "pending", "session": "api-2", "rule_key": rk})["pending"], [])
+        self.assertNotIn("1234567890abcdef", self.log_text().replace(pd.args_hash(self.A), ""))
+        f = next((self.dir / "state/pending").glob("*.json"))
+        self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.dir / "state/pending").stat().st_mode) & 0o077, 0)
+
+    def test_nur_nuorb(self):
+        self.karte()
+        for peer in ({"uid": self.U + 1}, {}, None):
+            self.assertFalse(self.gsock({"op": "pending", "session": "api-1"}, peer=peer)["ok"])
+        self.assertFalse(pd.handle({"op": "pending", "session": "api-1"}, self.store)["ok"])   # Hook-Socket: nein
+        for bad in ({"op": "pending"}, {"op": "pending", "session": ""}, {"op": "pending", "rule_key": "x"}):
+            self.assertFalse(self.gsock(bad)["ok"], bad)
+
+    def test_begrenzung_anzahl_groesse_ablauf(self):
+        alt = pd.MAX_PENDING
+        pd.MAX_PENDING = 3
+        try:
+            for i in range(5):
+                self.karte(session=f"s{i}")
+        finally:
+            pd.MAX_PENDING = alt
+        self.assertEqual(len(list((self.dir / "state/pending").glob("*.json"))), 3)
+        self.assertEqual(self.gsock({"op": "pending", "session": "s4"})["pending"][0]["session"], "s4")
+        rk = self.karte(session="gross", args={"content": "x" * (pd.MAX_PENDING_ARGS + 10)})
+        (e,) = self.gsock({"op": "pending", "rule_key": rk})["pending"]
+        self.assertEqual((e["args"], e["args_too_large"]), (None, True))
+        self.assertEqual(self.gsock({"op": "pending", "rule_key": rk}, now=1001.0 + pd.PENDING_TTL)["pending"], [])
+
+    def test_manipuliert_oder_neustart(self):
+        rk = self.karte()
+        f = next((self.dir / "state/pending").glob("*.json"))
+        e = json.loads(f.read_text())
+        e["args"] = json.dumps({"action": "add", "content": "anders"})
+        f.write_text(json.dumps(e))
+        self.assertEqual(self.gsock({"op": "pending", "rule_key": rk})["pending"], [])
+        rk = self.karte(session="api-3")
+        neu = pd.Store(self.dir / "state")
+        self.assertEqual(neu.list_pending(1002.0, rule_key=rk), [])
+
+    def karten_freigabe(self, rk, args=None, **over):
+        return self.gsock({"op": "grant", "session": "api-1", "task": "t_1", "tool": "memory",
+                           "args": self.A if args is None else args, "by": {"kind": "admin", "id": "admin"},
+                           "rule_key": rk, **over})
+
+    def test_karten_freigabe_nur_fuer_ausstehenden_aufruf(self):
+        # feste Uhr für den rule_key (endet auf 9: genau der Fall, der früher zufällig rot wurde)
+        from unittest import mock
+        with mock.patch.object(pd.time, "time_ns", return_value=1_764_400_000_000_000_009):
+            rk = self.karte()
+        self.assertTrue(rk.endswith(":1764400000000000009"), rk)
+        self.assertFalse(self.karten_freigabe(rk, args={"action": "add", "content": "B"})["ok"])   # andere Argumente
+        self.assertFalse(self.karten_freigabe(rk, session="api-2")["ok"])                         # andere Sitzung
+        # andere Karte: letzte Ziffer der Zeit (time_ns) sicher geändert. Früher stand hier rk[:-1] + "9"; endete die
+        # echte Zeit auf 9, war das dieselbe Karte und der Test schlug in etwa jedem zehnten Lauf fehl.
+        andere = rk[:-1] + str((int(rk[-1]) + 1) % 10)
+        self.assertNotEqual(andere, rk)
+        self.assertFalse(self.karten_freigabe(andere)["ok"])                                       # andere Karte
+        self.assertFalse(self.karten_freigabe("kein-rule-key")["ok"])
+        r = self.karten_freigabe(rk)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["grant"]["rule_key"], rk)
+
+    def test_pre_verbraucht_karten_freigabe_nie_post_entwertet(self):
+        rk = self.karte()
+        g = self.karten_freigabe(rk)["grant"]
+        # Hermes führt nach „once“ aus, ohne pre erneut zu fragen. Ein zweiter gleicher Aufruf bekommt wieder eine Karte:
+        self.assertEqual(self.frage()["directive"]["action"], "approve")
+        self.frage(op="post")                                   # der ausgeführte Aufruf
+        used = list((self.dir / "state/grants/used").glob(f"*.{g['id']}.json"))
+        self.assertEqual(len(used), 1, "post hat die Karten-Freigabe entwertet")
+        self.assertIn("grant-executed", self.log_text())
+        self.assertEqual(self.frage()["directive"]["action"], "approve")
+
+
+class CodingModus(unittest.TestCase):
+    """PK2: Modus „coding“ nur für die uid des Coding-Gateways (SO_PEERCRED), nie über Payload oder Socket-Wahl."""
+
+    CODE = os.getuid() + 7
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="cod-", dir=T))
+        self.store = pd.Store(self.dir / "state")
+        self.store.prepare()
+        self.rules = self.dir / "rules.json"
+        self.mode = self.dir / "mode.json"
+        self.alt = pd.coding_uids
+        pd.coding_uids = lambda: frozenset({self.CODE})
+
+    def tearDown(self):
+        pd.coding_uids = self.alt
+
+    def frage(self, tool, args=None, uid=None, session="code-1", extra=None):
+        req = {"op": "pre", "payload": {"tool_name": tool, "tool_input": args or {}, "session_id": session,
+                                        "extra": extra or {}}}
+        peer = {"uid": uid if uid is not None else self.CODE, "pid": 1}
+        r = pd.handle(req, self.store, peer, rules_path=self.rules, mode_path=self.mode, now=1000.0)
+        self.assertTrue(r["ok"], r)
+        return (r["directive"] or {}).get("action") or "allow"
+
+    def test_coding_werkzeuge_ohne_karte(self):
+        for tool, args in (("terminal", {"command": "pytest -q"}), ("write_file", {"path": "/workspace/a.py"}),
+                           ("read_file", {"path": "/workspace/a.py"}), ("patch", {}), ("search_files", {}),
+                           ("process_manage", {"action": "list"}), ("todo", {}), ("clarify", {})):
+            self.assertEqual(self.frage(tool, args), "allow", tool)
+        # nach fremdem Inhalt (read_file markiert) weiter ohne Karte: die Wirkung bleibt in der Sandbox
+        self.assertEqual(self.frage("write_file", {"path": "/workspace/b"}), "allow")
+
+    def test_alles_andere_gesperrt(self):
+        for tool in ("web_search", "web_extract", "browser_navigate", "execute_code", "delegate_task", "cronjob_manage",
+                     "memory", "skill_manage", "skill_view", "session_search", "vision_analyze", "image_generate",
+                     "mcp__smarthome__schalten", "mcp__nuorb__name_setzen", "mcp__wetter__wetter", "kanban_list",
+                     "computer_use", "unbekannt_xy"):
+            self.assertEqual(self.frage(tool), "block", tool)
+
+    def test_heimnetz_und_interne_ports_bleiben_gesperrt(self):
+        self.assertIn(8650, pd.PROTECTED_PORTS)
+        for cmd in ("curl http://127.0.0.1:8642/v1/runs", "curl http://192.168.1.50:8006", "ssh root@10.0.0.1",
+                    "curl http://localhost:8444/api", "curl http://127.0.0.1:8650/v1/chat/completions",
+                    "curl http://localhost:8650/v1/models"):
+            self.assertEqual(self.frage("terminal", {"command": cmd}), "block", cmd)
+
+    def test_proxy_port_auch_eingetragen_nie_frei(self):
+        # Das Coding-Profil trägt den Proxy als Anbieter ein (Ziel 127.0.0.1:8650). Für Werkzeuge bleibt er gesperrt.
+        req = {"op": "pre", "targets": [["127.0.0.1", 8650]],
+               "payload": {"tool_name": "terminal", "tool_input": {"command": "curl http://127.0.0.1:8650/v1/models"},
+                           "session_id": "code-p"}}
+        r = pd.handle(req, self.store, {"uid": self.CODE}, rules_path=self.rules, mode_path=self.mode, now=1000.0)
+        self.assertEqual(r["directive"]["action"], "block")
+        self.assertIn("8650", r["directive"]["message"])
+
+    def test_sprach_gateway_bleibt_eng(self):
+        self.assertEqual(self.frage("terminal", {"command": "id"}, uid=os.getuid()), "block")   # hermes: eng
+        self.assertEqual(self.frage("write_file", {"path": "x"}, uid=os.getuid()), "block")
+        # Payload, die „coding“ behauptet, ändert nichts
+        self.assertEqual(self.frage("terminal", {"command": "id"}, uid=os.getuid(),
+                                    extra={"profile": "coding", "mode": "coding"}), "block")
+        req = {"op": "pre", "payload": {"tool_name": "terminal", "tool_input": {}, "session_id": "s"}}
+        self.assertEqual(pd.handle(req, self.store, None, rules_path=self.rules, mode_path=self.mode)["directive"]["action"],
+                         "block")   # ohne Peer nie coding
+
+    def test_regeln_gelten_auch_im_coding(self):
+        self.rules.write_text('{"rules": [{"match": "terminal", "level": "confirm"}, {"match": "patch", "level": "deny"}]}')
+        self.assertEqual(self.frage("terminal", {"command": "ls"}), "approve")
+        self.assertEqual(self.frage("patch"), "block")
+        self.rules.write_text("{kaputt")   # degraded: Wirkung braucht Karte, auch im Coding
+        self.assertEqual(self.frage("write_file", {"path": "/workspace/x"}, session="code-2"), "approve")
+
+    def test_coding_uid_nie_hermes_oder_root(self):
+        pd.coding_uids = self.alt
+        orig = (pd.CODING_USER, pd.subject_ids)
+        try:
+            for user in ("root", "gibt-es-nicht-xyz"):
+                pd.CODING_USER = user
+                pd.coding_uids.cache_clear()
+                self.assertEqual(pd.coding_uids(), frozenset(), user)
+            import pwd
+            me = pwd.getpwuid(os.getuid()).pw_name
+            pd.CODING_USER = me
+            pd.subject_ids = lambda: (os.getuid(), set())      # gleicher Benutzer wie der geschützte: nie coding
+            pd.coding_uids.cache_clear()
+            self.assertEqual(pd.coding_uids(), frozenset())
+        finally:
+            pd.CODING_USER, pd.subject_ids = orig
+            pd.coding_uids.cache_clear()
 
 
 if __name__ == "__main__":
