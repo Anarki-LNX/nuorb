@@ -6,6 +6,7 @@
 # Nur Testobjekte: Projekt nuorb-mig, Volumes nuorb-migfake_data/_state/_ollama, Modelle nuorb-test_models (siehe
 # tools/mig-e2e-lib.sh). Container am Ende gestoppt, Volumes bleiben (down ohne -v).
 #   docker/tools/mig-fake-e2e.sh      NEW=nuorb:test OLD=ghcr.io/anarki-lnx/nuorb:0.7.7 (beide lokal vorhanden)
+# shellcheck disable=SC2034  # gelesen von mig-e2e-lib.sh (source)
 MIG_VOL=nuorb-migfake
 # shellcheck source=mig-e2e-lib.sh
 . "$(dirname "$0")/mig-e2e-lib.sh"
@@ -85,6 +86,7 @@ o=$(docker exec -u root nuorb-test stat -c %U /opt/data/hide/x/certs/nuorb-ca.ke
 docker exec -u hermes nuorb-test cat /opt/data/hide/x/certs/nuorb-ca.key >/dev/null 2>&1 \
   && fail "hermes liest den alten CA-Schlüssel" || ok "hermes liest den alten CA-Schlüssel nicht"
 hits=$(docker exec -u root nuorb-test grep -rl ANGREIFER /opt/nuorb-state 2>/dev/null || true)
+# shellcheck disable=SC1111  # deutsche Anführungszeichen im Text, gewollt
 [ -z "$hits" ] && ok "„ANGREIFER“ nirgends in /opt/nuorb-state" || fail "„ANGREIFER“ in: $hits"
 if [ "$K" = hermes ]; then   # harmlose Einstellung übernommen, Pfad in piper_voice entfernt
   docker exec -u root nuorb-test grep -q "$MARK" /opt/nuorb-state/nuorb/config/ui.json 2>/dev/null \

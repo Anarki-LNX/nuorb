@@ -3,6 +3,7 @@
 # Nur Testobjekte: Projekt nuorb-mig, Volumes nuorb-mig_data/_state/_ollama, Modelle nuorb-test_models (siehe
 # tools/mig-e2e-lib.sh). Container am Ende gestoppt, Volumes bleiben (down ohne -v).
 #   docker/tools/mig-e2e.sh      NEW=nuorb:test OLD=ghcr.io/anarki-lnx/nuorb:0.7.7 (beide lokal vorhanden)
+# shellcheck disable=SC2034  # gelesen von mig-e2e-lib.sh (source)
 MIG_VOL=nuorb-mig
 # shellcheck source=mig-e2e-lib.sh
 . "$(dirname "$0")/mig-e2e-lib.sh"

@@ -93,6 +93,7 @@ wait_healthy() {
     [ "$(docker inspect -f '{{.State.Health.Status}}' nuorb-test 2>/dev/null)" = healthy ] && return 0; sleep 2
   done; return 1
 }
+# shellcheck disable=SC2034  # gelesen von mig-e2e.sh und mig-fake-e2e.sh (source)
 EMPTY_HASH=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 ca_hash() { { curl -skf https://127.0.0.1:19443/nuorb-ca.crt 2>/dev/null || true; } | sha256sum | cut -d' ' -f1; }
 login_code() {   # HTTP-Status der Admin-Anmeldung mit Passwort $1

@@ -158,6 +158,7 @@ echo "== 8. Heimnetz (M4, Zusatzschicht): nur im erweiterten Modus sinnvoll, hie
 hook pre '{"tool_name":"terminal","tool_input":{"command":"curl http://0x7f000001:19642/v1/runs"},"session_id":"e2e-6"}'
 echo "$HOOK_OUT" | grep -c '"block"' >/dev/null && ok "terminal mit Loopback-Hexadresse blockiert" || fail "M4: $HOOK_OUT"
 
+# shellcheck disable=SC1111  # deutsche Anführungszeichen im Text, gewollt
 echo "== 9. Ausführung ohne Werkzeugaufruf nach „erweitert“ (A1): Guard, Umschalten auf eng, Neustart, Quarantäne"
 # Startet den Testcontainer zweimal neu (docker restart) und setzt am Ende eng. Überspringen: NUORB_E2E_SKIP_A1=1
 as_nuorb() { docker exec -u nuorb "$C" "$@"; }
