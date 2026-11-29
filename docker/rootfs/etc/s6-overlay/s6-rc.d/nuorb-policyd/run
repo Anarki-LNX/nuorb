@@ -1,0 +1,16 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+. /opt/nuorb/bin/nuorb-env
+exec 2>&1
+# Werkzeug-Policy (H3, ab v0.7.8): eigener Benutzer nuorbpol ohne Fähigkeiten, nicht in der Gruppe hermes.
+# Regeln und Modus (/opt/nuorb-policy/rules.json, mode.json) schreibt nur das Panel (nuorb), Zustand und Protokoll
+# (/opt/nuorb-policy/state) nur dieser Dienst. Der Hook von Hermes fragt über den Socket (Ordner nuorbpol:hermes 0750).
+# Leere Umgebung (env -i): keine Schlüssel aus der .env im Dienst, nur Pfade, Ports und das Subjekt.
+# Bereit erst, wenn der Socket da ist (s6-notifyoncheck mit data/check): s6-rc startet das Hermes-Gateway (CMD) danach.
+umask 027
+exec s6-notifyoncheck -d -w 250 -n 0 \
+  env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME=/nonexistent PYTHONDONTWRITEBYTECODE=1 \
+    HERMES_API_PORT="$HERMES_API_PORT" UI_PORT="$UI_PORT" ADMIN_PORT="$ADMIN_PORT" NUORB_POLICY_SUBJECT=hermes \
+    NUORB_POLICY_SOCKET="$NUORB_POLICY_SOCKET" NUORB_POLICY_RULES="$NUORB_POLICY_RULES" NUORB_POLICY_STATE="$NUORB_POLICY_STATE" \
+  setpriv --reuid=nuorbpol --regid=nuorbpol --init-groups --inh-caps=-all \
+    /opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_policyd.py serve

@@ -151,11 +151,14 @@ def mock_tools(port: int = 18434) -> list[str]:
         return [f"FEHLER {exc}"]
 
 
-def wait_brain(app, want: bool, tries: int = 30) -> dict:
+def wait_brain(app, want: bool, tries: int = 30, brain_type: str | None = None) -> dict:
+    """Bis /api/status den Zustand zeigt. brain_type: auch auf den neuen Typ warten (der Status ist bis zu 3 s
+    zwischengespeichert, der alte Server meldet sich sonst noch als „online“, Laufzeittest v0.7.8)."""
     s = {}
     for _ in range(tries):
         st, s = app.req("GET", "/api/status")
-        if st == 200 and s.get("hermes") and bool(s.get("brain_ok")) == want:
+        if st == 200 and s.get("hermes") and bool(s.get("brain_ok")) == want \
+                and (brain_type is None or s.get("brain_type") == brain_type):
             break
         time.sleep(3)
     return s
@@ -335,7 +338,25 @@ def main() -> int:
     check("Shell aus dem Agenten: UID von hermes, keine Fähigkeiten", "10000" in ans and "0000000000000000" in ans
           and "10010" not in ans, ans[:200])
     st, tl = adm.req("POST", "/api/tools", {"mode": "narrow"})
-    time.sleep(5)
+    check("Zurück auf eng: Panel meldet den Containerneustart", tl.get("restarting") is True and bool(tl.get("notice_text")), str(tl)[:100])
+    # Bewusster Containerneustart (kill(-1) beendet auch das Hauptprogramm): warten, bis Panel und Status wieder antworten.
+    time.sleep(8)
+    back = False
+    for _ in range(60):
+        try:
+            s2, d2 = adm.req("GET", "/api/auth/state", timeout=5)
+            if s2 == 200:
+                back = True
+                break
+        except OSError:
+            pass
+        time.sleep(3)
+    check("Panel nach dem Neustart wieder erreichbar", back)
+    # Sitzungen liegen in sessions.json im Zustands-Volume und überleben den Neustart; sonst neu anmelden
+    s3, d3 = adm.req("GET", "/api/tools")
+    if s3 != 200:
+        s4, _ = adm.req("POST", "/api/auth/login", {"password": a.password})
+        check("Nach dem Neustart neu angemeldet (Sitzung war weg)", s4 == 200)
     wait_brain(app, True)
     ask_ok(app, "Hallo")   # Hermes läuft wieder, und der Mock sieht die Werkzeuge der neuen Einstellung
     check("Zurück auf den engen Standard", st == 200 and tl.get("mode") == "narrow" and "terminal" not in mock_tools(), str(tl)[:80])
@@ -397,7 +418,7 @@ def main() -> int:
         check("Gespeichert als openai/llama.cpp, Key nur als „gesetzt“", st == 200 and s1.get("llm_type") == "openai"
               and s1.get("llm_server") == "llama.cpp" and s1.get("llm_api_key_set") is True and key3 not in json.dumps(s1),
               f"{st} {s1.get('llm_type')} {s1.get('llm_server')} key_set={s1.get('llm_api_key_set')}")
-        s = wait_brain(app, True)
+        s = wait_brain(app, True, brain_type="openai")
         check("Statusanzeige: Gehirn online über /v1/models", bool(s.get("brain_ok")) and s.get("brain_type") == "openai",
               f"brain_ok={s.get('brain_ok')} type={s.get('brain_type')} server={s.get('brain_server')}")
         n0 = log3.read_text().count("POST")

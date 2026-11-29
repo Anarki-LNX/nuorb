@@ -161,7 +161,8 @@ def main() -> int:
                 voices(extra)
             if "stt" in args:
                 parakeet()
-            jc.set_models_status(state="ready", item=None, error=None, error_code=None)
+            # Fortschritt zurücksetzen: sonst zeigen Installer und Einrichtung den alten Stand (z. B. 455/464 MB) als laufenden Download
+            jc.set_models_status(state="ready", item=None, done_mb=0, total_mb=0, error=None, error_code=None)
             return 0
         except Exception as exc:
             wait = min(300, 20 * attempt)

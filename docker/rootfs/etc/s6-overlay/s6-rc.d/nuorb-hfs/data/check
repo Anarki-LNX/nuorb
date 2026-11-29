@@ -1,0 +1,3 @@
+#!/bin/sh
+# Bereitschaft des Hermes-Dateidienstes: der Socket ist da
+test -S "${NUORB_HFS_SOCKET:-/run/nuorb-hfs/hfs.sock}"

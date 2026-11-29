@@ -1,0 +1,108 @@
+# NuOrb Coding-Profil für Hermes v0.23.4 (BEISPIEL für den PoC, nicht in first_run.py eingebaut).
+# Eigenes HERMES_HOME, getrennt vom Sprachprofil (/opt/data):
+#   PoC:     HERMES_HOME=/opt/data/coding        (NICHT unter /opt/data/profiles/: das Sprach-Gateway würde ein Profil
+#                                                 dort wegen gateway.multiplex_profiles selbst unter /p/coding/ bedienen)
+#   Phase 1: HERMES_HOME=/opt/nuorb-coding/home  (eigenes Volume, eigener Benutzer hermescode, siehe Konzept Abschnitt 6)
+# Leitlinie: Alles, was Hermes LOKAL im NuOrb-Container ausführen würde, ist hier aus. Datei- und Shellwerkzeuge laufen
+# über terminal.backend ssh in der Sandbox (H:tools/file_operations.py nutzt dasselbe Backend).
+
+model:
+  # Wie im Sprachprofil: NuOrb verwaltet Modell und Schlüssel zentral. Im PoC das Mock-Gehirn (tools/mock-llm.py).
+  provider: "custom:nuorbproxy"
+  base_url: "http://127.0.0.1:18434/v1"
+  default: "mock-nuorb"
+  context_length: 65536
+providers:
+  nuorbproxy:
+    api: "http://127.0.0.1:18434/v1"
+    name: "NuOrb Proxy"
+    api_key: "sk-poc-nur-test"      # PoC-Wert für den Mock, kein echter Schlüssel
+    models: { mock-nuorb: { context_length: 65536 } }
+
+terminal:
+  backend: ssh                       # -> TERMINAL_ENV=ssh (H:hermes_cli/config.py TERMINAL_CONFIG_ENV_MAP)
+  ssh_host: nuorb-sandbox            # nur ein Name für /etc/ssh/ssh_config.d/nuorb-sandbox.conf (ProxyCommand)
+  ssh_user: coder
+  ssh_port: 22                       # wird über den Unix-Socket ohnehin nicht benutzt
+  ssh_key: /opt/data/coding/ssh/id_ed25519
+  cwd: /workspace                    # Arbeitsordner IN der Sandbox (Volume nuorb_sandbox_work)
+  timeout: 180
+  persistent_shell: true
+  degraded_mode: warn                # Sandbox weg: Fehler an das Modell, kein Rückfall auf local (H:tools/terminal_tool.py)
+  env_passthrough: []                # nichts aus dem NuOrb-Container in die Sandbox (sshd hat ohnehin kein AcceptEnv)
+  credential_files: []               # keine Dateien hochladen (H:tools/credential_files.py, Sync auf ~/.hermes)
+  # Rückweg sync_back (H:tools/environments/file_sync.py): Hermes holt ~/.hermes der Sandbox als tar zurück. Grenze
+  # klein (1 MiB, Standard 2 GiB). Achtung: die Grenze gilt fürs Entpacken; geladen wird das tar trotzdem nach /tmp.
+  sync_back_max_bytes: 1048576
+
+# Werkzeuge: nur was in der Sandbox läuft. Jede Plattform ausdrücklich (Default-deny wie im Sprachprofil, H1).
+# api_server = die NuOrb-Oberfläche/App über das eigene Coding-Gateway. Alle anderen Plattformen leer.
+platform_toolsets:
+  api_server: [file, terminal, todo]
+  cli: [file, terminal, todo]
+  cron: []
+  telegram: []
+  discord: []
+  slack: []
+  whatsapp: []
+  whatsapp_cloud: []
+  signal: []
+  bluebubbles: []
+  email: []
+  mattermost: []
+  matrix: []
+  dingtalk: []
+  feishu: []
+  wecom: []
+  wecom_callback: []
+  weixin: []
+  qqbot: []
+  webhook: []
+agent:
+  # Lokal im NuOrb-Container laufend und darum gesperrt: web (SSRF ins Heimnetz aus dem NuOrb-Netz), browser,
+  # vision, image_gen, code_execution (Datei-RPC zurück ins Gateway, erst nach eigener Prüfung), delegation
+  # (später, mit vererbter Marke und Budget), cronjob (Coding nie unbeaufsichtigt), memory/skills (Persistenz im
+  # Profil), connections, computer_use, kanban, tts, video.
+  # NICHT die Sammel-Toolsets coding/debugging eintragen: Hermes zieht deren Mitglieder ab, also auch file und
+  # terminal (im Lauf gesehen: write_file „not available in this execution context“). Sie sind ohnehin nicht in
+  # platform_toolsets; web und browser sind hier einzeln gesperrt.
+  disabled_toolsets: [web, search, x_search, browser, vision, image_gen, code_execution, delegation, cronjob, memory,
+                      skills, session_search, connections, computer_use, kanban, tts, video, video_gen, discord,
+                      discord_admin]
+
+# A1: keine Ausführungskanäle ohne Werkzeugaufruf. NuOrb schreibt diese Werte bei jedem Start neu, der Guard prüft sie.
+mcp_servers: {}
+plugins:
+  enabled: []                        # nur das gebündelte nuorb_guard (lädt ohne Eintrag)
+skills:
+  inline_shell: false
+  external_dirs: []
+cron:
+  allow_agent_scheduling: false
+gateway:
+  multiplex_profiles: false          # dieses Gateway bedient nur sich selbst
+  auto_multiplex_migration: false
+delegation:
+  worktree_isolation: false          # geht laut Hermes nur mit backend local
+
+approvals:
+  mode: manual
+  cron_mode: deny
+  unattended_mode: deny
+  single_query_mode: deny
+
+# Policy-Hooks wie im Sprachprofil (nuorb_common.apply_tools_policy). Im PoC braucht der Policy-Dienst Modus
+# „extended“, sonst blockt NARROW_FORBIDDEN terminal/file. Phase 1: eigener Modus „coding“ je Peer-uid (Abschnitt 6).
+hooks:
+  pre_tool_call:
+    - matcher: ".*"
+      command: "/opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_policy.py pre"
+      timeout: 10
+      fail_closed: true
+  post_tool_call:
+    - matcher: ".*"
+      command: "/opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_policy.py post"
+      timeout: 10
+
+# .env dieses Profils (nicht hier, eigene Datei 0600): API_SERVER_ENABLED=true, API_SERVER_HOST=127.0.0.1,
+# API_SERVER_PORT=8643 (Test: 19643), API_SERVER_KEY=<eigener Schlüssel, mind. 16 Zeichen, NICHT der des Sprachprofils>

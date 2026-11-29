@@ -87,7 +87,12 @@ Ein Code gilt 10 Minuten und nur einmal. Gekoppelte Geräte stehen im Admin-Pane
 ```bash
 docker compose pull && docker compose up -d        # neues Image, Daten bleiben
 docker run --rm -v nuorb_data:/d -v "$PWD":/b debian tar czf /b/nuorb-data.tgz -C /d .   # Sicherung
+docker run --rm -v nuorb_state:/s -v "$PWD":/b debian tar czf /b/nuorb-state.tgz --numeric-owner -C /s .   # ab v0.7.8
 ```
+
+Ab v0.7.8 liegt NuOrbs eigener Zustand (Admin-Zugang, gekoppelte Geräte, Zertifikate, Werkzeug-Regeln) im Volume
+`nuorb_state`. Die compose.yaml ab v0.7.8 bindet es ein; mit einer älteren compose.yaml startet v0.7.8 nicht
+(der Healthcheck meldet es). `install.sh` holt die passende compose.yaml und sichert beide Volumes vor jedem Update.
 
 ### Umstieg von einer älteren Installation (bis v0.6.x)
 
@@ -262,7 +267,7 @@ docker compose exec nuorb /command/s6-svstat /run/service/nuorb-ui    # einzelne
 | Problem | Lösung |
 |---|---|
 | Browser: „Verbindung nicht sicher“ | Erwartet beim selbst ausgestellten Zertifikat, einmal bestätigen (oder CA importieren). |
-| Einrichtungscode nicht im Log | `docker compose exec nuorb cat /opt/data/nuorb/admin/setup-code.txt` |
+| Einrichtungscode nicht im Log | `docker compose exec nuorb cat /opt/nuorb-state/nuorb/admin/setup-code.txt` |
 | „Nur im Heimnetz erreichbar“ | Zugriff kommt aus einem nicht erlaubten Netz → `NUORB_ALLOWED_NETS` ergänzen. |
 | Spracherkennung offline nach dem Start | Modelle laden noch (Fortschritt in der Einrichtung). Meldet die Einrichtung „keine Internetverbindung“: siehe unten. |
 | NuOrb antwortet „hat noch kein Gehirn“ | Einrichtung im Admin abschließen. |

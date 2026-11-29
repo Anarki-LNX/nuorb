@@ -1,6 +1,8 @@
 #!/command/with-contenv sh
+# shellcheck shell=sh
 . /opt/nuorb/bin/nuorb-env
 exec 2>&1
-# v0.7.4: als nuorb. DAC_OVERRIDE/CHOWN/FOWNER, um Dateien von Hermes zu bearbeiten und sie hermes zurückzugeben.
-exec setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=+chown,+dac_override,+fowner \
-  --ambient-caps=+chown,+dac_override,+fowner /opt/nuorb/bin/start-admin
+# Ab v0.7.8 als nuorb ohne jede Fähigkeit (bis v0.7.7: CHOWN, DAC_OVERRIDE, FOWNER). Der eigene Bereich liegt im Volume
+# /opt/nuorb-state, Dateien von Hermes (config.yaml, .env, Skills, Hermes-CLI) bearbeitet das Panel über den
+# Hermes-Dateidienst (nuorb-hfs, läuft als hermes), die NuOrb-Dienste steuert es über die Gruppe nuorb (nuorb-init).
+exec setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=-all /opt/nuorb/bin/start-admin

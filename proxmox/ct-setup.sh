@@ -6,7 +6,8 @@
 #   * proxmox/build-template.sh runs it with --template in a chroot to build the
 #     ready made template nuorb-lxc-<version>-amd64.tar.zst.
 #
-# It installs Docker Engine and Compose from download.docker.com, the command
+# It installs Docker Engine and Compose from download.docker.com, the GitHub CLI gh
+# from cli.github.com (origin check of NuOrb releases, no login), the command
 # `update` (pulls the newest NuOrb image, keeps settings and data) and a short
 # notice with the addresses at login. With --template it also installs a first
 # boot service that runs the NuOrb installer once the container has network.
@@ -63,6 +64,66 @@ else
     echo "On the Proxmox host: pct set <ID> -features nesting=1,keyctl=1 and restart the container." >&2
     exit 1
   fi
+fi
+
+# ------------------------------------------------------------------ GitHub CLI (origin check of NuOrb releases)
+# From v0.7.8 install.sh --yes (update, first start, nuorb-lxc.sh) only installs a release after a current gh has
+# verified its origin (gh attestation verify, no login). The Debian package is too old for that, so gh comes from the
+# apt repository of cli.github.com. The key is only used if every primary key in it is known and the current one is
+# there (same list in install.sh, a test compares them). On failure the repository and key are removed again and the
+# setup stops with a clear message. install.sh repairs a missing gh in such a container on its own (lxc_ensure_gh).
+NUORB_GH_KEY_URL="https://cli.github.com/packages/githubcli-archive-keyring.gpg"
+NUORB_GH_KEY_FPRS="7F38BBB59D064DBCB3D84D725612B36462313325 2C6106201985B60E6C7AC87323F3D4EA75716059"   # current first
+NUORB_GH_ROOT="${NUORB_GH_ROOT:-}"   # tests only: root for /etc/apt
+gh_usable() {   # gh_usable GH: gh can verify the way install.sh and the update helper ask for
+  local help
+  command -v "$1" >/dev/null 2>&1 || return 1
+  help=$(GH_PROMPT_DISABLED=1 "$1" attestation verify --help 2>/dev/null) || return 1
+  case "$help" in *--source-ref*) ;; *) return 1 ;; esac
+  case "$help" in *--deny-self-hosted-runners*) ;; *) return 1 ;; esac
+  case "$help" in *--signer-workflow*) return 0 ;; *) return 1 ;; esac
+}
+write_gh_pin() {   # write_gh_pin FILE: apt takes only gh from cli.github.com, dist-upgrade never replaces other packages from there
+  local pref="$1"
+  printf '%s\n' "# NuOrb: from cli.github.com only gh, never other packages (written by ct-setup.sh)" \
+    "Package: gh" "Pin: origin cli.github.com" "Pin-Priority: 500" "" \
+    "Package: *" "Pin: origin cli.github.com" "Pin-Priority: 100" > "$pref" || return 1
+}
+ensure_gh() {   # ensure_gh: a current gh afterwards, else rc 1 and nothing left behind
+  local tmp key="$NUORB_GH_ROOT/etc/apt/keyrings/githubcli-archive-keyring.gpg"
+  local list="$NUORB_GH_ROOT/etc/apt/sources.list.d/github-cli.list" fprs f good=0
+  local pref="$NUORB_GH_ROOT/etc/apt/preferences.d/nuorb-github-cli"   # pinning: only gh from there
+  # source already there (also by hand after the instructions of cli.github.com): add the pinning
+  if [ -f "$list" ] && [ ! -f "$pref" ]; then install -d -m 0755 "${pref%/*}" && write_gh_pin "$pref" || true; fi
+  gh_usable gh && return 0
+  tmp=$(mktemp -d) || return 1
+  if curl -fsSL --retry 3 "$NUORB_GH_KEY_URL" -o "$tmp/key.gpg"; then
+    fprs=$(GNUPGHOME="$tmp" gpg --batch --show-keys --with-colons "$tmp/key.gpg" 2>/dev/null \
+             | awk -F: '$1 == "pub" {p = 1; next} $1 == "fpr" && p {print $10; p = 0}') || fprs=""
+    good=1
+    [ -n "$fprs" ] || good=0
+    for f in $fprs; do case " $NUORB_GH_KEY_FPRS " in *" $f "*) ;; *) good=0 ;; esac; done   # only known keys
+    case "$fprs" in *"${NUORB_GH_KEY_FPRS%% *}"*) ;; *) good=0 ;; esac                          # current one there
+    [ "$good" = 1 ] || echo "the key of cli.github.com has an unknown fingerprint, not used" >&2
+  fi
+  if [ "$good" = 1 ] && install -d -m 0755 "${key%/*}" "${list%/*}" "${pref%/*}" && write_gh_pin "$pref" \
+     && install -m 0644 "$tmp/key.gpg" "$key" \
+     && printf 'deb [arch=%s signed-by=%s] https://cli.github.com/packages stable main\n' \
+          "$ARCH" "/etc/apt/keyrings/githubcli-archive-keyring.gpg" > "$list" \
+     && apt-get update -qq && apt-get install -y -qq gh >/dev/null && gh_usable gh; then
+    rm -rf "$tmp"
+    return 0
+  fi
+  rm -f "$list" "$key" "$pref"; rm -rf "$tmp"
+  return 1
+}
+say "installing the GitHub CLI gh (cli.github.com) for the origin check of NuOrb releases"
+if ! ensure_gh; then
+  echo "Could not install a current GitHub CLI gh from cli.github.com. NuOrb was not installed." >&2
+  echo "NuOrb releases are only installed after gh has verified their origin (no login needed)." >&2
+  echo "Fix: check the internet connection and run the setup again, or install gh by hand:" >&2
+  echo "  https://github.com/cli/cli/blob/trunk/docs/install_linux.md" >&2
+  exit 1
 fi
 
 # ------------------------------------------------------------------ release helper (install.sh checked against SHA256SUMS)

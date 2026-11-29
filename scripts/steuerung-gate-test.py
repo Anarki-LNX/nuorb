@@ -22,6 +22,9 @@ koerper = {"input": frage, "session_id": "gate-test-" + os.urandom(4).hex()}
 if os.environ.get("WIE_UI"):  # wie nuorb-ui: Denken aus + kurze Persona
     koerper["instructions"] = open(os.environ["WIE_UI"]).read() if os.path.isfile(os.environ["WIE_UI"]) else "Du bist NuOrb. Antworte kurz."
     koerper["model_options"] = {"reasoning": {"enabled": False}}
+if os.environ.get("MODELL"):  # z. B. PROVIDER=anthropic MODELL=claude-haiku-5-5 (pro Run, wie nuorb-ui es senden kann)
+    koerper["model"] = os.environ["MODELL"]
+    koerper["provider"] = os.environ.get("PROVIDER", "anthropic")
 _, run = post("/v1/runs", koerper)
 rid = run["run_id"]
 print("run", rid)

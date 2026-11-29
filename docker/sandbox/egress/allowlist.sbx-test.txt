@@ -1,0 +1,9 @@
+# NUR für den Testaufbau nuorb-sbx (compose.sbx-test.yaml): normale Allowlist plus Namen, die im Proxy per
+# extra_hosts auf interne Adressen auflösen. Sie stehen absichtlich in der Liste, damit nur die Sperre NACH der
+# Auflösung (to_internal in squid.conf) sie ablehnen kann (Nachweis gegen DNS-Rebinding, Review S1).
+pypi.org
+files.pythonhosted.org
+rebind-loop.test
+rebind-host.test
+rebind-lan.test
+rebind-meta.test

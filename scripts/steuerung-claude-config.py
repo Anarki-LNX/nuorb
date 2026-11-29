@@ -27,10 +27,14 @@ if modus not in ("installieren", "entfernen"):
 txt = open(PFAD).read()
 
 alt_modell = None
+alt_enabled = None  # Schalter aus nuorb-admin ("    enabled: true|false") beim Neuschreiben erhalten
 for m in list(ALT.finditer(txt)) + list(UNTER.finditer(txt)):
     t = re.search(r"CLAUDE_MODELL:\s*['\"]?([\w.-]+)", m.group(0))
     if t:
         alt_modell = t.group(1)
+    e = re.search(r"^ {2,4}enabled:\s*(true|false)\s*$", m.group(0), re.M)
+    if e:
+        alt_enabled = e.group(1)
 modell = sys.argv[2] if len(sys.argv) > 2 else (alt_modell or "claude-sonnet-5-5")
 if modell not in ERLAUBT:
     sys.exit(f"Modell nicht erlaubt: {modell} (erlaubt: {', '.join(ERLAUBT)})")
@@ -47,7 +51,7 @@ name = ERLAUBT[modell]
 unterblock = f"""  # >>> nuorb-projekt-claude (scripts/steuerung-claude-install.sh)
   claude:
     command: /usr/bin/python3
-    args: [/home/nuorb/.hermes/projekt-claude/claude_mcp.py]
+{f"    enabled: {alt_enabled}" + chr(10) if alt_enabled else ""}    args: [/home/nuorb/.hermes/projekt-claude/claude_mcp.py]
     env:
       CLAUDE_PROJEKT: /home/nuorb/projekte/nuorb-ui
       CLAUDE_MODELL: {modell}

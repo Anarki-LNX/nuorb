@@ -1,0 +1,13 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+. /opt/nuorb/bin/nuorb-env
+drop_init_env
+exec 2>&1
+# Hermes-Dateidienst (M5, ab v0.7.8): Das Admin-Panel läuft ohne Fähigkeiten und kommt nicht in /opt/data (0700, hermes).
+# Was es dort liest oder schreibt (config.yaml, .env, SOUL.md, Gedächtnis, Skills, Protokolle, Hermes-CLI, Neustart des
+# Gateways, Stimmen-Download), erledigt dieser Dienst ALS hermes mit festem Befehlssatz (app/nuorb_hfs.py). Er hat damit
+# genau die Rechte von hermes: ein Symlink von hermes führt nirgendwohin, wo hermes nicht ohnehin hinkommt.
+# Socket in /run/nuorb-hfs (hermes:nuorb 2750, legt nuorb-init an), Anfragen nur von nuorb (SO_PEERCRED).
+umask 022
+exec s6-notifyoncheck -d -w 250 -n 0 \
+  setpriv --reuid=hermes --regid=hermes --init-groups --inh-caps=-all $PY -I /opt/nuorb/app/nuorb_hfs.py serve

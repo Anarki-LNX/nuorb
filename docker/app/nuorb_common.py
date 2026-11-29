@@ -24,9 +24,15 @@ import time
 from pathlib import Path
 
 # ------------------------------------------------------------------ Pfade
-DATA = Path(os.environ.get("HERMES_HOME", "/opt/data"))          # Hermes-Daten (Volume)
-# alles von NuOrb-Server. Die Oberfläche (v0.7.5) erreicht den Bereich nur über einen Deskriptor: NUORB_DIR=/proc/self/fd/3
-J = Path(os.environ["NUORB_DIR"]) if os.environ.get("NUORB_DIR", "").startswith("/proc/self/fd/") else DATA / "nuorb"
+DATA = Path(os.environ.get("HERMES_HOME", "/opt/data"))          # Hermes-Daten (Volume, gehört hermes)
+# Ab v0.7.8: NuOrbs Zustand im eigenen Volume (Einhängepunkt gehört root, siehe nuorb_fsops.py), nicht mehr unter DATA.
+# Darunter nuorb/ (Geheimnisse, Einstellungen: nur nuorb), hermes/ (was Hermes-Prozesse für NuOrb schreiben: Cache,
+# STT-Protokoll, Download-Stand) und policy/ (Regeln: nuorb schreibt, Zustand: nur der Policy-Dienst nuorbpol).
+STATE_ROOT = Path(os.environ.get("NUORB_STATE_ROOT", "/opt/nuorb-state"))
+# alles von NuOrb-Server. NUORB_DIR=/proc/self/fd/N (Deskriptor-Umweg von v0.7.5) wird weiter verstanden.
+J = Path(os.environ["NUORB_DIR"]) if os.environ.get("NUORB_DIR", "").startswith("/proc/self/fd/") \
+    else Path(os.environ.get("NUORB_STATE", STATE_ROOT / "nuorb"))
+HERMES_AREA = Path(os.environ.get("NUORB_HERMES_AREA", STATE_ROOT / "hermes"))
 CONF = J / "config"                                              # ui.json, internal.token, devices.json, pairing.json
 CERTS = J / "certs"
 MODELS = Path(os.environ.get("NUORB_MODELS", "/opt/models"))    # Stimmen + STT-Modelle (Volume)
@@ -34,15 +40,13 @@ APP = Path(__file__).resolve().parent
 DEVICES = CONF / "devices.json"
 PAIRING = CONF / "pairing.json"
 
-# ------------------------------------------------------------------ getrennte Benutzer (v0.7.4)
-# Admin-Panel und Oberfläche laufen als „nuorb“, Hermes und damit die Werkzeuge des Sprachmodells als „hermes“.
-# Die Geheimnisse von NuOrb (J ohne die Ausnahmen unten) gehören nur nuorb. Was nuorb im Bereich von Hermes schreibt,
-# geht an hermes zurück, damit sich für Hermes nichts ändert. Hermes darf genau diese NuOrb-Dateien lesen:
+# ------------------------------------------------------------------ getrennte Benutzer (v0.7.4, v0.7.8)
+# Admin-Panel und Oberfläche laufen als „nuorb“, Hermes und damit die Werkzeuge des Sprachmodells als „hermes“, die
+# Werkzeug-Policy als „nuorbpol“. Ab v0.7.8 schreibt nuorb nie mehr im Bereich von Hermes (das erledigen der Hermes-Teil
+# von first_run und der Hermes-Dateidienst als hermes) und hat keine Fähigkeiten mehr. Hermes darf genau diese
+# NuOrb-Dateien lesen (CONF ist setgid Gruppe hermes, diese Dateien 0640, alle anderen 0600):
 NUORB_USER, HERMES_USER = "nuorb", "hermes"
-HERMES_READS = ("mcp.token", "weather.json", "weather.env", "ui.json")   # in CONF: nuorb:hermes 0640 (ui.json: Stimme für die Spracherkennung, keine Geheimnisse)
-# unter J, aber (auch) von Hermes-Prozessen geschrieben. Gehören immer hermes: im Sticky-Ordner J darf hermes nur eigene
-# Dateien ersetzen. models-status.json schreiben beide (Spracherkennung als hermes, Stimmen-Download aus dem Panel als nuorb).
-HERMES_AREAS_IN_J = ("policy", "cache", "logs/stt", "models-status.json")
+HERMES_READS = ("mcp.token", "weather.json", "weather.env", "ui.json", "tools.json")   # ui.json: Stimme; tools.json: Modus
 RECLAIM_SKIP = ("installs", "cache")                                  # Laufzeiten und Zwischenspeicher von Hermes, groß
 
 
@@ -62,83 +66,125 @@ def separated() -> bool:
 
 
 def in_nuorb_area(p: Path) -> bool:
-    """Gehört p zu den Dateien von nuorb (Geheimnisse, Einstellungen), nicht zum Bereich von Hermes?"""
+    """Gehört p zu den Dateien von nuorb (Geheimnisse, Einstellungen)? Ab v0.7.8 ist das genau J (eigenes Volume)."""
+    if not isinstance(p, Path):
+        return False
     try:
-        rel = Path(os.path.abspath(p)).relative_to(J)
+        Path(os.path.abspath(p)).relative_to(J)
     except ValueError:
         return False
-    return not any(rel == Path(a) or Path(a) in rel.parents for a in HERMES_AREAS_IN_J)
+    return True
 
 
 def fix_owner(p: Path, target: Path | None = None) -> None:
-    """Beim Schreiben als nuorb: Bereich von Hermes -> hermes, die Lesedateien für Hermes -> nuorb:hermes 0640.
-    target: Ziel, wenn p die Zwischendatei vor dem Umbenennen ist (die Regel richtet sich nach dem Ziel). So stimmt der
-    Besitz schon im Moment des Umbenennens. Ohne Trennung (Tests, alte Images) passiert nichts. Fehler werden ignoriert."""
-    if not separated():
+    """Beim Schreiben als nuorb (Haken PREPARE_TMP/AFTER_WRITE des Panels): Lesedateien für Hermes in CONF auf 0640 (Gruppe
+    hermes vom setgid-Ordner), Regeln und Modus der Policy auf 0644. Ab v0.7.8 nie ein chown, nichts außerhalb.
+    target: Ziel, wenn p die Zwischendatei vor dem Umbenennen ist. Pfade von Hermes (HPath, Hermes-Dateidienst) und
+    alles außerhalb: nichts. Ohne Trennung (Tests, alte Images) passiert nichts. Fehler werden ignoriert."""
+    t = target if target is not None else p
+    if not separated() or not isinstance(t, Path) or not isinstance(p, Path):
         return
-    h = user_ids(HERMES_USER)
-    if not h:
-        return
-    t = target or p
+    t = Path(os.path.abspath(t))
     with contextlib.suppress(OSError):
-        if in_nuorb_area(t):
-            if t.parent == CONF and t.name in HERMES_READS:
-                os.chown(p, os.geteuid(), h[1])
-                os.chmod(p, 0o640)
-            return
-        os.chown(p, h[0], h[1], follow_symlinks=False)
+        if t.parent == Path(os.path.abspath(CONF)) and t.name in HERMES_READS:
+            os.chmod(p, 0o640)
+        elif t in (Path(os.path.abspath(POLICY_RULES)), Path(os.path.abspath(POLICY_MODE))):
+            os.chmod(p, 0o644)   # Regeln/Modus (Datei-Editor): wie write_policy_file, gehört nuorb, nie chown
 
 
 def admin_hooks(adm) -> None:
     """Hooks von NuOrb-Admin (server.py) für getrennte Benutzer setzen: im Panel und in first_run gleich."""
     adm.PREPARE_TMP = fix_owner
     adm.AFTER_WRITE = fix_owner
-    adm.AFTER_HERMES = reclaim_hermes_files
-    adm.ENV_MODE = 0o640
+    adm.AFTER_HERMES = None     # ab v0.7.8 läuft die Hermes-CLI als hermes (Hermes-Dateidienst), nichts zurückzugeben
+    adm.ENV_MODE = 0o600        # .env liest nur noch hermes (die Oberfläche bekommt ihren Schlüssel vom Panel)
+    orig = getattr(adm, "dump_rt", None)
+    if orig is not None and not getattr(orig, "_nuorb_fb", False):
+        def dump_rt(data, _orig=orig) -> str:   # A1 Runde 2: markierten Fallback-Block erhalten (fix_fallback_block)
+            return fix_fallback_block(_orig(data))
+        dump_rt._nuorb_fb = True   # type: ignore[attr-defined]
+        adm.dump_rt = dump_rt
+
+
+FB_START = "# >>> nuorb-claude-fallback (scripts/steuerung-claude-fallback.sh)\n"
+FB_END = "# <<< nuorb-claude-fallback\n"
+_FB_BLOCK = re.compile(r"# >>> nuorb-claude-fallback.*?# <<< nuorb-claude-fallback\n", re.S)
+_FB_LINE = re.compile(r"^[ \t]*# (?:>>>|<<<) nuorb-claude-fallback[^\n]*\n?", re.M)
+_FB_KEY = re.compile(r"^fallback_providers:[^\n]*\n(?:(?:[ \t]+[^\n]*|[ \t]*)\n)*", re.M)
+_FB_PANEL = re.compile(r"fallback_providers:\n  - provider: anthropic\n    model: [^\s#]+\n")
+
+
+def fix_fallback_block(text: str) -> str:
+    """Das Panel verwaltet den Claude-Fallback als markierten Block am Dateiende (nuorb-admin server.py fb_block_set,
+    FB_BLOCK). Löscht die Erlaubnisliste Schlüssel davor, gehen in ruamel die Kommentare und damit die Marken verloren
+    (der Block stünde dann „außerhalb“, das Panel meldet 409). Steht fallback_providers genau in der Form des Panels
+    unmarkiert da, kommt es wieder markiert ans Ende; verwaiste Marken fallen weg. Andere Formen bleiben unberührt."""
+    if _FB_BLOCK.search(text) and not re.search(r"^fallback_providers:", _FB_BLOCK.sub("", text), re.M):
+        return text
+    rest = _FB_LINE.sub("", text)
+    m = _FB_KEY.search(rest)
+    if not m or not _FB_PANEL.fullmatch(m.group(0).rstrip("\n").rstrip() + "\n"):
+        return text
+    body = m.group(0).rstrip("\n") + "\n"
+    rest = rest[:m.start()] + rest[m.end():]
+    return rest.rstrip("\n") + "\n" + FB_START + body + FB_END
 
 
 def reclaim_hermes_files(root: Path = DATA) -> int:
-    """Alles, was nuorb im Bereich von Hermes angelegt hat (etwa über die Hermes-CLI), an hermes zurückgeben.
-    Überspringt den NuOrb-Bereich und die großen Ordner von Hermes. Gibt die Zahl der geänderten Einträge zurück."""
-    if not separated():
-        return 0
-    me, h = os.geteuid(), user_ids(HERMES_USER)
-    if not h:
-        return 0
-    n = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        d = Path(dirpath)
-        dirnames[:] = [x for x in dirnames if not (d == root and x in RECLAIM_SKIP) and not (d / x).is_symlink()
-                       and (not in_nuorb_area(d / x) or (d / x) == J)]
-        for name in [*dirnames, *filenames]:
-            f = d / name
-            if f == J or in_nuorb_area(f):
-                continue
-            with contextlib.suppress(OSError):
-                if os.lstat(f).st_uid == me:
-                    os.chown(f, h[0], h[1], follow_symlinks=False)
-                    n += 1
-    return n
+    """Bis v0.7.7: was nuorb im Bereich von Hermes anlegte, an hermes zurückgeben (rekursives chown mit Fähigkeiten,
+    angreifbar über Symlinks). Ab v0.7.8 schreibt nuorb dort nicht mehr; die einmalige Rückgabe alter Reste macht
+    nuorb_fsops.reclaim_data_once fd-basiert als root. Bleibt als leere Hülle für ältere Aufrufer."""
+    return 0
 
-# ------------------------------------------------------------------ Werkzeuge von Hermes (S5/S6)
+# ------------------------------------------------------------------ Werkzeuge von Hermes (S5/S6, v0.7.8: H1 alle Kanäle)
 # Enger Standard für die Plattform api_server (NuOrb-Oberfläche und App): was ein Sprachassistent braucht.
 # Alle aktiven MCP-Server kommen von Hermes automatisch dazu. „extended“ = alle Werkzeuge des API-Servers.
 TOOLS_FILE = CONF / "tools.json"
 TOOLSETS = {"narrow": ["web", "vision", "skills", "cronjob", "todo", "memory", "session_search"],
             "extended": ["hermes-api-server"]}
+# Default-deny für jede Plattform (H1). Hermes nimmt für eine Plattform ohne Eintrag ihr volles Standard-Bündel
+# (H:hermes_cli/tools_config.py:572-582, z. B. hermes-cron = alle Kernwerkzeuge, H:toolsets.py:200). Darum steht jede
+# in Hermes v0.23.4 bekannte Plattform (H:hermes_cli/platforms.py:15-34) ausdrücklich in config.yaml. Eine
+# ausdrücklich leere Liste heißt: keine Werkzeuge, auch keine MCP-Server (H:hermes_cli/tools_config.py:631-634).
+KNOWN_PLATFORMS = ("cli", "telegram", "discord", "slack", "whatsapp", "whatsapp_cloud", "signal", "bluebubbles",
+                   "email", "mattermost", "matrix", "dingtalk", "feishu", "wecom", "wecom_callback", "weixin", "qqbot",
+                   "webhook", "api_server", "cron")
+# Cron (Erinnerungen, Berichte): wie der enge Standard, ohne cronjob (Hermes sperrt es in Cron ohnehin,
+# H:cron/scheduler.py:419-430). Erweitert nie mehr als der API-Server erweitert.
+CRON_TOOLSETS = {"narrow": ["web", "vision", "skills", "todo", "memory", "session_search"],
+                 "extended": ["hermes-api-server"]}
+# agent.disabled_toolsets: globale Sperre, zuletzt abgezogen, für alle Plattformen (H:hermes_cli/tools_config.py:
+# 640-647, H:model_tools.py:333-354), auch für Cron-Jobs mit eigener enabled_toolsets-Liste (H:cron/scheduler.py:
+# 419-438,2465-2466) und für Unteragenten, die die Sperrliste der Eltern erben (H:tools/delegate_tool_toolsets.py:
+# 77-123). Immer gesperrt: was NuOrb nie braucht und ein Cron-Job sonst über enabled_toolsets bekäme.
+DISABLED_ALWAYS = ["computer_use", "kanban", "tts", "video", "video_gen", "discord", "discord_admin"]
+DISABLED_NARROW = ["terminal", "file", "code_execution", "browser", "delegation", "image_gen", "connections"]
+NUORB_DISABLED = set(DISABLED_ALWAYS + DISABLED_NARROW)   # Einträge, die NuOrb verwaltet (eigene bleiben)
+# Freigaben dort, wo niemand eine Karte beantworten kann: immer ablehnen (Hermes-Standard ist deny,
+# H:tools/approval_context.py:369-393; NuOrb schreibt es ausdrücklich, und hermes_guard.py prüft es).
+APPROVAL_LIMITS = {"cron_mode": "deny", "unattended_mode": "deny", "single_query_mode": "deny"}
 POLICY_CMD = "/opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_policy.py"
-POLICY_PRE = r".*"   # jeder Aufruf: Regeln aus rules.json können jedes Werkzeug betreffen (v0.7.2)
-POLICY_POST = r"^(web_search|web_extract|read_file|search_files|vision_analyze|browser_.*|mcp__.*)$"
+POLICY_PRE = r".*"    # jeder Aufruf: Regeln aus rules.json können jedes Werkzeug betreffen (v0.7.2)
+POLICY_POST = r".*"   # v0.7.8: jeder Aufruf; welche Werkzeuge fremde Inhalte liefern, entscheidet nur der Dienst (M2)
+POLICY_TIMEOUT = 10
 
-
-POLICY_DIR = J / "policy"
-POLICY_RULES = POLICY_DIR / "rules.json"
-POLICY_LOG = POLICY_DIR / "log.jsonl"
+# Policy-Dienst (v0.7.8, H3): Regeln und Modus schreibt nur das Admin-Panel (nuorb), Marken und Protokoll nur der
+# Dienst (nuorbpol). hermes darf hier nichts schreiben. Pfade wie in nuorb_policyd.py (gleiche Umgebungsvariablen).
+POLICY_SOCKET = Path(os.environ.get("NUORB_POLICY_SOCKET", "/run/nuorb-policy/policy.sock"))
+POLICY_RULES = Path(os.environ.get("NUORB_POLICY_RULES", "/opt/nuorb-policy/rules.json"))
+POLICY_DIR = POLICY_RULES.parent
+POLICY_MODE = POLICY_DIR / "mode.json"
+POLICY_STATE = Path(os.environ.get("NUORB_POLICY_STATE", "/opt/nuorb-policy/state"))
+POLICY_LOG = POLICY_STATE / "log.jsonl"
+# bis v0.7.7 unter /opt/data/nuorb/policy (im Bereich von hermes). nuorb-init (nuorb_fsops.migrate) kopiert sie einmalig
+# unverändert hierher; übernommen werden daraus nur verschärfende Regeln (Pfad vom Dateirechte-Agenten angepasst).
+POLICY_LEGACY_RULES = J / "legacy" / "policy-rules.json"
 POLICY_TEMPLATE = {
     "_info": "NuOrb tool rules. The first matching rule wins. Without a matching rule: tools with an effect need a "
              "confirmation after outside content was read, everything else is allowed. "
              "level: allow | confirm | confirm_after_outside | deny. timeout (seconds) caps shell and Python. "
-             "outside: true marks the conversation like a web page does.",
+             "outside: true marks the conversation like a web page does. A broken file or rule never allows more: "
+             "an invalid rule acts as deny for its pattern, a broken file asks for confirmation of every action.",
     "rules": [],
     "examples": [
         {"match": "terminal", "level": "confirm", "timeout": 60},
@@ -149,13 +195,74 @@ POLICY_TEMPLATE = {
 }
 
 
-def ensure_policy_rules() -> bool:
-    """Leere Regeldatei mit Beispielen anlegen, wenn es keine gibt (leere Liste = Standardwerte wie v0.7.1)."""
-    if POLICY_RULES.exists():
+def write_policy_file(p: Path, data) -> None:
+    """Datei im Policy-Ordner schreiben (Regeln, Modus): atomar, 0644, ohne Symlinks zu folgen und OHNE fix_owner.
+    Die Datei muss nuorb gehören bleiben; gehört sie hermes, behandelt der Dienst sie als manipuliert (H3)."""
+    tmp = p.with_name(f".{p.name}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def write_policy_mode(mode: str) -> bool:
+    """Modus für den Dienst (zweite Schicht zu agent.disabled_toolsets). Fehler: False, der Dienst nimmt dann narrow."""
+    try:
+        if _read_json(POLICY_MODE, {}).get("mode") == mode:
+            return False
+        write_policy_file(POLICY_MODE, {"mode": mode, "changed": now_iso()})
+        return True
+    except (OSError, AttributeError):
         return False
-    POLICY_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(POLICY_DIR, 0o700)
-    _write_json(POLICY_RULES, POLICY_TEMPLATE)
+
+
+def tightening_rules(raw) -> tuple[list, list]:
+    """Aus einer alten (von hermes schreibbaren) rules.json nur Regeln übernehmen, die nichts lockern (A8):
+    nur deny und confirm, deny vor confirm (die erste passende Regel gewinnt; ein confirm mit breitem Muster vor einem
+    deny würde das deny aufheben). confirm_after_outside und allow bleiben draußen: vor einem eingebauten Standard
+    oder einer anderen Regel können sie lockern. Übernommen werden nur match, level, timeout (1 bis 3600, begrenzt
+    nur nach unten) und outside: true; alles andere fällt weg."""
+    deny, confirm, dropped = [], [], []
+    for r in (raw.get("rules") if isinstance(raw, dict) and isinstance(raw.get("rules"), list) else []):
+        if not (isinstance(r, dict) and r.get("level") in ("deny", "confirm")
+                and isinstance(r.get("match"), str) and r["match"].strip()):
+            dropped.append(r)
+            continue
+        clean = {"match": r["match"], "level": r["level"]}
+        t = r.get("timeout")
+        if isinstance(t, int) and not isinstance(t, bool) and 1 <= t <= 3600:
+            clean["timeout"] = t
+        if r.get("outside") is True:
+            clean["outside"] = True
+        (deny if r["level"] == "deny" else confirm).append(clean)
+    return deny + confirm, dropped
+
+
+def ensure_policy_rules() -> bool:
+    """Regeldatei anlegen, wenn es keine gibt (leere Liste = eingebaute Standards). Aus v0.7.7 (J/policy/rules.json,
+    von hermes schreibbar) werden nur verschärfende Regeln übernommen. Fehler: False (der Dienst nimmt Standards)."""
+    if POLICY_RULES.exists() or POLICY_RULES.is_symlink():
+        return False
+    data = json.loads(json.dumps(POLICY_TEMPLATE))
+    try:
+        if POLICY_LEGACY_RULES.is_file() and not POLICY_LEGACY_RULES.is_symlink():
+            keep, dropped = tightening_rules(json.loads(POLICY_LEGACY_RULES.read_text(encoding="utf-8")))
+            data["rules"] = keep
+            if dropped:
+                data["_migrated_not_taken"] = dropped
+    except (OSError, ValueError):
+        pass
+    try:
+        POLICY_DIR.mkdir(parents=True, exist_ok=True)
+        write_policy_file(POLICY_RULES, data)
+    except OSError:
+        return False
     return True
 
 
@@ -169,46 +276,1109 @@ def tools_state() -> dict:
     return {"mode": mode, "notice": bool(d.get("notice"))}
 
 
-def apply_tools_policy(data, mode: str) -> bool:
-    """Werkzeug-Liste und Policy-Hooks in die Hermes-Konfiguration (ruamel-Daten aus load_config_rt) schreiben.
-    Eigene Hooks des Nutzers bleiben. Gibt True zurück, wenn sich etwas geändert hat."""
+def platform_profiles(mode: str) -> dict[str, list[str]]:
+    """Werkzeuglisten je Plattform. Nur Oberfläche/App (api_server), die Hermes-CLI im Container und Cron bekommen
+    Werkzeuge; alle anderen Plattformen eine leere Liste (Default-deny)."""
+    prof: dict[str, list[str]] = {p: [] for p in KNOWN_PLATFORMS}
+    prof["api_server"] = list(TOOLSETS[mode])
+    prof["cli"] = list(TOOLSETS[mode])
+    prof["cron"] = list(CRON_TOOLSETS[mode])
+    return prof
+
+
+def disabled_toolsets(mode: str) -> list[str]:
+    return list(DISABLED_ALWAYS + (DISABLED_NARROW if mode == "narrow" else []))
+
+
+def _section(data, key: str):
+    cur = data.get(key)
+    if not isinstance(cur, dict):
+        data[key] = cur = {}
+    return cur
+
+
+def apply_tool_limits(data, mode: str) -> bool:
+    """Werkzeuggrenzen für alle Ausführungskanäle von Hermes in config.yaml (ruamel-Daten). True bei Änderung.
+      - platform_toolsets: jede bekannte Plattform ausdrücklich, unbekannte vorhandene Schlüssel leer,
+      - agent.disabled_toolsets: NuOrbs Sperren für den Modus, eigene Einträge des Nutzers bleiben,
+      - approvals: unbeaufsichtigt nie automatisch freigeben, mode nie „off“,
+      - cron.allow_agent_scheduling aus (ein Cron-Job legt keine Cron-Jobs an, H:cron/scheduler.py:428-430)."""
     changed = False
-    pt = data.get("platform_toolsets")
-    if not isinstance(pt, dict):
-        data["platform_toolsets"] = pt = {}
-    if list(pt.get("api_server") or []) != TOOLSETS[mode]:
-        pt["api_server"] = list(TOOLSETS[mode])
+    pt = _section(data, "platform_toolsets")
+    want = platform_profiles(mode)
+    for key in list(pt.keys()):
+        if key not in want and not (isinstance(pt.get(key), list) and list(pt.get(key)) == []):
+            pt[key] = []
+            changed = True
+    for key, val in want.items():
+        if not isinstance(pt.get(key), list) or list(pt.get(key)) != val:
+            pt[key] = list(val)
+            changed = True
+    agent = _section(data, "agent")
+    cur = agent.get("disabled_toolsets")
+    cur_list = [str(x) for x in cur] if isinstance(cur, list) else []
+    new = [x for x in cur_list if x not in NUORB_DISABLED] + disabled_toolsets(mode)
+    if cur_list != new or not isinstance(cur, list):
+        agent["disabled_toolsets"] = new
         changed = True
+    appr = _section(data, "approvals")
+    for k, v in APPROVAL_LIMITS.items():
+        if appr.get(k) != v:
+            appr[k] = v
+            changed = True
+    if str(appr.get("mode", "manual")).lower() in ("off", "false", "no", "0"):
+        appr["mode"] = "manual"
+        changed = True
+    cron = data.get("cron")
+    if isinstance(cron, dict) and cron.get("allow_agent_scheduling"):
+        cron["allow_agent_scheduling"] = False
+        changed = True
+    return changed
+
+
+# ------------------------------------------------------------------ Ausführung ohne Werkzeugaufruf (A1, v0.7.8)
+# Was Hermes ausführt, ohne dass ein Werkzeug aufgerufen wird, läuft an NuOrbs Policy-Hook vorbei. config.yaml und
+# /opt/data gehören hermes: ein Lauf im erweiterten Modus (Terminal als hermes) kann dort dauerhaft Code einrichten,
+# der danach auch im engen Modus läuft. Darum gilt im engen Modus ein fester Sollzustand, den hermes_guard.py vor
+# jedem Gateway-Start prüft (unabhängig davon, was config.yaml über den Modus sagt) und den apply_exec_limits und
+# reset_exec_files bei jedem Start im engen Modus wiederherstellen. Beim Zurückschalten im Panel ruft das Panel
+# zusätzlich narrow_reset über nuorb-hfs auf (Dateien zurücksetzen), danach folgt ein bewusster Containerneustart
+# (kill(-1) als hermes beendet auch das Hauptprogramm); erst dieser Start setzt config.yaml und .env endgültig zurück.
+# Blockiert der Guard danach das Gateway, steht der Grund in /run/nuorb-guard/blocked und im Panel:
+#   - mcp_servers: eingeschaltete stdio-Server (command) nur NuOrbs eigene mit erwartetem Befehl, erwarteten
+#     Umgebungsnamen und ohne cwd (H:tools/mcp_tool_transport.py:135,384). Server mit url starten lokal nichts.
+#   - plugins.enabled leer, keine Plugin-Ordner unter /opt/data/plugins (H:hermes_cli/plugins_discovery.py:210-246;
+#     Modell-Anbieter und Speicher-Plugins von dort laden sogar ohne plugins.enabled, :278-290).
+#   - skills.inline_shell aus (!`cmd` in SKILL.md läuft beim Laden, H:hermes_cli/config_defaults.py:1417).
+#   - keine fremden Shell-Hooks mit Zustimmung (shell-hooks-allowlist.json, hooks_auto_accept,
+#     H:agent/shell_hooks.py:154-216), keine Gateway-Hooks unter /opt/data/hooks (handler.py läuft im Gateway,
+#     H:gateway/hooks.py:40-62), keine quick_commands vom Typ exec (H:gateway/run_inbound_hooks.py:250-265).
+#   - keine Cron-Jobs mit script, monitor_script oder no_agent (H:cron/scheduler.py, laufen ohne Modell und Hooks).
+#   - in /opt/data/.env weder HERMES_ACCEPT_HOOKS noch HERMES_ENABLE_PROJECT_PLUGINS.
+# In jedem Modus: kein Plugin-Ordner, der die gebündelte Wache nuorb_guard überschattet (ein gleichnamiger Ordner
+# unter /opt/data/plugins gewinnt und lädt ohne plugins.enabled gar nicht, :222-246), plugins.disabled ohne die
+# Wache, in /opt/data/.env weder HERMES_YOLO_MODE, HERMES_SAFE_MODE noch LD_* (Hermes lädt .env in die Umgebung des
+# Gateways, H:hermes_cli/env_loader.py:516; LD_PRELOAD liefe in jedem Kindprozess, auch im Policy-Hook).
+# Nichts wird gelöscht: Ordner wandern nach /opt/data/nuorb-quarantine/<Zeit>/, Einträge werden abgeschaltet
+# (enabled: false, type nuorb_disabled_exec, Felder mit Präfix nuorb_disabled_, Zeilen in .env auskommentiert).
+NUORB_PYTHON = "/opt/nuorb/venv/bin/python"
+SMARTHOME_SCRIPT = "/opt/nuorb/smarthome/smarthome_mcp.py"
+GUARD_PLUGIN_NAMES = frozenset({"nuorb-guard", "nuorb_guard"})
+QUARANTINE_DIR = "nuorb-quarantine"
+ENV_NEVER = ("HERMES_YOLO_MODE", "HERMES_SAFE_MODE")              # in keinem Modus (wie env_problems im Guard)
+ENV_NEVER_PREFIX = ("LD_", "HERMES_CONFIG_")                                     # Lader-Variablen: Code in jedem Kindprozess
+ENV_NARROW = ("HERMES_ACCEPT_HOOKS", "HERMES_ENABLE_PROJECT_PLUGINS", "PATH")   # PATH: Befehle ohne Pfad (MCP)
+RISKY_CRON_FIELDS = ("script", "monitor_script")
+
+
+def smarthome_zugang() -> str:
+    """Zugangsdatei der Smart-Home-Server, wie in first_run.ensure_smarthome."""
+    return os.environ.get("NUORB_SMARTHOME_ZUGANG") or str(DATA / "smarthome.env")
+
+
+def nuorb_mcp_specs() -> dict[str, dict]:
+    """NuOrbs eigene stdio-MCP-Server: Befehl, Argumente, erlaubte Umgebungsnamen (wie first_run sie schreibt)."""
+    z = smarthome_zugang()
+    return {
+        "nuorb": {"args": ["-I", "/opt/nuorb/app/nuorb_mcp.py"], "env": {"ADMIN_URL", "ADMIN_TOKEN_FILE"}},
+        "wetter": {"args": ["-I", "/opt/nuorb/app/nuorb_weather_mcp.py"],
+                   "env": {"HERMES_HOME", "NUORB_CONF", "NUORB_WEATHER_CACHE", "NUORB_WEATHER_MOCK"}},
+        "smarthome": {"args": ["-I", SMARTHOME_SCRIPT, "lesen", "--zugang", z], "env": set()},
+        "smarthome_schalten": {"args": ["-I", SMARTHOME_SCRIPT, "schalten", "--zugang", z], "env": set()},
+    }
+
+
+def boolish(v, default: bool) -> bool:
+    """Wie Hermes' _parse_boolish: bool, Zahl oder Text; alles andere: default."""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("1", "true", "yes", "on", "y"):
+            return True
+        if s in ("0", "false", "no", "off", "n", ""):
+            return False
+    return default
+
+
+def mcp_enabled(entry: dict) -> bool:
+    """Wie H:tools/mcp_tool_common.py:150-157: fehlt enabled, ist der Server an; ein altes disabled: true gewinnt."""
+    return boolish(entry.get("enabled", True), True) and not boolish(entry.get("disabled", False), False)
+
+
+# Freigabeliste für eigene stdio-MCP-Server (A1-Folge): was der Admin im Panel einträgt oder ändert, steht hier mit
+# Befehl, Argumenten, Umgebung (nur als Hash, Werte können Schlüssel sein), cwd und den Hashes der beteiligten Dateien.
+# Liegt im Policy-Ordner neben mode.json (nuorb schreibt, 0644, Ordner für hermes nicht schreibbar, nuorb_fsops.py
+# layout_dirs „policy“). Ist sie für hermes schreibbar, gilt sie als leer (nuorb_policyd.untrusted).
+MCP_ALLOW = POLICY_DIR / "mcp-allow.json"
+# Fester Suchpfad für einen Befehl ohne Pfad (npx, uvx …): so wie im Image, nie aus /opt/data/.env (dort im engen
+# Modus verboten, siehe ENV_NARROW)
+MCP_PATH = "/opt/hermes/.venv/bin:/opt/hermes/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _sha_file(p: str, reader=None) -> str | None:
+    try:
+        data = reader(p) if reader else Path(p).read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest()
+
+
+def mcp_identity(entry: dict, reader=None, check_files: bool = True) -> dict:
+    """Was an einem stdio-MCP-Eintrag Ausführung bestimmt: Befehl (auch aufgelöst), Argumente, Umgebung (Hash), cwd,
+    dazu der Hash des Programms und jeder Argument-Datei mit absolutem Pfad. reader(path) -> bytes (im Panel über den
+    Hermes-Dateidienst für /opt/data)."""
+    import shutil
+    cmd = str(entry.get("command") or "")
+    args = [str(a) for a in entry.get("args") or []] if isinstance(entry.get("args"), list) else ["<not a list>"]
+    env = entry.get("env") if isinstance(entry.get("env"), dict) else {}
+    env_digest = hashlib.sha256(json.dumps({str(k): str(v) for k, v in env.items()}, sort_keys=True).encode()).hexdigest()
+    resolved = cmd if cmd.startswith("/") else (shutil.which(cmd, path=MCP_PATH) or "")
+    ident = {"command": cmd, "resolved": resolved, "args": args, "env": env_digest,
+             "cwd": str(entry.get("cwd") or ""), "transport": str(entry.get("transport") or "")}
+    if check_files:
+        files = {}
+        for p in [resolved] + [a for a in args if a.startswith("/")]:
+            if not p or (reader is None and not os.path.isfile(p)):
+                continue
+            h = _sha_file(p, reader)
+            if h:
+                files[p] = h
+        ident["files"] = files
+    return ident
+
+
+def mcp_allow_list(path: Path | None = None) -> dict:
+    """Freigegebene Server {name: identity}. Fehlt die Datei, ist sie kaputt oder für hermes schreibbar: leer."""
+    path = path or MCP_ALLOW
+    try:
+        import nuorb_policyd
+        if nuorb_policyd.untrusted(path):
+            return {}
+    except Exception:   # noqa: BLE001 (nicht prüfbar: nichts freigegeben)
+        return {}
+    d = _read_json(path, {})
+    s = d.get("servers") if isinstance(d, dict) else None
+    return {str(k): v for k, v in s.items() if isinstance(v, dict)} if isinstance(s, dict) else {}
+
+
+def mcp_allowed(name: str, entry: dict, check_files: bool | None = None) -> bool:
+    """Steht dieser Eintrag genau so in der Freigabeliste? check_files: Datei-Hashes vergleichen (Standard: wenn dieser
+    Prozess nicht als nuorb läuft; das Panel kann /opt/data nicht lesen, Guard und first_run als hermes schon)."""
+    want = mcp_allow_list().get(str(name))
+    if not want:
+        return False
+    check = (not separated()) if check_files is None else check_files
+    got = mcp_identity(entry, check_files=check)
+    keys = [k for k in ("command", "resolved", "args", "env", "cwd", "transport")]
+    if any(got[k] != want.get(k) for k in keys):
+        return False
+    if check:
+        wf = want.get("files") if isinstance(want.get("files"), dict) else {}
+        if got["files"] != wf:
+            return False
+    return True
+
+
+def approve_mcp(servers: dict, reader=None, path: Path | None = None) -> list[str]:
+    """Panel (als nuorb): diese stdio-Server {name: entry} freigeben (überschreibt eine alte Freigabe gleichen Namens).
+    NuOrbs eigene Server brauchen keine Freigabe. Gibt die Namen zurück."""
+    path = path or MCP_ALLOW
+    d = _read_json(path, {}) if not path.is_symlink() else {}
+    cur = d.get("servers") if isinstance(d, dict) and isinstance(d.get("servers"), dict) else {}
+    done = []
+    for name, entry in servers.items():
+        if str(name) in nuorb_mcp_specs() or not isinstance(entry, dict) or not entry.get("command"):
+            continue
+        cur[str(name)] = {**mcp_identity(entry, reader), "approved": now_iso()}
+        done.append(str(name))
+    if done:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_policy_file(path, {"_info": "NuOrb: local MCP servers approved in the admin panel (narrow tools). "
+                                          "Written by the panel only.", "servers": cur})
+    return done
+
+
+def stdio_servers(cfg) -> dict:
+    """{name: entry} der stdio-Einträge (mit command) aus einer config.yaml (Daten)."""
+    s = cfg.get("mcp_servers") if isinstance(cfg, dict) else None
+    return {str(k): v for k, v in s.items() if isinstance(v, dict) and v.get("command")} if isinstance(s, dict) else {}
+
+
+def changed_stdio_servers(old_cfg, new_cfg) -> dict:
+    """Server, die eine Änderung durch den Admin neu anlegt oder an Befehl, Argumenten, Umgebung oder cwd ändert.
+    Unverändert übernommene Einträge (z. B. von hermes vorher eingetragen) zählen nicht."""
+    old = stdio_servers(old_cfg)
+    out = {}
+    for name, e in stdio_servers(new_cfg).items():
+        o = old.get(name)
+        if o is None or mcp_identity(o, check_files=False) != mcp_identity(e, check_files=False):
+            out[name] = e
+    return out
+
+
+def mcp_problem(name: str, entry, check_files: bool | None = None) -> str | None:
+    """Warum dieser MCP-Eintrag im engen Modus nicht erlaubt ist, sonst None."""
+    if not isinstance(entry, dict) or not mcp_enabled(entry) or not entry.get("command"):
+        return None   # aus, kaputt (Hermes überspringt ihn) oder per url (startet lokal nichts)
+    spec = nuorb_mcp_specs().get(str(name))
+    if spec is None:
+        if mcp_allowed(name, entry, check_files):
+            return None
+        return (f"mcp_servers.{name} starts a local command ({entry.get('command')!r}) that is not approved in the "
+                "admin panel (or its files changed since), only NuOrb's own and approved ones are allowed")
+    args = entry.get("args")
+    if entry.get("command") != NUORB_PYTHON or not isinstance(args, list) or [str(a) for a in args] != spec["args"]:
+        return f"mcp_servers.{name} must run {NUORB_PYTHON} {' '.join(spec['args'])}"
+    env = entry.get("env")
+    extra = sorted(str(k) for k in (env if isinstance(env, dict) else {}) if str(k) not in spec["env"])
+    if extra or (env is not None and not isinstance(env, dict)):
+        return f"mcp_servers.{name} has unexpected environment variables ({', '.join(extra) or 'not a mapping'})"
+    if entry.get("cwd"):
+        return f"mcp_servers.{name} must not set cwd"
+    return None
+
+
+def config_exec_problems(cfg: dict, strict: bool) -> list[str]:
+    """Prüfung von config.yaml (reine Daten) auf Ausführung ohne Werkzeugaufruf. strict: enger Modus."""
+    out = []
+    plugins = cfg.get("plugins") if isinstance(cfg.get("plugins"), dict) else {}
+    disabled = plugins.get("disabled")
+    if isinstance(disabled, list) and {str(x) for x in disabled} & GUARD_PLUGIN_NAMES:
+        out.append("plugin nuorb-guard is disabled in plugins.disabled")
+    if not strict:
+        return out
+    out += config_allow_problems(cfg)   # A1 Runde 2: Erlaubnisliste (dieselbe wie beim Zurücksetzen)
+    servers = cfg.get("mcp_servers")
+    for name, entry in (servers.items() if isinstance(servers, dict) else []):
+        if (p := mcp_problem(name, entry)):
+            out.append(p)
+    enabled = plugins.get("enabled")
+    if isinstance(enabled, list) and enabled:
+        out.append(f"plugins.enabled must be empty in narrow mode, found {[str(x) for x in enabled]!r}")
+    skills = cfg.get("skills") if isinstance(cfg.get("skills"), dict) else {}
+    if boolish(skills.get("inline_shell", False), False):
+        out.append("skills.inline_shell must be off in narrow mode (runs !`cmd` from SKILL.md without a tool call)")
+    if boolish(cfg.get("hooks_auto_accept", False), False):
+        out.append("hooks_auto_accept must be off in narrow mode")
+    qc = cfg.get("quick_commands")
+    for name, entry in (qc.items() if isinstance(qc, dict) else []):
+        if isinstance(entry, dict) and entry.get("type") == "exec":
+            out.append(f"quick_commands.{name} runs a shell command, not allowed in narrow mode")
+    sec = cfg.get("security") if isinstance(cfg.get("security"), dict) else {}
+    if boolish(sec.get("allow_lazy_installs", True), True):   # Hermes-Standard: an (H:hermes_cli/config_defaults.py:1741)
+        out.append("security.allow_lazy_installs must be off in narrow mode (installs packages and default plugins "
+                   "without a tool call)")
+    return out
+
+
+# ------------------------------------------------------------------ config.yaml im engen Modus: Erlaubnisliste
+# (A1 Runde 2) Eine Sperrliste übersieht immer etwas (key_cmd in providers, secrets.command, Webhook-Routen, fremder
+# Konfigurationsspeicher …). Im engen Modus bleiben darum nur diese Schlüssel mit diesen Typen; alles andere fällt
+# weg und Hermes nimmt seinen eingebauten Standard. Weggefallenes steht unter nuorb_removed (Hermes liest den
+# Schlüssel nicht), first_run legt zusätzlich die alte Datei in die Quarantäne. Nichts wird gelöscht.
+NONE = type(None)
+_STR, _INT, _BOOL = (str,), (int,), (bool,)
+MCP_COMMON_KEYS = {"enabled": _BOOL, "disabled": _BOOL, "trust": _STR, "timeout": (int, float),
+                   "connect_timeout": (int, float), "tools": "mcp_tools", "supports_parallel_tool_calls": _BOOL}
+MCP_STDIO_KEYS = {"command": _STR, "args": "strlist", "env": "strmap", "cwd": _STR, "transport": _STR}
+MCP_URL_KEYS = {"url": _STR, "headers": "strmap", "transport": _STR, "ssl_verify": _BOOL}
+CONFIG_ALLOW: dict = {
+    "_config_version": _INT,
+    "model": {"default": _STR, "provider": _STR, "base_url": (str, NONE), "context_length": _INT,
+              "ollama_num_ctx": (int, NONE), "max_tokens": (int, NONE)},
+    "providers": "providers",
+    "fallback_providers": "fallback",
+    "agent": {"disabled_toolsets": "strlist", "reasoning_effort": (str, NONE), "max_turns": _INT},
+    "stt": {"enabled": (bool, str), "provider": _STR, "language": _STR,
+            "openai": {"base_url": _STR, "model": _STR, "language": _STR}},
+    "tts": {"provider": _STR, "piper": {"voice": _STR, "length_scale": (int, float)}},
+    "memory": {"memory_enabled": _BOOL, "user_profile_enabled": _BOOL, "memory_char_limit": _INT,
+               "user_char_limit": _INT},
+    "approvals": {"mode": _STR, "timeout": _INT, "cron_mode": _STR, "unattended_mode": _STR,
+                  "single_query_mode": _STR, "deny": ("strlist", NONE)},
+    "updates": {"check": (bool, str)},
+    "telemetry": {"shared_metrics": {"enabled": (bool, str), "send": (bool, str)}},
+    "timezone": _STR,
+    # Was Hermes' Beispielkonfiguration (Seed beim ersten Start, H:docker/stage2-hook.sh:447) anders als den
+    # eingebauten Standard setzt und was die Oberfläche betreffen kann, bleibt (nur einfache Werte, kein Befehl):
+    "group_sessions_per_user": _BOOL,
+    "display": {"streaming": _BOOL, "cleanup_progress": _BOOL, "show_reasoning": _BOOL, "compact": _BOOL,
+                "final_response_markdown": _STR, "personality": _STR},
+    "streaming": {"enabled": _BOOL, "transport": _STR, "edit_interval": (int, float), "buffer_threshold": _INT},
+    # API-Server (Oberfläche, App): NuOrb setzt ihn über .env (API_SERVER_*); diese Schlüssel sind gleichwertig
+    "platforms": {"api_server": {"enabled": _BOOL, "extra": {"port": _INT, "host": _STR, "model_name": _STR}}},
+    "gateway": {"api_server": {"max_concurrent_runs": _INT, "history_tool_output_max_chars": _INT}},
+    "platform_toolsets": "toolsets",
+    "hooks": "hooks",
+    "hooks_auto_accept": "false",
+    "mcp_servers": "mcp",
+    "plugins": {"enabled": "strlist", "disabled": "strlist", "nuorb_disabled_enabled": "strlist"},   # enabled: leer, siehe unten
+    "skills": {"inline_shell": "false", "disabled": "strlist", "creation_nudge_interval": _INT},
+    "security": {"allow_lazy_installs": "false"},
+    "cron": {"allow_agent_scheduling": "false"},
+    # Werkzeugsuche (Brücke tool_call läuft erneut durch alle Hooks, H:model_tools.py:944-967): nur der Schalter
+    "tools": {"tool_search": {"enabled": (bool, str)}},   # hermes config set schreibt "false" als Text
+    "nuorb_removed": "any",
+}
+CONFIG_META_RE = re.compile(r"_[a-z][a-z0-9_]*")   # Buchführung von Hermes (_config_version, _default_plugins_…)
+
+
+def _is_strlist(v) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def _is_strmap(v) -> bool:
+    return isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, (str, int, float, bool)) for k, x in v.items())
+
+
+def _plain(v):
+    try:
+        return json.loads(json.dumps(v, default=str))
+    except (TypeError, ValueError):
+        return str(v)
+
+
+class _Pruner:
+    """Wendet CONFIG_ALLOW auf config.yaml-Daten an (an Ort und Stelle, auch ruamel-Daten). removed: {Pfad: Wert}."""
+
+    def __init__(self):
+        self.removed: dict = {}
+
+    def drop(self, m, k, path: str) -> None:
+        self.removed[path] = _plain(m[k])
+        del m[k]
+
+    def value_ok(self, rule, v) -> bool:
+        if isinstance(rule, tuple):
+            return any(self.value_ok(r, v) for r in rule) if any(isinstance(r, str) for r in rule) else \
+                isinstance(v, rule) and not (bool not in rule and isinstance(v, bool))
+        if rule == "strlist":
+            return _is_strlist(v)
+        if rule == "strmap":
+            return _is_strmap(v)
+        if rule == "emptylist":
+            return isinstance(v, list) and not v
+        if rule == "false":
+            return v is False
+        if rule == "any":
+            return True
+        if rule is NONE:
+            return v is None
+        return False
+
+    def apply(self, m, schema: dict, path: str = "") -> None:
+        for k in list(m.keys()):
+            p = f"{path}{k}"
+            rule = schema.get(k) if isinstance(k, str) else None
+            if rule is None and not path and isinstance(k, str) and CONFIG_META_RE.fullmatch(k) and \
+                    (isinstance(m[k], (str, int, float, bool, NONE)) or _is_strlist(m[k])):
+                continue
+            if rule is None:
+                self.drop(m, k, p)
+            elif isinstance(rule, dict):
+                if isinstance(m[k], dict):
+                    self.apply(m[k], rule, p + ".")
+                else:
+                    self.drop(m, k, p)
+            elif isinstance(rule, str) and hasattr(self, "sec_" + rule):
+                getattr(self, "sec_" + rule)(m, k, p)
+            elif not self.value_ok(rule, m[k]):
+                self.drop(m, k, p)
+
+    def sec_providers(self, m, k, p) -> None:
+        if not isinstance(m[k], dict):
+            return self.drop(m, k, p)
+        for name in list(m[k].keys()):
+            e = m[k][name]
+            if not isinstance(e, dict):
+                self.drop(m[k], name, f"{p}.{name}")
+                continue
+            self.apply(e, {"api": _STR, "name": _STR, "api_key": _STR, "base_url": _STR, "models": "models"},
+                       f"{p}.{name}.")
+
+    def sec_models(self, m, k, p) -> None:
+        if not isinstance(m[k], dict):
+            return self.drop(m, k, p)
+        for name in list(m[k].keys()):
+            if isinstance(m[k][name], dict):
+                self.apply(m[k][name], {"context_length": _INT}, f"{p}.{name}.")
+            elif m[k][name] is not None:
+                self.drop(m[k], name, f"{p}.{name}")
+
+    def sec_fallback(self, m, k, p) -> None:
+        v = m[k]
+        if not isinstance(v, list):
+            return self.drop(m, k, p)
+        for i in range(len(v) - 1, -1, -1):
+            if not isinstance(v[i], dict):
+                self.removed[f"{p}[{i}]"] = _plain(v.pop(i))
+                continue
+            self.apply(v[i], {"provider": _STR, "model": _STR}, f"{p}[{i}].")
+
+    def sec_toolsets(self, m, k, p) -> None:
+        if not isinstance(m[k], dict):
+            return self.drop(m, k, p)
+        for plat in list(m[k].keys()):
+            if not _is_strlist(m[k][plat]):
+                self.drop(m[k], plat, f"{p}.{plat}")
+
+    def sec_hooks(self, m, k, p) -> None:
+        if not isinstance(m[k], dict):
+            return self.drop(m, k, p)
+        own = {"pre_tool_call": f"{POLICY_CMD} pre", "post_tool_call": f"{POLICY_CMD} post"}
+        for ev in list(m[k].keys()):
+            lst = m[k][ev]
+            if ev not in own or not isinstance(lst, list):
+                self.drop(m[k], ev, f"{p}.{ev}")
+                continue
+            for i in range(len(lst) - 1, -1, -1):
+                h = lst[i]
+                if not (isinstance(h, dict) and h.get("command") == own[ev]):
+                    self.removed[f"{p}.{ev}[{i}]"] = _plain(lst.pop(i))
+                    continue
+                self.apply(h, {"matcher": _STR, "command": _STR, "timeout": (int, float), "fail_closed": _BOOL},
+                           f"{p}.{ev}[{i}].")
+
+    def sec_mcp(self, m, k, p) -> None:
+        if not isinstance(m[k], dict):
+            return self.drop(m, k, p)
+        for name in list(m[k].keys()):
+            e = m[k][name]
+            if not isinstance(e, dict):
+                self.drop(m[k], name, f"{p}.{name}")
+                continue
+            keys = {**MCP_COMMON_KEYS, **(MCP_STDIO_KEYS if e.get("command") else MCP_URL_KEYS)}
+            self.apply(e, keys, f"{p}.{name}.")
+
+    def sec_mcp_tools(self, m, k, p) -> None:
+        if not isinstance(m[k], dict):
+            return self.drop(m, k, p)
+        self.apply(m[k], {"resources": _BOOL, "prompts": _BOOL, "include": "strlist", "exclude": "strlist"}, p + ".")
+
+
+def prune_config(data) -> dict:
+    """CONFIG_ALLOW anwenden (enger Modus). Gibt {Pfad: entfernter Wert} zurück; data wird verändert."""
+    pr = _Pruner()
+    if isinstance(data, dict):
+        pr.apply(data, CONFIG_ALLOW)
+    return pr.removed
+
+
+def config_allow_problems(cfg: dict) -> list[str]:
+    """Für den Guard: was prune_config an dieser config.yaml ändern würde (Abweichung = nicht starten)."""
+    import copy
+    removed = prune_config(copy.deepcopy(cfg))
+    return [f"config.yaml: {p} is not on NuOrb's list for narrow mode" for p in list(removed)[:30]]
+
+
+def apply_exec_limits(data, mode: str, notes: list | None = None) -> bool:
+    """Sollzustand für Ausführung ohne Werkzeugaufruf in config.yaml (ruamel-Daten). True bei Änderung.
+    notes: Liste für Meldungen (was abgeschaltet wurde). Gelöscht wird nichts."""
+    notes = notes if notes is not None else []
+    changed = False
+    plugins = data.get("plugins")
+    if isinstance(plugins, dict) and isinstance(plugins.get("disabled"), list):
+        keep = [x for x in plugins["disabled"] if str(x) not in GUARD_PLUGIN_NAMES]
+        if len(keep) != len(plugins["disabled"]):
+            plugins["disabled"] = keep
+            notes.append("plugin nuorb-guard removed from plugins.disabled")
+            changed = True
+    if mode == "extended":
+        return changed
+    removed = prune_config(data)   # A1 Runde 2: Erlaubnisliste zuerst, danach der Sollzustand unten
+    if removed:
+        stash = data.get("nuorb_removed")
+        if not isinstance(stash, dict):
+            data["nuorb_removed"] = stash = {}
+        for p, v in removed.items():
+            key, n = p, 1
+            while key in stash:
+                n += 1
+                key = f"{p}#{n}"
+            stash[key] = v
+        notes.append(f"config.yaml: {len(removed)} entries not on NuOrb's list for narrow mode moved to nuorb_removed "
+                     f"({', '.join(list(removed)[:12])}{' …' if len(removed) > 12 else ''})")
+        changed = True
+    servers = data.get("mcp_servers")
+    specs = nuorb_mcp_specs()
+    for name in (list(servers.keys()) if isinstance(servers, dict) else []):
+        entry = servers[name]
+        if not mcp_problem(name, entry):
+            continue
+        spec = specs.get(str(name))
+        if spec is not None:
+            entry["command"] = NUORB_PYTHON   # NuOrbs Server: Befehl wie von first_run, Zusätze weg, Schalter bleibt
+            entry["args"] = list(spec["args"])
+            env = entry.get("env")
+            if isinstance(env, dict):
+                for k in [k for k in env if str(k) not in spec["env"]]:
+                    del env[k]
+            elif env is not None:
+                del entry["env"]
+            entry.pop("cwd", None)
+            notes.append(f"mcp_servers.{name}: command reset to NuOrb's, unexpected environment or cwd removed")
+        else:
+            entry["enabled"] = False
+            entry.pop("disabled", None)
+            notes.append(f"mcp_servers.{name} switched off (local command not from NuOrb, narrow tools)")
+        changed = True
+    if not isinstance(plugins, dict):
+        data["plugins"] = plugins = {}
+    enabled = plugins.get("enabled")
+    if not (isinstance(enabled, list) and not enabled):
+        if isinstance(enabled, list) and enabled:
+            old = [str(x) for x in plugins.get("nuorb_disabled_enabled") or [] if isinstance(x, str)]
+            plugins["nuorb_disabled_enabled"] = old + [str(x) for x in enabled if str(x) not in old]
+            notes.append(f"plugins.enabled emptied (was {', '.join(str(x) for x in enabled)}; kept in "
+                         "plugins.nuorb_disabled_enabled)")
+        plugins["enabled"] = []   # ausdrücklich leer: fehlt der Schlüssel, nimmt Hermes installierte Plugins auf
+        changed = True
+    skills = data.get("skills")
+    if not isinstance(skills, dict):
+        data["skills"] = skills = {}
+    if skills.get("inline_shell") is not False:
+        if boolish(skills.get("inline_shell", False), False):
+            notes.append("skills.inline_shell switched off")
+        skills["inline_shell"] = False
+        changed = True
+    sec = data.get("security")
+    if not isinstance(sec, dict):
+        data["security"] = sec = {}
+    if sec.get("allow_lazy_installs") is not False:
+        if boolish(sec.get("allow_lazy_installs", True), True) and "allow_lazy_installs" in sec:
+            notes.append("security.allow_lazy_installs switched off")
+        sec["allow_lazy_installs"] = False   # auch keine Standard-Plugins (H:hermes_cli/default_plugins.py:14)
+        changed = True
+    if data.get("hooks_auto_accept") is not False:
+        if boolish(data.get("hooks_auto_accept", False), False):
+            notes.append("hooks_auto_accept switched off")
+        data["hooks_auto_accept"] = False
+        changed = True
+    qc = data.get("quick_commands")
+    for name in (list(qc.keys()) if isinstance(qc, dict) else []):
+        if isinstance(qc[name], dict) and qc[name].get("type") == "exec":
+            qc[name]["type"] = "nuorb_disabled_exec"   # Hermes überspringt unbekannte Typen, der Befehl bleibt stehen
+            notes.append(f"quick_commands.{name} (exec) switched off")
+            changed = True
+    return changed
+
+
+def apply_tools_policy(data, mode: str, notes: list | None = None) -> bool:
+    """Werkzeug-Listen, Werkzeuggrenzen, Ausführung ohne Werkzeugaufruf (A1) und Policy-Hooks in die Hermes-
+    Konfiguration (ruamel-Daten aus load_config_rt) schreiben, dazu den Modus für den Policy-Dienst. Eigene Hooks des
+    Nutzers bleiben in config.yaml stehen (im engen Modus ohne Zustimmung, siehe allow_policy_hooks).
+    Gibt True zurück, wenn sich die Konfiguration geändert hat."""
+    changed = apply_tool_limits(data, mode)
+    changed = apply_exec_limits(data, mode, notes) or changed
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         data["hooks"] = hooks = {}
     for event, arg, matcher, extra in (("pre_tool_call", "pre", POLICY_PRE, {"fail_closed": True}),
                                        ("post_tool_call", "post", POLICY_POST, {})):
-        want = {"matcher": matcher, "command": f"{POLICY_CMD} {arg}", "timeout": 10, **extra}
+        want = {"matcher": matcher, "command": f"{POLICY_CMD} {arg}", "timeout": POLICY_TIMEOUT, **extra}
         cur = [h for h in (hooks.get(event) or []) if isinstance(h, dict)]
         others = [h for h in cur if "nuorb_policy.py" not in str(h.get("command", ""))]
         mine = [h for h in cur if "nuorb_policy.py" in str(h.get("command", ""))]
         if [dict(h) for h in mine] != [want]:
             hooks[event] = [want] + others
             changed = True
+    write_policy_mode(mode)
     return changed
 
 
-def allow_policy_hooks(hermes_home: Path = DATA) -> None:
-    """Die beiden NuOrb-Hooks in Hermes' Hook-Allowlist eintragen (statt hooks_auto_accept für alle Hooks)."""
+def own_hook_approval(e) -> bool:
+    """Ist dieser Eintrag der Hook-Allowlist einer der beiden NuOrb-Hooks?"""
+    return isinstance(e, dict) and (e.get("event"), e.get("command")) in (
+        ("pre_tool_call", f"{POLICY_CMD} pre"), ("post_tool_call", f"{POLICY_CMD} post"))
+
+
+def allow_policy_hooks(hermes_home: Path = DATA, write=None, mode: str | None = None) -> list[str]:
+    """Die beiden NuOrb-Hooks in Hermes' Hook-Allowlist eintragen (statt hooks_auto_accept für alle Hooks).
+    Im engen Modus (mode, ohne Angabe effective_mode()) verlieren alle anderen Shell-Hooks ihre Zustimmung (A1): sie
+    bleiben in config.yaml stehen, Hermes führt sie ohne Zustimmung aber nicht aus (H:agent/shell_hooks.py:189-216).
+    write(path, text): im Panel adm.atomic_write mit hermes_home=adm.HERMES_HOME (ab v0.7.8 über den Hermes-
+    Dateidienst, das Panel selbst darf /opt/data nicht schreiben). Ohne: direkt (first_run, Hermes-Teil als hermes).
+    Gibt Meldungen zu entfernten fremden Einträgen zurück."""
+    mode = mode or effective_mode()
     f = hermes_home / "shell-hooks-allowlist.json"
     try:
         d = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         d = {}
+    if not isinstance(d, dict):
+        d = {}
     approvals = [e for e in (d.get("approvals") or []) if isinstance(e, dict)]
+    foreign = [e for e in approvals if not own_hook_approval(e) and "nuorb_policy.py" not in str(e.get("command", ""))] \
+        if mode != "extended" else []
     want = [("pre_tool_call", f"{POLICY_CMD} pre"), ("post_tool_call", f"{POLICY_CMD} post")]
-    if all(any(e.get("event") == ev and e.get("command") == cmd for e in approvals) for ev, cmd in want):
-        return
-    approvals = [e for e in approvals if "nuorb_policy.py" not in str(e.get("command", ""))]
+    if not foreign and all(any(e.get("event") == ev and e.get("command") == cmd for e in approvals) for ev, cmd in want):
+        return []
+    approvals = [e for e in approvals if "nuorb_policy.py" not in str(e.get("command", "")) and e not in foreign]
     approvals += [{"event": ev, "command": cmd, "approved_at": now_iso(), "script_mtime_at_approval": None} for ev, cmd in want]
     d["approvals"] = approvals
-    _write_json(f, d)
+    if write is not None:
+        write(f, json.dumps(d, indent=1, ensure_ascii=False))
+    else:
+        _write_json(f, d)
+    return [f"shell hook approval removed (narrow tools): {e.get('event')} {str(e.get('command'))[:200]}" for e in foreign]
+
+
+def policy_mode(path: Path | None = None) -> str:
+    """Werkzeugmodus, wie der Policy-Dienst ihn liest (mode.json, gehört nuorb): maßgeblich für den Guard und den
+    Hermes-Teil von first_run. Fehlt die Datei, ist sie kaputt oder für hermes schreibbar: narrow."""
+    try:
+        import nuorb_policyd   # liegt daneben (im Image nur root schreibbar)
+        return nuorb_policyd.read_mode(path or POLICY_MODE)
+    except Exception:   # noqa: BLE001 (kein Modus lesbar: eng)
+        return "narrow"
+
+
+def effective_mode() -> str:
+    """extended nur, wenn tools.json (Panel) und mode.json (Policy-Dienst) beide extended sagen, sonst narrow."""
+    return "extended" if tools_state()["mode"] == "extended" and policy_mode() == "extended" else "narrow"
+
+
+def _top_dirs(root: Path) -> list[Path]:
+    """Einträge direkt unter root, die Hermes als Ordner behandeln würde (auch Symlinks auf Ordner)."""
+    try:
+        return sorted(c for c in root.iterdir() if c.is_dir())
+    except OSError:
+        return []
+
+
+def _has_content(d: Path, depth: int = 3) -> bool:
+    """Liegt in d (bis depth Ebenen tief) irgendeine Datei? Ein leerer Ordner lädt nichts."""
+    try:
+        for c in d.iterdir():
+            if not c.is_dir() or (depth > 1 and _has_content(c, depth - 1)):
+                return True
+    except OSError:
+        return True   # nicht lesbar: lieber melden
+    return False
+
+
+def _manifest_name(d: Path) -> str:
+    for n in ("plugin.yaml", "plugin.yml", "plugin.json"):
+        f = d / n
+        try:
+            text = f.read_text(encoding="utf-8-sig")[:65536]
+        except OSError:
+            continue
+        try:
+            if n.endswith(".json"):
+                v = json.loads(text)
+            else:
+                import yaml  # type: ignore[import-untyped]
+                v = yaml.safe_load(text)
+        except Exception:   # noqa: BLE001 (kaputtes Manifest: Ordnername zählt)
+            return ""
+        return str(v.get("name") or "") if isinstance(v, dict) else ""
+    return ""
+
+
+def shadow_plugin_dirs(data_dir: Path = DATA) -> list[Path]:
+    """Ordner unter /opt/data/plugins (flach oder eine Kategorie tief), die die Wache nuorb_guard überschatten
+    könnten: Ordnername oder Manifest-Name nuorb_guard/nuorb-guard (H:hermes_cli/plugins_discovery.py:222-246)."""
+    root = data_dir / "plugins"
+    found = []
+    for c in _top_dirs(root):
+        if c.name in GUARD_PLUGIN_NAMES or _manifest_name(c) in GUARD_PLUGIN_NAMES:
+            found.append(c)
+            continue
+        found += [s for s in _top_dirs(c) if s.name in GUARD_PLUGIN_NAMES or _manifest_name(s) in GUARD_PLUGIN_NAMES]
+    return found
+
+
+def user_plugin_dirs(data_dir: Path = DATA) -> list[Path]:
+    """Alle nicht leeren Ordner unter /opt/data/plugins (im engen Modus gibt es dort keine). Ist plugins selbst ein
+    Symlink, zählt der Symlink."""
+    root = data_dir / "plugins"
+    if root.is_symlink():
+        return [root]
+    return [c for c in _top_dirs(root) if c.is_symlink() or _has_content(c)]
+
+
+def gateway_hook_dirs(data_dir: Path = DATA) -> list[Path]:
+    """Gateway-Hooks (/opt/data/hooks/<name>/HOOK.yaml + handler.py, H:gateway/hooks.py:40-62)."""
+    root = data_dir / "hooks"
+    if root.is_symlink():
+        return [root]
+    return [c for c in _top_dirs(root) if c.is_symlink() or (c / "handler.py").exists() or (c / "HOOK.yaml").exists()]
+
+
+SSH_EXEC = ("proxycommand", "localcommand", "knownhostscommand", "pkcs11provider", "securitykeyprovider")
+
+
+def ssh_exec_files(data_dir: Path = DATA, files: list | None = None) -> list[tuple[Path, str]]:
+    """ssh-Konfiguration von hermes (Heimordner /opt/data, ~/.ssh/config und deren Include-Dateien), die beim Aufruf
+    von ssh Code ausführt: ProxyCommand, LocalCommand/PermitLocalCommand, KnownHostsCommand, Match exec,
+    PKCS11Provider/SecurityKeyProvider (laden Bibliotheken). [(Datei, Grund)]."""
+    import glob as _glob
+    files = files if files is not None else [data_dir / ".ssh" / "config"]
+    out: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+    todo = [(f, 0) for f in files]
+    while todo:
+        f, d = todo.pop(0)
+        if str(f) in seen or d > 5:
+            continue
+        seen.add(str(f))
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")[:1 << 20]
+        except OSError:
+            continue
+        for line in text.splitlines():
+            s = line.split("#", 1)[0].strip()
+            if not s:
+                continue
+            m = re.match(r"([A-Za-z0-9]+)\s*(?:=\s*|\s+)(.*)$", s)
+            if not m:
+                continue
+            key, val = m.group(1).lower(), m.group(2).strip()
+            if key in SSH_EXEC and val.strip("\"'").lower() != "none":
+                out.append((f, f"{m.group(1)} {val[:80]}"))
+            elif key == "permitlocalcommand" and val.lower() == "yes":
+                out.append((f, "PermitLocalCommand yes"))
+            elif key == "match" and re.search(r"(^|\s)!?exec(\s|$)", val, re.I):
+                out.append((f, "Match exec"))
+            elif key == "include":
+                for pat in val.split():
+                    pat = pat.strip("\"'")
+                    pat = str(data_dir / pat[2:]) if pat.startswith("~/") else pat
+                    pat = pat if pat.startswith("/") else str(data_dir / ".ssh" / pat)
+                    todo += [(Path(p), d + 1) for p in sorted(_glob.glob(pat))[:50]]
+    return out
+
+
+def webhook_script_routes(data_dir: Path = DATA) -> list[str]:
+    """Routen in /opt/data/webhook_subscriptions.json mit script (laufen je eingehendem Webhook ohne Werkzeugaufruf,
+    H:gateway/platforms/webhook.py:454,720, H:gateway/platforms/webhook_filters.py:40-57). Unlesbar: ["?"]."""
+    f = data_dir / "webhook_subscriptions.json"
+    try:
+        d = json.loads(f.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return ["? (file not readable)"]
+    routes = d.get("routes") if isinstance(d, dict) and isinstance(d.get("routes"), dict) else d
+    return [str(k) for k, v in (routes.items() if isinstance(routes, dict) else [])
+            if isinstance(v, dict) and v.get("script")]
+
+
+def _reset_webhook_subscriptions(data_dir: Path, notes: list) -> None:
+    if webhook_script_routes(data_dir):
+        _quarantine([data_dir / "webhook_subscriptions.json"], data_dir, "webhook", notes)
+
+
+# .env und .op.env (A1 Runde 2): Hermes liest beide mit python-dotenv (H:hermes_cli/env_loader.py:516-556,897-899).
+# Dessen Grammatik ist großzügig (export mit Tab, Namen in Anführungszeichen, Mehrzeiler). Darum gilt im engen Modus
+# eine ERLAUBNISLISTE und eine strenge Zeilenform: jede Zeile ist leer, ein Kommentar oder genau NAME=Wert mit einem
+# erlaubten NAME, ohne export, ohne Anführungszeichen um den Namen, ein Wert in Anführungszeichen endet in derselben
+# Zeile. Alles andere wird auskommentiert (Reset) bzw. blockiert (Guard). Im erweiterten Modus: jede Zeile, die
+# (großzügig gelesen) einen der immer verbotenen Namen setzt.
+ENV_FILES = (".env", ".op.env")
+ENV_ALLOW = frozenset({"API_SERVER_ENABLED", "API_SERVER_HOST", "API_SERVER_PORT", "API_SERVER_KEY", "TZ", "LANG"})
+# Zugangsdaten von Anbietern (ANTHROPIC_API_KEY, OPENROUTER_API_KEY, …): nur Werte, nie ausgeführt. Nie mit HERMES_.
+ENV_ALLOW_RE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:API_KEY|API_TOKEN|ACCESS_TOKEN|AUTH_TOKEN|TOKEN|SECRET|"
+                          r"SECRET_KEY|PASSWORD|BASE_URL)")
+ENV_LINE_RE = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)")
+
+
+def env_name_allowed(name: str) -> bool:
+    """Darf dieser Name im engen Modus in .env/.op.env stehen?"""
+    if env_forbidden(name, True) or name.upper().startswith("HERMES_"):
+        return False
+    return name in ENV_ALLOW or bool(ENV_ALLOW_RE.fullmatch(name))
+
+
+def _env_value_ok(value: str) -> bool:
+    """Wert in einer Zeile: ohne Anführungszeichen, oder in '…'/"…", die in dieser Zeile schließen (danach nur ein
+    Kommentar). Sonst könnte python-dotenv über mehrere Zeilen lesen."""
+    v = value.strip()
+    if not v or v[0] not in "'\"":
+        return True
+    q, i = v[0], 1
+    while i < len(v):
+        if v[i] == "\\" and q == '"':
+            i += 2
+            continue
+        if v[i] == q:
+            rest = v[i + 1:].strip()
+            return not rest or rest.startswith("#")
+        i += 1
+    return False
+
+
+def env_line_name(line: str) -> str | None:
+    """Name, den python-dotenv in dieser Zeile sehen KÖNNTE (großzügig: export mit Leerraum, Anführungszeichen)."""
+    s = line.strip()
+    if not s or s.startswith("#") or "=" not in s:
+        return None
+    m = re.match(r"export[ \t]+(.*)", s)
+    s = m.group(1) if m else s
+    name = s.split("=", 1)[0].strip().strip("'\"").strip()
+    return name or None
+
+
+def env_text(raw: bytes) -> tuple[str, str | None]:
+    """Inhalt einer .env so, dass jeder Name sichtbar ist, den Hermes laden könnte (Abschlussreview F2): Hermes liest
+    utf-8-sig und UTF-16 mit BOM (H:hermes_cli/env_loader.py:516-556,719). UTF-8-BOM wird entfernt (harmlos), UTF-16/32,
+    NUL-Bytes und ungültiges UTF-8 sind in jedem Modus ein Problem (zweiter Wert); der Text kommt dann dekodiert und
+    ohne NUL zurück, damit auch darin jeder Name geprüft wird."""
+    problem = None
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        text, problem = raw.decode("utf-32", errors="replace"), "UTF-32"
+    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text, problem = raw.decode("utf-16", errors="replace"), "UTF-16"
+    else:
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raw = raw[3:]
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text, problem = raw.decode("utf-8", errors="replace"), "not valid UTF-8"
+    if "\x00" in text:
+        text, problem = text.replace("\x00", ""), problem or "NUL bytes"
+    return text.lstrip("\ufeff"), problem
+
+
+def _env_read(path: Path) -> tuple[str, str | None, bytes] | None:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    text, problem = env_text(raw)
+    return text, problem, raw
+
+
+def env_violations(path: Path, strict: bool) -> list[tuple[int, str]]:
+    """[(Zeile 0-basiert, Grund)] für .env/.op.env. strict: enger Modus (Erlaubnisliste und strenge Form).
+    Zeile -1: die Datei als Ganzes (UTF-16/32, NUL-Bytes, kein UTF-8), in jedem Modus."""
+    got = _env_read(path)
+    if got is None:
+        return []
+    text, problem, _ = got
+    out: list[tuple[int, str]] = [(-1, f"is not plain UTF-8 text ({problem})")] if problem else []
+    for i, line in enumerate(text.splitlines()):   # splitlines trennt an mehr Zeichen als Hermes: strenger
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        name = env_line_name(line)
+        if name and env_forbidden(name, strict):
+            out.append((i, f"sets {name}"))
+            continue
+        if not strict:
+            continue
+        m = ENV_LINE_RE.fullmatch(line.rstrip("\r\n"))
+        if not m:
+            out.append((i, f"line {i + 1} is not NAME=value ({(name or s)[:40]!r})"))
+        elif not env_name_allowed(m.group(1)):
+            out.append((i, f"sets {m.group(1)} (not on NuOrb's list)"))
+        elif not _env_value_ok(m.group(2)):
+            out.append((i, f"{m.group(1)}: quoted value does not end in the same line"))
+    return out
+
+
+def env_file_keys(path: Path) -> dict[str, int]:
+    """Namen in einer .env (großzügig gelesen, siehe env_line_name) mit Zeilennummer (0-basiert)."""
+    got = _env_read(path)
+    if got is None:
+        return {}
+    lines = got[0].splitlines()
+    out: dict[str, int] = {}
+    for i, line in enumerate(lines):
+        if (n := env_line_name(line)):
+            out.setdefault(n, i)
+    return out
+
+
+def env_forbidden(name: str, strict: bool) -> bool:
+    n = name.upper()
+    return n in ENV_NEVER or n.startswith(ENV_NEVER_PREFIX) or (strict and n in ENV_NARROW)
+
+
+def _reset_env_file(path: Path, strict: bool, notes: list) -> None:
+    """Zeilen aus env_violations auskommentieren (atomar, Modus bleibt). Nichts wird gelöscht. Ist die Datei als
+    Ganzes kein reines UTF-8 (F2), kommt sie unverändert als Kopie in die Quarantäne und wird bereinigt (dekodiert,
+    ohne NUL, als UTF-8) mit auskommentierten Zeilen neu geschrieben."""
+    bad = env_violations(path, strict)
+    if not bad:
+        return
+    try:
+        got = _env_read(path)
+        if got is None:
+            return
+        text, problem, raw = got
+        if problem:
+            quarantine_copy(path.parent, path.name, raw, notes)
+        lines = text.splitlines(True)
+        for i, _ in bad:
+            if i >= 0:
+                lines[i] = "# disabled by NuOrb (not allowed): " + lines[i]
+        out = "".join(lines)
+        if out and not out.endswith(("\n", "\r")):
+            out += "\n"
+        mode_bits = os.stat(path).st_mode & 0o777
+        tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                fh.write(out)
+            os.chmod(tmp, mode_bits)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+        notes.append(f"{path.name}: commented out: " + "; ".join(r for _, r in bad[:20]))
+    except OSError as exc:
+        notes.append(f"{path.name} not fixed ({exc.__class__.__name__})")
+
+
+def cron_jobs(data_dir: Path = DATA):
+    """(Rohdaten, Jobliste) aus cron/jobs.json; ([], []) ohne Datei. Fehler: OSError/ValueError."""
+    raw = json.loads((data_dir / "cron" / "jobs.json").read_text(encoding="utf-8"))
+    jobs = raw.get("jobs") if isinstance(raw, dict) else raw
+    return raw, [j for j in jobs if isinstance(j, dict)] if isinstance(jobs, list) else []
+
+
+def cron_job_risk(j: dict) -> list[str]:
+    """Felder eines Cron-Jobs, mit denen er Code ohne Modell und ohne Hooks ausführt."""
+    risky = [k for k in RISKY_CRON_FIELDS if isinstance(j.get(k), str) and j[k].strip()]
+    if j.get("no_agent"):
+        risky.append("no_agent")
+    return risky
+
+
+def _quarantine_dir(data_dir: Path) -> tuple[Path, str, int]:
+    """Neuer Ordner /opt/data/nuorb-quarantine/<Zeit>-<Zufall> (ohne Symlinks zu folgen): (Basis, Name, Deskriptor)."""
+    base = data_dir / QUARANTINE_DIR
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(base, 0o700)
+    try:
+        bfd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:   # Symlink oder keine Ordner: eigener neuer Name daneben
+        base = data_dir / f"{QUARANTINE_DIR}-{secrets.token_hex(4)}"
+        os.mkdir(base, 0o700)
+        bfd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        sub = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+        os.mkdir(sub, 0o700, dir_fd=bfd)
+        return base, sub, os.open(sub, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=bfd)
+    finally:
+        os.close(bfd)
+
+
+def quarantine_copy(data_dir: Path, name: str, data: bytes, notes: list) -> None:
+    """Kopie (z. B. der alten config.yaml) in einen neuen Quarantäne-Ordner, 0600, ohne Symlinks zu folgen."""
+    try:
+        base, sub, qfd = _quarantine_dir(data_dir)
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=qfd)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        finally:
+            os.close(qfd)
+        notes.append(f"copy of the old {name} kept in {base / sub / name}")
+    except OSError as exc:
+        notes.append(f"copy of {name} not kept ({exc.__class__.__name__})")
+
+
+def _quarantine(paths: list[Path], data_dir: Path, kind: str, notes: list) -> None:
+    """Ordner (oder Symlinks) nach /opt/data/nuorb-quarantine/<Zeit>-<Zufall>/<kind>-<name> verschieben, ohne
+    Symlinks im Ziel zu folgen. Nichts wird gelöscht."""
+    if not paths:
+        return
+    base, sub, qfd = _quarantine_dir(data_dir)
+    try:
+        for p in paths:
+            try:
+                pfd = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError as exc:
+                notes.append(f"{p} not moved ({exc.__class__.__name__})")
+                continue
+            try:
+                dst, n = f"{kind}-{p.name}", 1
+                while True:   # nie ein schon verschobenes Element überschreiben (rename ersetzt Dateien still)
+                    try:
+                        os.stat(dst, dir_fd=qfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        break
+                    n += 1
+                    dst = f"{kind}-{p.name}.{n}"
+                os.rename(p.name, dst, src_dir_fd=pfd, dst_dir_fd=qfd)
+                notes.append(f"{p} moved to {base / sub / dst} (not allowed here, nothing deleted)")
+            except OSError as exc:
+                notes.append(f"{p} not moved ({exc.__class__.__name__})")
+            finally:
+                os.close(pfd)
+    finally:
+        os.close(qfd)
+
+
+def _quarantine_hermes_paths(data_dir: Path, strict: bool) -> list[str]:
+    """nuorb_fsops.quarantine_hermes_paths (fd-basiert, liegt daneben im Image). Fehler stehen in den Meldungen."""
+    try:
+        import nuorb_fsops
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import nuorb_fsops
+    try:
+        return nuorb_fsops.quarantine_hermes_paths(str(data_dir), strict)
+    except OSError as exc:
+        return [f"profiles/scripts not checked ({exc.__class__.__name__})"]
+
+
+def reset_exec_files(data_dir: Path = DATA, mode: str = "narrow") -> list[str]:
+    """Sollzustand der Dateien unter /opt/data für Ausführung ohne Werkzeugaufruf (A1), als hermes (Hermes-Teil von
+    first_run, vor dem Gateway). Jeder Modus: Schatten-Plugins der Wache in Quarantäne, in .env HERMES_YOLO_MODE,
+    HERMES_SAFE_MODE und LD_* auskommentiert. Enger Modus zusätzlich: alle Plugin-Ordner und Gateway-Hooks in
+    Quarantäne, Cron-Jobs mit Skript entschärft und pausiert, HERMES_ACCEPT_HOOKS und HERMES_ENABLE_PROJECT_PLUGINS
+    in .env auskommentiert. Gibt Meldungen zurück; Fehler einzelner Schritte stehen dort, nichts bricht ab."""
+    notes: list[str] = []
+    strict = mode != "extended"
+    notes += _quarantine_hermes_paths(data_dir, strict)   # A1-1/A1-8: Profile, active_profile; eng: scripts/, .local/bin
+    _quarantine(user_plugin_dirs(data_dir) if strict else shadow_plugin_dirs(data_dir), data_dir, "plugins", notes)
+    if strict:
+        _quarantine(gateway_hook_dirs(data_dir), data_dir, "hooks", notes)
+        root = os.path.abspath(data_dir) + "/"
+        found = {f for f, _ in ssh_exec_files(data_dir)}
+        ssh = sorted({f for f in found if os.path.abspath(f).startswith(root)})
+        if len(ssh) < len(found) and (data_dir / ".ssh" / "config") not in ssh:
+            ssh.append(data_dir / ".ssh" / "config")   # Include ausserhalb: die einbindende Datei aus dem Weg
+        _quarantine(ssh, data_dir, "ssh", notes)   # ssh-Dateien ausserhalb von /opt/data kann hermes nicht schreiben
+    for name in ENV_FILES:   # A1 Runde 2: Erlaubnisliste und strenge Zeilenform (env_violations)
+        _reset_env_file(data_dir / name, strict, notes)
+    if strict:
+        _reset_webhook_subscriptions(data_dir, notes)
+    if strict:
+        try:
+            raw, jobs = cron_jobs(data_dir)
+        except FileNotFoundError:
+            jobs = []
+        except (OSError, ValueError) as exc:
+            notes.append(f"cron/jobs.json not readable ({exc.__class__.__name__})")
+            jobs = []
+        fixed = []
+        for j in jobs:
+            risky = cron_job_risk(j)
+            if not risky:
+                continue
+            for k in risky:
+                j[f"nuorb_disabled_{k}"] = j.pop(k)
+            j.update(enabled=False, state="paused", paused_at=now_iso(), paused_reason="NuOrb narrow tools: script removed")
+            fixed.append(f"{j.get('id') or j.get('name') or '?'} ({', '.join(risky)})")
+        if fixed:
+            try:
+                _write_json(data_dir / "cron" / "jobs.json", raw)
+                notes.append(f"cron jobs paused, script fields renamed to nuorb_disabled_*: {', '.join(fixed)}")
+            except OSError as exc:
+                notes.append(f"cron/jobs.json not fixed ({exc.__class__.__name__})")
+    return notes
+
 
 PRODUCT = "nuorb"
 API_VERSION = 1
@@ -310,11 +1480,56 @@ def voice_name() -> str:
     return voice_replacement(v) or v
 
 
-MODELS_STATUS = J / "models-status.json"
+MODELS_STATUS = HERMES_AREA / "models-status.json"   # schreibt die Spracherkennung (hermes), Panel und Einrichtung lesen
+
+
+def read_untrusted_file(p, max_bytes: int = 1 << 20) -> bytes | None:
+    """Datei im Bereich von hermes lesen (hermes kann Symlinks und FIFOs unterschieben): O_NOFOLLOW|O_NONBLOCK,
+    fstat, nur reguläre Dateien, Größenlimit. None bei fehlend, Symlink, Sonderdatei oder zu groß."""
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        import stat as _st
+        st = os.fstat(fd)
+        if not _st.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        data = os.read(fd, max_bytes + 1)
+        return data if len(data) <= max_bytes else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def safe_tail(path, lines: int) -> list[str]:
+    """Letzte Zeilen einer Protokolldatei im Bereich von hermes, gleiche Regeln wie read_untrusted_file."""
+    import stat as _st
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return []
+    try:
+        st = os.fstat(fd)
+        if not _st.S_ISREG(st.st_mode):
+            return []
+        chunk = min(st.st_size, max(65536, lines * 400), 8 << 20)
+        data = os.pread(fd, chunk, st.st_size - chunk).decode("utf-8", "replace")
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+    return data.splitlines()[-lines:]
 
 
 def models_status() -> dict:
-    return _read_json(MODELS_STATUS, {})
+    raw = read_untrusted_file(MODELS_STATUS)
+    try:
+        d = json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, UnicodeError):
+        return {}
+    return d if isinstance(d, dict) else {}
 
 
 def set_models_status(**kw) -> None:
@@ -373,7 +1588,7 @@ def json_lock(p: Path):
     """Sperre über Prozessgrenzen (Oberfläche und Verwaltung schreiben dieselben Dateien): Lesen, Ändern und Schreiben
     von devices.json und pairing.json als ein Schritt. Sperrdatei <datei>.lock daneben, 0600."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(p.with_name(p.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(p.with_name(p.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -389,12 +1604,17 @@ def _read_json(p: Path, default):
 
 
 def _write_json(p: Path, data) -> None:
+    """Atomar: Zwischendatei mit Zufallsnamen (O_EXCL, kein Symlink), fsync, Rechte vor dem Umbenennen."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.{secrets.token_hex(4)}")
+    tmp = p.with_name(f".{p.name}.{secrets.token_hex(8)}")
     try:
-        tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=1, ensure_ascii=False))
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
-        fix_owner(tmp, p)   # Besitz vor dem Umbenennen (siehe fix_owner)
+        fix_owner(tmp, p)   # Rechte vor dem Umbenennen (siehe fix_owner)
         os.replace(tmp, p)
     except BaseException:
         with contextlib.suppress(OSError):

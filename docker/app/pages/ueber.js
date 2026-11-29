@@ -71,10 +71,11 @@
                                : "Updates from the panel: not set up. For a new version the panel shows the command to copy.";
       else if (hs && hs.release && hs.verified) {
         const how = hs.verified === "checksum+attestation" ? (de ? "Prüfsumme und Herkunft geprüft" : "checksum and origin verified")
-                                                            : (de ? "Prüfsumme geprüft" : "checksum verified");
+                                                            : (de ? "Prüfsumme geprüft, Herkunft nur gelistet, nicht kryptografisch (NUORB_REQUIRE_ATTESTATION=0)"
+                                                                  : "checksum verified, origin only listed, not cryptographically (NUORB_REQUIRE_ATTESTATION=0)");
         line = (de ? `Letztes Update aus dem Panel (${hs.release}): ` : `Last update from the panel (${hs.release}): `) + how + ".";
-      } else line = de ? "Updates aus dem Panel: eingerichtet. Jede Version wird gegen ihre Prüfsumme geprüft, die Herkunft zusätzlich, wenn auf dem Rechner die GitHub-CLI angemeldet ist."
-                       : "Updates from the panel: set up. Every version is checked against its checksum, its origin as well when the GitHub CLI is logged in on the machine.";
+      } else line = de ? "Updates aus dem Panel: eingerichtet. Jede Version wird vor dem Einspielen gegen ihre Prüfsumme und ihre Herkunft geprüft (GitHub-CLI auf dem Rechner, ohne Anmeldung)."
+                       : "Updates from the panel: set up. Every version is checked against its checksum and its origin before it is installed (GitHub CLI on the machine, no login).";
       $("updHelper").textContent = line;
       box.addEventListener("change", async () => {
         try { await I.api("/api/update", { auto: box.checked }); $("updMsg").textContent = I.lang === "de" ? "Gespeichert." : "Saved."; }

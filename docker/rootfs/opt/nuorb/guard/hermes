@@ -1,12 +1,29 @@
 #!/bin/sh
-# NuOrb-Server: steht vor /opt/hermes/bin im PATH des Containers. Nur wenn Hermes' Überwachung das Gateway startet
-# (HERMES_S6_SUPERVISED_CHILD=1, „gateway run“), prüft hermes_guard.py vorher config.yaml und die Policy-Hooks.
+# NuOrb-Server: steht vor /opt/hermes/bin im PATH des Containers. Startet ein Aufruf das Gateway (siehe unten),
+# prüft hermes_guard.py vorher config.yaml, die Policy-Hooks und den Aufruf selbst.
 # Fehlt etwas, startet das Gateway nicht (kein Betrieb mit Standardeinstellungen), der Healthcheck meldet unhealthy,
 # und s6 versucht es nach 10 s erneut. Alle anderen Aufrufe gehen unverändert an Hermes.
-if [ "${HERMES_S6_SUPERVISED_CHILD:-}" = 1 ] && [ "${1:-}" = gateway ] && [ "${2:-}" = run ]; then
-  if ! /opt/nuorb/venv/bin/python -I /opt/nuorb/app/hermes_guard.py; then
+# Ab v0.7.8: Die Einrichtungswerte NUORB_INIT_* aus der compose-.env (darunter API-Schlüssel) braucht nur first_run.
+# Hermes und alles, was es startet (Gateway, Werkzeug-Kindprozesse, MCP-Server), bekommt sie nicht. Die Filterung
+# von Hermes kennt diese Namen nicht. Gilt für jeden Aufruf über diesen Wrapper; so startet s6 das Gateway
+# (/run/hermes-service/*/run: with-contenv, dann „hermes gateway run --replace“ über den PATH).
+for _v in $(env | sed -n 's/^\(NUORB_INIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$_v"; done
+unset _v
+# Ab v0.7.8 (Review Runde 2, A1-1): Hermes nimmt globale Optionen und -p/--profile an jeder Stelle des argv
+# (H:hermes_cli/_parser.py:440-480), „gateway“ ohne Unterbefehl startet ebenfalls, und .env kann den Start aus s6 in
+# den Vordergrund verlegen (HERMES_GATEWAY_NO_SUPERVISE, Hermes lädt .env vor der Weiche). Darum geht JEDER Aufruf
+# mit dem Wort gateway an den Guard (hermes_guard.py launch): ein startender Aufruf muss genau „gateway [run …]“ ohne
+# Profil außer default sein, unter s6 oder im Vordergrund folgt die volle Prüfung. Andere Aufrufe unverändert.
+_gw=
+for _a in "$@"; do
+  if [ "$_a" = gateway ]; then _gw=1; fi
+done
+unset _a
+if [ -n "$_gw" ]; then
+  if ! /opt/nuorb/venv/bin/python -I /opt/nuorb/app/hermes_guard.py launch "$@"; then
     sleep 10
     exit 1
   fi
 fi
+unset _gw
 exec /opt/hermes/bin/hermes "$@"

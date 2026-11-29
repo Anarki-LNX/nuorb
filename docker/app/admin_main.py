@@ -14,6 +14,7 @@ import datetime as dt
 import base64
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -37,8 +38,15 @@ import weather_admin  # noqa: E402  (Verwaltungsseite „Wetter“)
 weather_admin.TR, weather_admin.LANG = jc.tr, jc.lang
 
 app = adm.app
-# Getrennte Benutzer (v0.7.4): was das Panel als nuorb im Bereich von Hermes schreibt, geht an hermes zurück
+# Getrennte Benutzer (v0.7.4): Lesedateien für Hermes in CONF auf 0640 (Gruppe vom setgid-Ordner)
 jc.admin_hooks(adm)
+# Ab v0.7.8 ohne Fähigkeiten: Dateien von Hermes (config.yaml, .env, Skills, Protokolle, Hermes-CLI) über den
+# Hermes-Dateidienst, der als hermes läuft (app/nuorb_hfs.py, s6-Dienst nuorb-hfs). Ohne NUORB_HFS_SOCKET (Tests,
+# Start außerhalb des Images) wie bisher direkt.
+HFS = None
+if jc.env("NUORB_HFS_SOCKET"):
+    import nuorb_hfs  # noqa: E402
+    HFS = nuorb_hfs.install(adm, jc.env("NUORB_HFS_SOCKET"))
 PAGES = jc.APP / "pages"
 SVC = {"hermes": None, "stt": "nuorb-stt", "ui": "nuorb-ui", "admin": "nuorb-admin"}
 LOGS = jc.J / "logs"
@@ -64,9 +72,16 @@ def svc_dir(name: str) -> Path | None:
 
 
 async def unit_state(name: str) -> dict:
-    d = svc_dir(name)
     out = ""
-    if d:
+    if name == "hermes" and HFS:   # Gateway-Dienst gehört hermes: Status über den Hermes-Dateidienst
+        try:
+            r = await asyncio.to_thread(HFS.call, "gateway", action="status")
+        except OSError:
+            r = {}
+        d, out = r.get("slot"), str(r.get("status") or "")
+    else:
+        d = svc_dir(name)
+    if d and not out:
         p = await asyncio.create_subprocess_exec("s6-svstat", "-o", "up,pid,updownfor,normallyup", str(d),
                                                  stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         out = (await p.communicate())[0].decode().strip()
@@ -85,14 +100,36 @@ adm.unit_state = unit_state
 adm.CTL_DIR = jc.J / "ctl"  # Verzeichnis existiert -> Admin-Seite bietet Neustarts an
 
 
+async def restart_gateway() -> tuple[bool, str]:
+    """Hermes-Gateway neu starten (liest .env und config.yaml beim Start). Ab v0.7.8 über den Hermes-Dateidienst."""
+    if HFS:
+        try:
+            r = await asyncio.to_thread(HFS.call, "gateway", action="restart")
+            return bool(r.get("ok")), str(r.get("output") or "")
+        except OSError as exc:
+            return False, str(exc.strerror or exc)
+    slot = svc_dir("hermes")
+    if not slot:
+        return False, "gateway not found"
+    p = await asyncio.create_subprocess_exec("s6-svc", "-r", str(slot), stderr=asyncio.subprocess.PIPE)
+    err = (await p.communicate())[1].decode()[:200]
+    return p.returncode == 0, err
+
+
 async def service_restart(request: Request):
     name = request.path_params["name"]
     if name not in adm.UNITS:
         raise HTTPException(404, jc.tr("Unbekannter Dienst.", "Unknown service."))
-    d = svc_dir(name)
+    d = svc_dir(name) if not (name == "hermes" and HFS) else "hfs"
     if not d:
         raise HTTPException(503, jc.tr("Dienst nicht gefunden.", "Service not found."))
     adm.audit(adm.who(request), f"Restart requested: {adm.UNITS[name]}")
+    if name == "hermes" and HFS:
+        ok, err = await restart_gateway()
+        res = {"id": "s6", "action": "restart", "unit": adm.UNITS[name], "ok": ok,
+               "message": jc.tr("neu gestartet", "restarted") if ok else jc.tr("Neustart fehlgeschlagen", "restart failed") + f" {err}", "time": adm.now_iso()}
+        adm.atomic_write(adm.CTL_DIR / "result.json", json.dumps(res), 0o600)
+        return {"ok": ok, "result": res}
     if name == "admin":  # sich selbst: Antwort zuerst, dann Neustart
         asyncio.get_running_loop().call_later(0.5, lambda: subprocess.Popen(["s6-svc", "-r", str(d)]))
         return {"ok": True, "self": True}
@@ -109,9 +146,12 @@ async def service_restart(request: Request):
 for key, fname, label in (("j-hermes", None, "Service: Hermes gateway"), ("j-stt", "stt", "Service: speech recognition"),
                           ("j-ui", "ui", "Service: UI"), ("j-admin", "admin", "Service: admin")):
     if fname:
-        adm.LOG_SOURCES[key] = ("file", LOGS / fname / "current", label)
+        # Spracherkennung schreibt als hermes in dessen Bereich im Zustands-Volume (ab v0.7.8)
+        adm.LOG_SOURCES[key] = ("file", (jc.HERMES_AREA / "logs" if fname == "stt" else LOGS) / fname / "current", label)
     else:
         adm.LOG_SOURCES.pop(key, None)
+
+adm.tail = jc.safe_tail   # Protokolle im Bereich von hermes: kein Symlink-Folgen, kein Hängen an FIFOs
 
 # ------------------------------------------------------------------ Aufrufe an die Oberfläche mit internem Token
 _orig_probe = adm.probe
@@ -270,8 +310,14 @@ async def setup_language(request: Request):
         await adm.run_hermes("config", "set", k, v, timeout=60)
     adm.audit(adm.who(request), f"Einrichtung: Sprache {lg}, Stimme {voice}")
     if not (jc.MODELS / "voices" / f"{voice}.onnx.json").exists():
-        subprocess.Popen(["/opt/nuorb/venv/bin/python", "-I", "/opt/nuorb/app/fetch_models.py", "voice", voice],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        if HFS:   # Modell-Volume gehört hermes: Download als hermes (ab v0.7.8)
+            try:
+                await asyncio.to_thread(HFS.call, "fetch_voice", voice=voice)
+            except OSError as exc:
+                raise HTTPException(503, jc.tr("Stimmen-Download nicht gestartet: ", "Voice download not started: ") + str(exc.strerror or exc))
+        else:
+            subprocess.Popen(["/opt/nuorb/venv/bin/python", "-I", "/opt/nuorb/app/fetch_models.py", "voice", voice],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         return {"ok": True, "downloading": voice}
     return {"ok": True}
 
@@ -429,9 +475,7 @@ async def setup_apply(request: Request):
     adm.write_ui_fields(ch["ui"], "Setup: brain mode")
     adm.audit(who, f"Setup: {ch['desc']}")
     jc._write_json(SETUP_DONE, {"time": adm.now_iso(), "mode": mode})
-    gw = gateway_slot()
-    if gw:  # Schlüssel aus .env liest Hermes beim Start
-        await (await asyncio.create_subprocess_exec("s6-svc", "-r", str(gw))).wait()
+    await restart_gateway()   # Schlüssel aus .env liest Hermes beim Start
     return {"ok": True, "desc": ch["desc"], "privacy": ch["privacy"]}
 
 
@@ -543,7 +587,7 @@ def memory_notes(limit: int = 4) -> list[str]:
     """Gedächtnis-Notizen für das Widget der Oberfläche (wie nuorb-ui _memory_notes, hier mit den Rechten des Panels)."""
     notes: list[str] = []
     for name in ("MEMORY.md", "USER.md"):
-        p = jc.DATA / "memories" / name
+        p = adm.HERMES_HOME / "memories" / name   # ab v0.7.8 über den Hermes-Dateidienst
         try:
             text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
@@ -563,7 +607,10 @@ async def internal_ui_context(request: Request):
         cfg = adm.to_plain(adm.yaml_rt.load(adm.read_text(adm.FILES["config"][0])) or {})
     except Exception:   # Oberfläche behält dann ihren letzten Stand
         raise HTTPException(503, "config.yaml nicht lesbar") from None
-    provs = {k: v for k, v in (cfg.get("providers") or {}).items() if isinstance(v, dict)}
+    # Ab v0.7.8 nur der Anbieter des lokalen Gehirns (die Oberfläche fragt nur dessen Status ab) und genau seine Schlüssel,
+    # nicht alle Anbieter und nicht der Anthropic-Schlüssel.
+    want = jc.env("BRAIN_PROVIDER") or OLLAMA_PROVIDER
+    provs = {k: v for k, v in (cfg.get("providers") or {}).items() if isinstance(v, dict) and k == want}
     keys = {"API_SERVER_KEY": adm.env_value("API_SERVER_KEY")}
     for p in provs.values():
         ke = p.get("key_env")
@@ -630,12 +677,21 @@ async def tools_rules(request: Request):
                             jc.tr("Gilt ab dem nächsten Werkzeugaufruf, ohne Neustart.", "Applies from the next tool call, no restart."))
 
 
+def guard_state() -> dict:
+    """Guard-Marke von hermes_guard.py (/run/nuorb-guard/blocked): blockiert der Guard das Gateway, und warum.
+    Die Datei liegt im Bereich von hermes, ihr Inhalt ist Text von hermes (nur anzeigen, gekürzt)."""
+    raw = jc.read_untrusted_file(os.environ.get("NUORB_GUARD_MARK", "/run/nuorb-guard/blocked"), 8192)
+    if not raw:
+        return {"blocked": False, "reason": ""}
+    return {"blocked": True, "reason": raw.decode("utf-8", "replace").strip()[:1000]}
+
+
 async def tools_api(request: Request):
     """Enger Standard oder erweiterte Werkzeuge. Schreibt platform_toolsets und die Policy-Hooks, startet Hermes neu."""
     st = jc.tools_state()
     if request.method == "GET":
         return {**st, "toolsets": jc.TOOLSETS[st["mode"]], "brand": jc.brand(), "ui_lang": jc.ui_lang_setting(),
-                "policy": policy_overview()}
+                "policy": policy_overview(), "guard": guard_state()}
     d = await adm.body(request)
     if set(d) - {"mode", "notice_seen"} or ("mode" in d and d["mode"] not in jc.TOOLSETS):
         raise HTTPException(400, jc.tr("Erlaubt: mode (narrow oder extended), notice_seen.", "Allowed: mode (narrow or extended), notice_seen."))
@@ -647,13 +703,35 @@ async def tools_api(request: Request):
         if jc.apply_tools_policy(data, new["mode"]):
             adm.atomic_write(adm.FILES["config"][0], adm.dump_rt(data))
             restart = True
-        jc.allow_policy_hooks()
+        jc.allow_policy_hooks(adm.HERMES_HOME, write=adm.atomic_write, mode=new["mode"])   # über nuorb-hfs
         adm.audit(adm.who(request), f"Hermes tools: {st['mode']} -> {new['mode']}")
     jc._write_json(jc.TOOLS_FILE, {**new, "changed": jc.now_iso()})
-    if restart and (slot := svc_dir("hermes")):
-        p = await asyncio.create_subprocess_exec("s6-svc", "-r", str(slot), stderr=asyncio.subprocess.PIPE)
-        await p.communicate()
-    return {**new, "toolsets": jc.TOOLSETS[new["mode"]], "restarted": restart}
+    reset = None
+    if "mode" in d and new["mode"] == "narrow" and st["mode"] != "narrow" and HFS:
+        # A1: Reste des erweiterten Laufs unter /opt/data in Quarantäne (als hermes über nuorb-hfs), danach beendet der
+        # Dienst alle Prozesse von hermes (nohup/setsid-Reste); s6 startet Gateway (mit Guard) und Spracherkennung neu.
+        try:
+            r = await asyncio.to_thread(HFS.call, "narrow_reset", 60, kill_hermes=True)
+            reset = {"notes": r.get("notes") or [], "killed": bool(r.get("kill"))}
+            for n in reset["notes"]:
+                adm.audit(adm.who(request), f"Narrow tools: {n}")
+            restart = restart and not reset["killed"]   # das Gateway startet ohnehin neu
+        except OSError as exc:
+            reset = {"error": str(exc.strerror or exc)}
+            adm.audit(adm.who(request), f"Narrow tools: reset via nuorb-hfs failed ({reset['error']}), "
+                                        "restart the container")
+    if restart:
+        await restart_gateway()
+    restarting = bool(reset and reset.get("killed"))   # kill(-1) beendet auch das Hauptprogramm: Containerneustart
+    # ehrlich: "restarted" nur, wenn das Gateway wirklich neu gestartet wurde. Beim Containerneustart gilt "restarting";
+    # den echten Zustand (läuft das Gateway, oder blockiert der Guard) zeigt das Panel nach der Wiederkehr (guard).
+    out = {**new, "toolsets": jc.TOOLSETS[new["mode"]], "restarted": restart and not restarting, "reset": reset,
+           "guard": guard_state()}
+    if restarting:
+        out["restarting"] = True
+        out["notice_text"] = jc.tr("NuOrb startet neu, das dauert etwa 30 Sekunden.",
+                                   "NuOrb is restarting, this takes about 30 seconds.")
+    return out
 
 
 # ------------------------------------------------------------------ Update-Prüfung (v0.7.3, Logik in update_check.py)
@@ -723,7 +801,70 @@ async def index_plus(request: Request):
     return Response(html, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"})
 
 
+_ORIG_CHANGE_APPLY = route_hooks.original_endpoint(app, "/api/change/{pid}/apply", "POST")
+
+
+def _hermes_reader(p: str) -> bytes:
+    """Datei für den Freigabe-Hash lesen: unter /opt/data über den Hermes-Dateidienst (das Panel darf dort nicht)."""
+    home = str(adm.HERMES_HOME)
+    if HFS and (p == home or p.startswith(home.rstrip("/") + "/")):
+        import nuorb_hfs  # noqa: PLC0415
+        return nuorb_hfs.HPath(p).read_bytes()
+    return Path(p).read_bytes()
+
+
+async def change_apply(pid: str, request: Request):
+    """Wie das Original (Vorschau übernehmen). Dazu (A1-Folge): stdio-MCP-Server, die der Admin mit dieser Änderung von
+    config.yaml anlegt oder ändert (Seite MCP oder Expertenmodus), kommen in die Freigabeliste für den engen Modus.
+    Unverändert übernommene Einträge (die hermes vorher eingetragen haben kann) werden nicht freigegeben."""
+    p = adm.PENDING.get(pid)
+    neu = {}
+    if p and p.get("key") == "config" and isinstance(p.get("new"), str):
+        try:
+            old_cfg = adm.to_plain(adm.yaml_rt.load(adm.read_text(adm.file_path("config")[0])) or {})
+            new_cfg = adm.to_plain(adm.yaml_rt.load(p["new"]) or {})
+            neu = jc.changed_stdio_servers(old_cfg, new_cfg)
+        except Exception as exc:   # noqa: BLE001 (Freigabe ist Zusatz, die Änderung selbst geht vor)
+            print(f"[nuorb-admin] MCP approval not computed: {exc.__class__.__name__}", flush=True)
+    res = await _ORIG_CHANGE_APPLY(pid, request)
+    if neu:
+        try:
+            names = await asyncio.to_thread(jc.approve_mcp, neu, _hermes_reader)
+            if names:
+                adm.audit(adm.who(request), f"MCP servers approved for narrow tools: {', '.join(names)}")
+                res = {**res, "mcp_approved": names}
+        except OSError as exc:
+            adm.audit(adm.who(request), f"MCP approval not written ({exc.__class__.__name__})")
+    return res
+
+
+_ORIG_MCP_GET = route_hooks.original_endpoint(app, "/api/mcp", "GET")
+
+
+async def mcp_get_plus(request: Request):
+    """Liste der MCP-Server mit Freigabe je stdio-Server (mcp-allow.json): im engen Modus läuft nur, was NuOrb gehört
+    oder freigegeben ist, alles andere schaltet der Guard beim nächsten Start ab. Nur lesend (jc.mcp_allowed)."""
+    res = await _ORIG_MCP_GET()
+    try:
+        cfg = adm.to_plain(adm.load_config_rt()).get("mcp_servers") or {}
+    except Exception:   # noqa: BLE001 (Anzeige: dann ohne Freigabestatus)
+        cfg = {}
+    own = jc.nuorb_mcp_specs()
+    for it in res.get("items", []):
+        e = cfg.get(it["name"])
+        if not isinstance(e, dict) or not e.get("command"):
+            it["approval"] = None   # url-Server starten lokal nichts
+        elif it["name"] in own:
+            it["approval"] = "own"
+        else:
+            it["approval"] = "approved" if jc.mcp_allowed(it["name"], e, check_files=False) else "not_approved"
+    res["mode"] = jc.effective_mode()
+    return res
+
+
 NEW = [
+    APIRoute("/api/mcp", mcp_get_plus, methods=["GET"]),
+    APIRoute("/api/change/{pid}/apply", change_apply, methods=["POST"]),
     APIRoute("/api/auth/state", auth_state, methods=["GET"]),
     APIRoute("/api/services/{name}/restart", service_restart, methods=["POST"]),
     APIRoute("/api/tts-test", tts_test, methods=["POST"]),

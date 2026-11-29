@@ -1,62 +1,88 @@
 #!/command/with-contenv sh
 # shellcheck shell=sh
 # NuOrb-Server: einmal pro Containerstart (root).
-# Ab v0.7.4 getrennte Benutzer: Admin-Panel und Oberfläche laufen als nuorb, Hermes (und damit alle Werkzeuge des
-# Sprachmodells) als hermes. Die Geheimnisse von NuOrb (Admin-Passwort, Sitzungen, Tokens, CA- und Server-Schlüssel,
-# Geräte) gehören nur nuorb. Besitz und Rechte werden bei jedem Start nach festen Regeln gesetzt. Das ist idempotent und
-# migriert auch Volumes älterer Versionen (dort gehörte alles hermes).
+# Ab v0.7.8: NuOrbs Zustand liegt im eigenen Volume /opt/nuorb-state, nicht mehr unter /opt/data (gehört hermes, hermes
+# könnte dort Ordner umbenennen und Symlinks unterschieben). root fasst nur noch über Deskriptoren an (nuorb_fsops.py:
+# jede Pfadkomponente ohne Symlink, Besitz und Rechte am Deskriptor, keine rekursiven chown in fremden Bäumen).
+# Danach läuft alles ohne Fähigkeiten: der NuOrb-Teil der Vorbereitung als nuorb, der Hermes-Teil als hermes.
 . /opt/nuorb/bin/nuorb-env
 set -e
-J=/opt/data/nuorb
+# s6-overlay startet stage2 (cont-init, s6-rc-Oneshots, Dienste) mit umask 0 (H:hermes_cli/service_manager.py:449):
+# alles, was hier und in first_run ohne ausdrücklichen Modus entsteht, wäre sonst 0777/0666 (Befund B: logs/stt 777).
+umask 022
 NU=nuorb
 HE=hermes
-CAPS=+chown,+dac_override,+fowner
+H=$NUORB_HERMES_AREA
+rm -f /run/nuorb/init-failed /run/nuorb/ready
 
-mkdir -p /opt/models "$J/logs/ui" "$J/logs/admin" "$J/logs/stt" "$J/config" "$J/admin" "$J/certs" "$J/policy" "$J/cache"
-chown "$HE:$HE" /opt/models
-# Marke der Gateway-Prüfung (hermes_guard.py schreibt sie als hermes, der Healthcheck liest sie)
-mkdir -p /run/nuorb-guard && chown "$HE:$HE" /run/nuorb-guard && chmod 755 /run/nuorb-guard
-
-# Update-Hilfe (v0.7.3): nur wenn ./control eingebunden ist. Anforderungen schreibt nur das Panel (nuorb), Hermes nicht.
-if [ -d /opt/nuorb/control ] && [ ! -L /opt/nuorb/control ]; then
-  mkdir -p /opt/nuorb/control/request
-  [ -L /opt/nuorb/control/request ] || { chown "$NU:$NU" /opt/nuorb/control/request; chmod 755 /opt/nuorb/control/request; }
+# 1. root, nur fd-basiert: Zustands-Volume (Aufbau, einmalige Übernahme aus /opt/data/nuorb, Rechte der festen Ordner),
+#    Ordner für die Sockets in /run, control/request (Update-Hilfe), Modell-Volume an hermes.
+#    Fehlt das Volume (alte compose.yaml), bricht es hier ab, ohne etwas zu ändern (Marke für den Healthcheck).
+if ! $PY -I /opt/nuorb/app/nuorb_fsops.py init; then
+  [ -s /run/nuorb/init-failed ] || { mkdir -p /run/nuorb; echo "nuorb-init failed" > /run/nuorb/init-failed; }
+  exit 1
 fi
 
-perms() {
-  # NuOrb-Bereich: gehört nuorb. Ausnahmen, die Prozesse von Hermes schreiben: policy (Hook), cache (Wetter),
-  # logs/stt und models-status.json (Spracherkennung, auch der Stimmen-Download des Panels; siehe HERMES_AREAS_IN_J).
-  chown "$NU:$HE" "$J"
-  chmod 1770 "$J"                     # Hermes darf hier eigene Dateien anlegen, aber keine von nuorb ändern (sticky)
-  find "$J" -xdev \( -path "$J/policy" -o -path "$J/cache" -o -path "$J/logs/stt" -o -path "$J/models-status.json" \) -prune \
-    -o ! -user "$NU" -exec chown -h "$NU:$NU" {} +
-  chown -R "$HE:$HE" "$J/policy" "$J/cache" "$J/logs/stt"
-  if [ -e "$J/models-status.json" ]; then chown "$HE:$HE" "$J/models-status.json"; fi
-  chmod 0700 "$J/admin" "$J/certs" "$J/policy"
-  chown "$NU:$HE" "$J/config" "$J/logs"
-  chmod 0750 "$J/config" "$J/logs"
-  for f in mcp.token weather.json weather.env ui.json; do  # genau diese liest Hermes (MCP „nuorb“, Wetter, Stimme)
-    if [ -f "$J/config/$f" ]; then chown "$NU:$HE" "$J/config/$f"; chmod 0640 "$J/config/$f"; fi
-  done
-  # .env von Hermes: Gruppe hermes darf lesen (die Oberfläche liest ihren Schlüssel ohne Sonderrechte)
-  if [ -f /opt/data/.env ]; then chown "$HE:$HE" /opt/data/.env; chmod 0640 /opt/data/.env; fi
-  # Bereich von Hermes: was nuorb dort angelegt hat (first_run, Hermes-CLI), gehört hermes. Große Ordner überspringen.
-  find /opt/data -xdev \( -path "$J" -o -path /opt/data/installs -o -path /opt/data/cache \) -prune -o -user "$NU" \
-    -exec chown -h "$HE:$HE" {} +
-  # Modell-Volume: alles gehört hermes (die Spracherkennung lädt und ersetzt dort als hermes). first_run und der
-  # Stimmen-Download aus dem Panel laufen als nuorb, bei einer Erstinstallation entstehen die Ordner sonst als nuorb.
-  find /opt/models -xdev -user "$NU" -exec chown -h "$HE:$HE" {} +
-  # installs/ und cache/ sind groß: nur durchgehen, wenn oben etwas nuorb gehört (bei einer Erstinstallation legt die
-  # Hermes-CLI aus first_run sie als nuorb an, danach schreibt sie nur noch Hermes selbst)
-  for d in /opt/data/installs /opt/data/cache; do
-    if [ -d "$d" ] && [ -n "$(find "$d" -xdev -maxdepth 3 -user "$NU" -print -quit)" ]; then
-      find "$d" -xdev -user "$NU" -exec chown -h "$HE:$HE" {} +
-    fi
-  done
-}
+# 2. Bereich von hermes im Zustands-Volume und im Modell-Volume: hermes legt seine Ordner selbst an, ohne Fähigkeiten,
+#    über Deskriptoren (nuorb_fsops.py hermes-dirs, Befund B): Symlink, Datei oder fremder Ordner an der Stelle von
+#    logs/stt, cache/weather, voices, stt wird beiseitegelegt (.nuorb-off-<Name>, nichts gelöscht) und neu angelegt,
+#    Modus fest 0755 (auch ein vorhandener 0777-Ordner). Kein `mkdir -p` mehr (folgte Symlinks, umask 0 = 0777).
+setpriv --reuid="$HE" --regid="$HE" --init-groups --inh-caps=-all \
+  $PY -I /opt/nuorb/app/nuorb_fsops.py hermes-dirs
 
-perms
-# Vorbereitung als nuorb mit genau den Fähigkeiten des Admin-Panels (lesen und schreiben in beiden Bereichen, Besitz zurückgeben)
-setpriv --reuid="$NU" --regid="$NU" --init-groups --inh-caps="$CAPS" --ambient-caps="$CAPS" \
-  $PY -I /opt/nuorb/app/first_run.py
-perms
+# 2b. Hermes-Profile (v0.7.8, Review Runde 2, A1-1): NuOrb nutzt nur das Standardprofil. profiles/<name>/ und die Marke
+#    active_profile wandern als hermes nach /opt/data/nuorb-quarantine (nur über Deskriptoren, kein Symlink verfolgt,
+#    nichts gelöscht), bevor der Hermes-Teil von first_run die Hermes-CLI aufruft (die folgte sonst active_profile).
+#    cont-init.d/02 von Hermes hat davor nur Slots angelegt: gestartet wird keiner vor profile-gateways (hängt an
+#    nuorb-init), und dessen pin_gateway_slots legt jeden Slot außer gateway-default beiseite.
+setpriv --reuid="$HE" --regid="$HE" --init-groups --inh-caps=-all \
+  $PY -I /opt/nuorb/app/nuorb_fsops.py quarantine-hermes-paths /opt/data || echo "[nuorb-init] Hermes profiles not checked"
+
+# 3. NuOrb-Teil als nuorb ohne Fähigkeiten: Zertifikate, Tokens, Werkzeugmodus, Regeldatei, ui.json
+setpriv --reuid="$NU" --regid="$NU" --init-groups --inh-caps=-all $PY -I /opt/nuorb/app/first_run.py nuorb
+
+# 4. Hermes-Teil als hermes ohne Fähigkeiten: .env, config.yaml, Skills, Hermes-CLI. Was dabei für NuOrb anfällt
+#    (nur beim ersten Start: Gehirn, ui.json-Felder), geht als JSON über fd 3 an den Abschluss als nuorb, der es prüft.
+setpriv --reuid="$HE" --regid="$HE" --init-groups --inh-caps=-all $PY -I /opt/nuorb/app/first_run.py hermes 3>&1 1>&2 \
+  | setpriv --reuid="$NU" --regid="$NU" --init-groups --inh-caps=-all $PY -I /opt/nuorb/app/first_run.py nuorb-finish
+
+# 4b. Einrichtungswerte NUORB_INIT_* (API-Schlüssel) aus /run/s6/container_environment nehmen: jedes with-contenv-Skript
+#    (auch Hermes' eigener s6-Baum: profile-gateways, gateway-default, s6-log) liest sie sonst neu ein, und sie stehen dann
+#    in /proc/<pid>/environ von Prozessen als hermes. Sie liegen danach in /run/nuorb-init-env (root:nuorb 0750, Dateien
+#    0640): lesbar für nuorb (Panel: Ollama-Adresse und Modell, siehe nuorb-env), nicht für hermes.
+#    Muss vor dem Start von profile-gateways laufen (dependencies.d/nuorb-init dort) und läuft bei jedem Start neu.
+IE=/run/nuorb-init-env
+rm -rf "$IE"
+(umask 077; mkdir "$IE")
+chown root:"$NU" "$IE" && chmod 0750 "$IE"
+for f in /run/s6/container_environment/NUORB_INIT_*; do
+  [ -f "$f" ] && [ ! -L "$f" ] || continue
+  b=${f##*/}
+  (umask 077; cat "$f" > "$IE/$b")
+  chown root:"$NU" "$IE/$b" && chmod 0640 "$IE/$b"
+  rm -f "$f"
+done
+
+# 5. Die NuOrb-Dienste steuert nuorb (Panel: Neustart, Status), nicht hermes. Das Hermes-Image gibt allen statischen
+#    s6-Diensten die Gruppe hermes (cont-init 015-supervise-perms): für die NuOrb-Dienste zurück auf nuorb.
+for s in nuorb-ui nuorb-ui-log nuorb-admin nuorb-admin-log nuorb-stt nuorb-stt-log nuorb-hfs nuorb-policyd; do
+  sup=/run/s6-rc/servicedirs/$s/supervise
+  if [ ! -d "$sup" ] || [ -L "$sup" ]; then continue; fi
+  chown root:"$NU" "$sup" && chmod 0750 "$sup"
+  if [ -p "$sup/control" ]; then chown root:"$NU" "$sup/control" && chmod 0660 "$sup/control"; fi
+  for f in lock status; do
+    if [ -f "$sup/$f" ] && [ ! -L "$sup/$f" ]; then chown root:"$NU" "$sup/$f" && chmod 0640 "$sup/$f"; fi
+  done
+done
+
+# 6. Marken der Policy löschen nur auf Anforderung des Panels (Datei im Policy-Ordner, gehört nuorb) und nur hier beim
+#    Start, als nuorbpol (nie über den Socket, den hermes erreicht). Der Dienst läuft zu diesem Zeitpunkt noch nicht.
+P=${NUORB_POLICY_RULES%/*}
+if [ -f "$P/clear-marks.request" ] && [ ! -L "$P/clear-marks.request" ]; then
+  rm -f "$P/clear-marks.request"
+  env -i PATH=/usr/bin:/bin NUORB_POLICY_STATE="$NUORB_POLICY_STATE" NUORB_POLICY_RULES="$NUORB_POLICY_RULES" \
+    setpriv --reuid=nuorbpol --regid=nuorbpol --init-groups --inh-caps=-all \
+    /opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_policyd.py clear-marks || echo "[nuorb-init] clear-marks failed"
+fi
+
+echo 1 > /run/nuorb/ready

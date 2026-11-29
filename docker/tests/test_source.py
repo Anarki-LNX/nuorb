@@ -93,26 +93,69 @@ class Quelle(unittest.TestCase):
 
 
 class GetrennteBenutzerInit(unittest.TestCase):
-    """v0.7.4: nuorb-init setzt Besitz und Rechte vor und nach first_run, first_run läuft als nuorb mit den Fähigkeiten des
-    Admin-Panels. Das Verhalten prüft der Image-Lauf (.work/separation-check.sh), hier nur die Schritte."""
+    """v0.7.8: nuorb-init fasst als root nur fd-basiert an (nuorb_fsops.py init), danach läuft alles ohne Fähigkeiten:
+    NuOrb-Teil als nuorb, Hermes-Teil als hermes. Kein chown/chmod über Pfadnamen unter /opt/data mehr (H2)."""
 
     def setUp(self):
         self.init = (DOCKER / "rootfs/opt/nuorb/bin/nuorb-init").read_text(encoding="utf-8")
+        self.code = "\n".join(l for l in self.init.splitlines() if not l.lstrip().startswith("#"))
 
-    def test_rechte_vor_und_nach_first_run(self):
-        fr = self.init.index("first_run.py")
-        self.assertIn("\nperms\n", self.init[:fr])
-        self.assertIn("\nperms\n", self.init[fr:])
+    def test_root_teil_nur_ueber_fsops(self):
+        self.assertIn("$PY -I /opt/nuorb/app/nuorb_fsops.py init", self.code)
+        self.assertLess(self.code.index("nuorb_fsops.py init"), self.code.index("first_run.py"))
 
-    def test_first_run_als_nuorb_ohne_root(self):
-        self.assertIn('setpriv --reuid="$NU" --regid="$NU" --init-groups --inh-caps="$CAPS" --ambient-caps="$CAPS"', self.init)
-        self.assertIn("CAPS=+chown,+dac_override,+fowner", self.init)
+    def test_first_run_ohne_faehigkeiten(self):
+        self.assertNotIn("ambient-caps", self.code)
+        self.assertNotIn("dac_override", self.code.lower())
+        for teil, user in (("nuorb", "NU"), ("hermes", "HE"), ("nuorb-finish", "NU")):
+            self.assertRegex(self.code, rf'setpriv --reuid="\${user}" --regid="\${user}" --init-groups --inh-caps=-all \$PY -I '
+                                        rf'/opt/nuorb/app/first_run.py {teil}\b')
 
-    def test_bereich_von_hermes_zurueck_an_hermes(self):
-        self.assertRegex(self.init, r'-path /opt/data/installs -o -path /opt/data/cache \\\) -prune -o -user "\$NU"')
+    def test_kein_pfad_chown_unter_opt_data(self):
+        for line in self.code.splitlines():
+            if "chown" in line or "chmod" in line or "find " in line:
+                self.assertNotIn("/opt/data", line, line)
+                self.assertNotIn("$J", line, line)
 
-    def test_update_anforderungen_nur_nuorb(self):
-        self.assertIn('chown "$NU:$NU" /opt/nuorb/control/request', self.init)
+    def test_dienste_ohne_faehigkeiten(self):
+        for svc in ("nuorb-admin", "nuorb-ui", "nuorb-hfs", "nuorb-policyd"):
+            run = (DOCKER / f"rootfs/etc/s6-overlay/s6-rc.d/{svc}/run").read_text(encoding="utf-8")
+            self.assertIn("--inh-caps=-all", run, svc)
+            self.assertNotIn("ambient-caps", run, svc)
+
+    def test_policy_dienst_vor_dem_gateway_bereit(self):
+        d = DOCKER / "rootfs/etc/s6-overlay/s6-rc.d/nuorb-policyd"
+        self.assertEqual((d / "notification-fd").read_text().strip(), "3")
+        self.assertTrue((d / "dependencies.d/nuorb-init").exists())
+        self.assertTrue((DOCKER / "rootfs/etc/s6-overlay/s6-rc.d/user2/contents.d/nuorb-policyd").exists())
+        run = (d / "run").read_text(encoding="utf-8")
+        self.assertIn("--reuid=nuorbpol", run)
+        self.assertIn("env -i", run)          # keine Schlüssel aus der .env im Dienst
+        self.assertIn("nuorb_policyd.py serve", run)
+
+
+class NeuePfade(unittest.TestCase):
+    """v0.7.8: NuOrbs Zustand liegt in /opt/nuorb-state. Werkzeuge, Installation und Vorgaben im Code lesen den neuen
+    Ort; /opt/data/nuorb darf nur noch als Rückfall in derselben Zeile (ältere Images) oder in Kommentaren stehen."""
+
+    def test_kein_alter_pfad_ohne_neuen(self):
+        dateien = [DOCKER / "install.sh", DOCKER / "nuorb-update-run", *sorted((DOCKER / "tools").glob("*.sh")),
+                   *sorted((DOCKER / "tools").glob("*.py")), *sorted(APP.glob("*.py"))]
+        alt = []
+        for p in dateien:
+            if p.name == "nuorb_fsops.py" or p.name.startswith("mig-"):   # Migration und ihr Test (alter Ort in 0.7.7)
+                continue
+            for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("#", 1)[0]   # Kommentare (Shell und Python) zählen nicht
+                if "/opt/data/nuorb" in code and "/opt/nuorb-state" not in code and '"""' not in code:
+                    alt.append(f"{p.name}:{n}: {line.strip()[:100]}")
+        self.assertEqual(alt, [])
+
+    def test_e2e_first_run_wie_nuorb_init(self):
+        sh = (DOCKER / "tools/smarthome-e2e.py").read_text(encoding="utf-8")
+        for teil in ("nuorb", "hermes", "nuorb-finish"):
+            self.assertIn(f"first_run.py {teil}", sh)
+        self.assertNotIn("ambient-caps", sh)
 
 
 class ComposeHaertung(unittest.TestCase):
@@ -134,15 +177,135 @@ class ComposeHaertung(unittest.TestCase):
         self.assertLessEqual(self.svc["pids_limit"], 4096)
         self.assertIn("mem_limit", self.svc)
 
+    def test_zustands_volume(self):
+        # v0.7.8: eigener Zustand nicht im Volume von hermes (H2), fester Name wie die anderen Volumes
+        self.assertIn("state:/opt/nuorb-state", [str(v) for v in self.svc["volumes"]])
+        from ruamel.yaml import YAML
+        vols = YAML(typ="safe").load((DOCKER / "compose.yaml").read_text(encoding="utf-8"))["volumes"]
+        self.assertEqual(vols["state"]["name"], "nuorb_state")
+
     def test_keine_host_mounts_und_kein_docker_socket(self):
         for v in self.svc.get("volumes", []):
             src = str(v).split(":")[0]
             if src == "./control":   # einziger Host-Ordner: Austausch mit der Update-Hilfe (v0.7.3)
                 self.assertEqual(str(v), "./control:/opt/nuorb/control")
                 continue
-            self.assertIn(src, ("data", "models"), f"Host-Mount {v}")
+            self.assertIn(src, ("data", "models", "state"), f"Host-Mount {v}")
             self.assertNotIn("docker.sock", str(v))
         self.assertNotIn("network_mode", self.svc)
+
+
+class EinrichtungswerteUndKontext(unittest.TestCase):
+    """A10: NUORB_INIT_* verlassen container_environment vor profile-gateways. Kontextgrenze 64000."""
+    RC = DOCKER / "rootfs/etc/s6-overlay/s6-rc.d"
+
+    def test_profile_gateways_startet_nach_nuorb_init(self):
+        self.assertTrue((self.RC / "profile-gateways/dependencies.d/nuorb-init").is_file())
+        # kein Zyklus: nuorb-init hängt nur von base ab
+        self.assertEqual([p.name for p in (self.RC / "nuorb-init/dependencies.d").iterdir()], ["base"])
+
+    def test_nuorb_init_verschiebt_vor_dem_aufraeumen_der_dienste(self):
+        t = (DOCKER / "rootfs/opt/nuorb/bin/nuorb-init").read_text(encoding="utf-8")
+        a, b, c = t.index("first_run.py nuorb-finish"), t.index("/run/s6/container_environment/NUORB_INIT_"), t.index("# 5.")
+        self.assertTrue(a < b < c)
+        self.assertIn("/run/nuorb-init-env", t)
+        self.assertIn('chmod 0750 "$IE"', t)
+        self.assertIn('rm -f "$f"', t)
+
+    def test_nuorb_env_liest_nur_unkritische_werte(self):
+        t = (DOCKER / "rootfs/opt/nuorb/bin/nuorb-env").read_text(encoding="utf-8")
+        self.assertIn("for _n in OLLAMA_URL OLLAMA_MODEL", t)
+        self.assertNotIn("API_KEY", t.split("for _n in")[1].split("unset _n")[0])
+
+    def test_panel_antwort_ehrlich_beim_zurueckschalten(self):
+        t = (APP / "admin_main.py").read_text(encoding="utf-8")
+        self.assertIn('"restarted": restart and not restarting', t)
+        self.assertIn("/run/nuorb-guard/blocked", t)
+        self.assertIn('"guard": guard_state()', t)
+        js = (APP / "pages/werkzeuge.js").read_text(encoding="utf-8")
+        self.assertIn("showGuard(d.guard", js)
+        self.assertIn("state.restarting", js)
+
+    def test_mcp_seite_zeigt_freigabe(self):
+        t = (APP / "admin_main.py").read_text(encoding="utf-8")
+        self.assertIn('APIRoute("/api/mcp", mcp_get_plus', t)
+        self.assertIn('jc.mcp_allowed(it["name"], e, check_files=False)', t)
+        for js in (SRC / "admin/static/admin.js", DOCKER.parent / "nuorb-admin/static/admin.js"):
+            if not js.exists():
+                continue
+            code = js.read_text(encoding="utf-8")
+            self.assertIn("mcpApproval(s, d.mode)", code, js)
+            en = (js.parent / "i18n-en.js").read_text(encoding="utf-8")
+            for de in ("Nicht freigegeben, wird beim nächsten Start abgeschaltet", "Freigegeben, läuft im engen Modus"):
+                self.assertIn(de, code)
+                self.assertIn(f'"{de}"', en)
+            self.assertNotRegex(code.split("function mcpApproval")[1].split("async function viewMcp")[0], "[–—]")
+
+    def test_first_run_hebt_kontext_auf_64000(self):
+        t = (APP / "first_run.py").read_text(encoding="utf-8")
+        self.assertIn("if ctx < 64000:", t)
+        self.assertLess(t.index("if ctx < 64000:"), t.index('adm.cfg_set(data, f"providers.{prov}.models"'))
+
+    def test_parse_context_length_beider_kopien(self):
+        import ast
+        for p in (DOCKER.parent / "nuorb-admin/server.py", SRC / "admin/server.py"):
+            if not p.exists():
+                continue
+            tree = ast.parse(p.read_text(encoding="utf-8"))
+            fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_context_length")
+            ns = {"CTX_MIN": 64000, "CTX_MAX": 1048576}
+            exec(compile(ast.Module([fn], []), str(p), "exec"), ns)
+            f = ns["parse_context_length"]
+            for leer in (None, "", 0, "0", False):
+                self.assertIsNone(f(leer), (p, leer))
+            self.assertEqual(f("65536"), 65536)
+            self.assertEqual(f(64000), 64000)
+            for schlecht in (4096, "63999", 2000000, "abc", True):
+                with self.assertRaises(ValueError, msg=(p, schlecht)):
+                    f(schlecht)
+            src = p.read_text(encoding="utf-8")
+            self.assertNotIn('int(d["context_length"]) if d["context_length"] else None', src)
+
+
+class MigrationsTests(unittest.TestCase):
+    """tools/mig-e2e.sh und tools/mig-fake-e2e.sh (Laufzeittest 0.7.7 -> 0.7.8) fassen nur Testobjekte an: Projekt
+    nuorb-mig, Volumes mit Präfix nuorb-mig (dazu das Modell-Volume der Tests), nie die echten nuorb_*, nie down -v."""
+
+    T = DOCKER / "tools"
+    SKRIPTE = ("mig-e2e.sh", "mig-fake-e2e.sh", "mig-e2e-lib.sh")
+
+    def text(self, name: str) -> str:
+        return (self.T / name).read_text(encoding="utf-8")
+
+    def test_nur_testprojekt_und_testvolumes(self):
+        lib = self.text("mig-e2e-lib.sh")
+        self.assertIn("MIG_PROJECT=nuorb-mig\n", lib)
+        self.assertIn("MIG_MODELS=nuorb-test_models\n", lib)
+        self.assertRegex(lib, r'case "\$MIG_VOL" in nuorb-mig\*\) ;; \*\)[^\n]*exit 2')   # Schutz gegen andere Werte
+        for name in ("mig-e2e.sh", "mig-fake-e2e.sh"):
+            vols = re.findall(r"^MIG_VOL=(\S+)$", self.text(name), re.M)
+            self.assertEqual(len(vols), 1, name)
+            self.assertTrue(vols[0].startswith("nuorb-mig"), name)
+        for name in self.SKRIPTE:
+            src = self.text(name)
+            for p in re.findall(r"docker compose -p (\S+)", src):
+                self.assertEqual(p, '"$MIG_PROJECT"', f"{name}: Projekt {p}")
+            for line in re.findall(r"^\s*docker volume rm.*$", src, re.M):
+                self.assertEqual(re.findall(r'"\$\{MIG_VOL\}_\w+"', line), re.findall(r'"[^"]*"', line), line)
+            self.assertNotRegex(src, r"down\s+(-\w*v|--volumes)", name)
+            self.assertNotRegex(src, r"\bprune\b|docker (rm|rmi|volume rm) [^\"$]", name)
+            self.assertNotRegex(src, r"\bnuorb_(data|state|models|ollama)\b", name)
+        # Volume-Namen in den erzeugten compose-Dateien: nur Testvolumes
+        for n in re.findall(r"^\s+name: (\S+)$", lib, re.M):
+            self.assertTrue(n.startswith("${MIG_VOL}_") or n == "$MIG_MODELS", n)
+
+    def test_keine_privaten_muster(self):
+        for name in (*self.SKRIPTE, "mig-e2e.py"):
+            src = self.text(name)
+            for muster in PRIVAT:
+                self.assertIsNone(re.search(muster, src, re.I), f"{name}: {muster}")
+            self.assertNotIn("/home/", src, name)
+            self.assertNotIn(".work/v078", src, name)
 
 
 if __name__ == "__main__":

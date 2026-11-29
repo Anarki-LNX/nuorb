@@ -1,5 +1,8 @@
 # shellcheck shell=sh
 # NuOrb-Server: gemeinsame Umgebung aller NuOrb-Dienste im Container (wird von den s6-run-Skripten eingelesen).
+# s6-overlay startet die Dienste mit umask 0 (H:hermes_cli/service_manager.py:449): ohne ausdrücklichen Modus würden
+# Ordner 0777 und Dateien 0666 (Befund B). Dienste mit eigener Vorgabe setzen sie danach (nuorb-policyd: 027).
+umask 022
 export HOME=/opt/nuorb/home NUORB_HOME=/opt/nuorb/home
 export HERMES_HOME=/opt/data HERMES_BIN=/opt/hermes/bin/hermes
 export NUORB_MODELS=/opt/models
@@ -8,7 +11,13 @@ export LANG=C.UTF-8
 : "${NUORB_LANG:=de}" "${UI_PORT:=8443}" "${ADMIN_PORT:=8444}" "${HERMES_API_PORT:=8642}" "${STT_ROUTER_PORT:=8178}"
 export NUORB_LANG UI_PORT ADMIN_PORT HERMES_API_PORT STT_ROUTER_PORT
 case "${NUORB_TLS:-selfsigned}" in off) SCHEME=http ;; *) SCHEME=https ;; esac
-D=/opt/data/nuorb
+# Ab v0.7.8: NuOrbs Zustand im eigenen Volume (gehört root, darunter nuorb/, hermes/, policy/; siehe app/nuorb_fsops.py).
+# Die Policy-Pfade (NUORB_POLICY_*) setzt das Dockerfile für alle Prozesse, auch für Hermes und seinen Hook.
+export NUORB_STATE_ROOT=/opt/nuorb-state
+D=$NUORB_STATE_ROOT/nuorb
+export NUORB_STATE=$D NUORB_HERMES_AREA=$NUORB_STATE_ROOT/hermes
+export NUORB_CONF=$D/config NUORB_WEATHER_CACHE=$NUORB_STATE_ROOT/hermes/cache/weather
+export NUORB_HFS_SOCKET=/run/nuorb-hfs/hfs.sock   # Hermes-Dateidienst (Panel ohne Fähigkeiten, app/nuorb_hfs.py)
 export UI_CERT_DIR=$D/certs ADMIN_CERTS=$D/certs
 export NUORB_SMARTHOME_MCP=/opt/nuorb/smarthome/smarthome_mcp.py   # Smart-Home-Modul im Image (Verwaltung: Testen/Schalten)
 # Host-IP für Firewall-Befehle der Verwaltung (im Bridge-Netz kennt der Container nur seine eigene IP):
@@ -29,6 +38,16 @@ export STT_ROUTER_HOST=127.0.0.1 PARAKEET_DIR=/opt/models/stt/sherpa-onnx-nemo-p
 export NUORB_UI_URL=$SCHEME://127.0.0.1:$UI_PORT ADMIN_URL=$SCHEME://127.0.0.1:$ADMIN_PORT
 # Ollama: keine erfundene Vorgabe mehr (früher http://ollama:11434 = optionales Profil, meist nicht aktiv).
 # Leer = Feld in der Einrichtung bleibt leer (Vorschlag nur, wenn das gebündelte Ollama-Profil läuft).
+# Ab v0.7.8 nimmt nuorb-init die NUORB_INIT_* aus container_environment und legt sie in /run/nuorb-init-env (root:nuorb
+# 0750). Nur die zwei unkritischen Werte (Ollama-Adresse, Modell) holen sich Prozesse, die den Ordner lesen dürfen
+# (nuorb: Panel, Oberfläche); für hermes ist der Ordner unlesbar, dort bleibt alles leer. Schlüssel werden nie geholt.
+for _n in OLLAMA_URL OLLAMA_MODEL; do
+  if [ -z "$(printenv "NUORB_INIT_$_n")" ] && [ -f "/run/nuorb-init-env/NUORB_INIT_$_n" ]; then
+    _v=$(cat "/run/nuorb-init-env/NUORB_INIT_$_n" 2>/dev/null) || _v=
+    if [ -n "$_v" ]; then export "NUORB_INIT_$_n=$_v"; fi
+  fi
+done
+unset _n _v
 export OLLAMA_URL="${NUORB_INIT_OLLAMA_URL:-}"
 export BRAIN_URL="${OLLAMA_URL:-http://127.0.0.1:11434}"; BRAIN_URL="${BRAIN_URL%/}/api/version"; export BRAIN_URL
 # Heimnetz, VPN (100.64/10) und Link-Local. Nicht das ganze 172.16.0.0/12 (Docker-Netze), sondern nur der eigene
@@ -47,3 +66,10 @@ export NUORB_MODE=live NUORB_FEATURE_ZUHAUSE="${NUORB_FEATURE_ZUHAUSE:-0}" NUORB
 export PATH="/opt/hermes/bin:/opt/hermes/.venv/bin:/command:/usr/local/bin:/usr/bin:/bin"
 # shellcheck disable=SC2034  # wird von den s6-run-Skripten nach dem Einlesen benutzt
 PY=/opt/nuorb/venv/bin/python
+# Einrichtungswerte NUORB_INIT_* (enthalten API-Schlüssel) aus der Umgebung nehmen: für Dienste, die als hermes laufen
+# (Hermes-Dateidienst, Spracherkennung). Deren /proc/<pid>/environ kann jeder Prozess von hermes lesen, auch die
+# Werkzeuge des Sprachmodells. Nicht in nuorb-init (first_run braucht sie) und nicht im Panel (liest die Ollama-Adresse).
+drop_init_env() {
+  for _v in $(env | sed -n 's/^\(NUORB_INIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$_v"; done
+  unset _v
+}

@@ -173,6 +173,17 @@ class UpdateAnfordern(unittest.TestCase):
         os.environ["NUORB_BUILD"] = "0.7.5"   # Erfolg bleibt sichtbar
         self.assertEqual(uc.state()["helper"]["status"]["state"], "done")
 
+    def test_abgelehnt_mit_grund_fuer_das_panel(self):
+        # A5: ohne gh lehnt die Hilfe ab; update-bar.js zeigt Zustand und Grund an
+        grund = ("not installed automatically: verifying v0.7.4 needs a current GitHub CLI (gh, cli.github.com, "
+                 "no login). Nothing was changed. Install gh, or update by command (Proxmox: update).")
+        self.hilfe({"state": "refused", "release": "v0.7.4", "time": "2026-11-29T08:45:44Z", "message": grund,
+                    "verified": ""})
+        hs = uc.state()["helper"]["status"]
+        self.assertEqual((hs["state"], hs["message"], hs["verified"]), ("refused", grund, ""))
+        os.environ["NUORB_BUILD"] = "0.7.4"   # danach von Hand aktualisiert: Hinweis verschwindet
+        self.assertIsNone(uc.state()["helper"]["status"])
+
     def test_symlinks_werden_nicht_gelesen(self):
         self.hilfe()
         (uc.CONTROL / "status" / "helper.json").unlink()

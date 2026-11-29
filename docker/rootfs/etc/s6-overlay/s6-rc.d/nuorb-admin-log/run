@@ -1,5 +1,4 @@
 #!/bin/sh
-# v0.7.5: ohne Fähigkeit. Der Arbeitsordner wird noch als root gesetzt, s6-log schreibt dann relativ (.) in den Log-Ordner,
-# ohne /opt/data (0700, Hermes) durchlaufen zu müssen. Bei jedem Neustart neu.
-cd /opt/data/nuorb/logs/admin || exit 1
+# Ohne Fähigkeit, als nuorb. Ab v0.7.8 im Zustands-Volume (Einhängepunkt gehört root, nuorb kommt ohne Sonderrechte hin).
+cd /opt/nuorb-state/nuorb/logs/admin || exit 1
 exec setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=-all s6-log -b -- n5 s2000000 T .

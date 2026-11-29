@@ -1,0 +1,636 @@
+"""Unit-Tests für den Policy-Dienst (v0.7.8, H1/H3/M2/M3/M4): docker/app/nuorb_policyd.py.
+
+Die Entscheidungen sind reine Funktionen (decide, rules_state, home_targets) und werden ohne Socket geprüft. Dazu
+handle() mit Zustand in einem Temp-Ordner und ein echter Dienst auf einem Unix-Socket mit dem Client nuorb_policy.py.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import stat
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from _lade import APP, lade, temp_ordner
+
+T = temp_ordner("policyd")
+SOCK_DIR = Path(tempfile.mkdtemp(prefix="np", dir=os.environ.get("NUORB_TEST_TMP")))   # kurzer Pfad (108 Zeichen)
+ENV = {"HERMES_HOME": str(T), "NUORB_POLICY_RULES": str(T / "pol/rules.json"), "NUORB_POLICY_STATE": str(T / "pol/state"),
+       "NUORB_POLICY_SOCKET": str(SOCK_DIR / "s")}
+pd = lade("nuorb_policyd_test", APP / "nuorb_policyd.py", ENV)
+cl = lade("nuorb_policy_client_test", APP / "nuorb_policy.py", ENV)
+
+NO_RULES = pd.rules_state(None)
+
+
+def fake_resolver(host):
+    ip = pd.parse_ip(host)
+    if ip is not None:
+        return (ip,)
+    return {"localhost": (ipaddress.ip_address("127.0.0.1"),), "router.example": (ipaddress.ip_address("192.168.1.50"),),
+            "rebind.example": (ipaddress.ip_address("127.0.0.1"),)}.get(host, (ipaddress.ip_address("93.184.215.14"),))
+
+
+def entscheide(tool, args=None, *, session="api-1", event="pre", rules=NO_RULES, mode="narrow", mark=None,
+               targets=frozenset(), extra=None):
+    payload = {"tool_name": tool, "tool_input": args or {}, "session_id": session, "extra": extra or {}}
+    return pd.decide(event, payload, rules=rules, mode=mode, mark=mark, targets=set(targets), now_ns=1,
+                     resolver=fake_resolver)
+
+
+def aktion(d):
+    return (d["directive"] or {}).get("action")
+
+
+class Klassen(unittest.TestCase):
+    def test_unbekannte_werkzeuge_haben_wirkung_und_markieren(self):   # Default-deny
+        self.assertTrue(pd.is_effect("plugin_neu"))
+        self.assertTrue(pd.is_source("plugin_neu", {}))
+        self.assertFalse(pd.is_effect("web_search"))
+        self.assertFalse(pd.is_effect("mcp__smarthome__geraete"))
+        self.assertTrue(pd.is_effect("mcp__fremd__lesen"))
+
+    def test_quellen_fremder_inhalte(self):   # M2
+        for tool in ("web_search", "web_extract", "read_file", "search_files", "vision_analyze", "session_search",
+                     "browser_exec", "delegate_task", "mcp__fremd__x", "manage_connections", "connectors__gh__issues"):
+            self.assertTrue(pd.is_source(tool, {}), tool)
+        for tool in ("memory", "todo_list", "skills_list", "mcp__smarthome__geraete", "mcp__wetter__wetter",
+                     "mcp__smarthome_schalten__schalten", "mcp__nuorb__name_setzen", "write_file"):
+            self.assertFalse(pd.is_source(tool, {}), tool)
+
+    def test_skill_view_nur_fremde_skills(self):
+        self.assertTrue(pd.is_source("skill_view", {"name": "irgendwas-vom-hub"}))
+        self.assertFalse(pd.is_source("skill_view", {"name": "wetter"}))
+
+    def test_cronjob_run_und_list_bringen_fremde_ausgaben(self):
+        self.assertTrue(pd.is_source("cronjob_manage", {"action": "run", "job_id": "a"}))
+        self.assertTrue(pd.is_source("cronjob_manage", {"action": "list"}))
+        self.assertFalse(pd.is_source("cronjob_manage", {"action": "create"}))
+
+
+class Entscheidung(unittest.TestCase):
+    def test_ohne_marke_keine_karte(self):
+        self.assertIsNone(aktion(entscheide("mcp__smarthome_schalten__schalten", {"name": "Licht"})))
+        self.assertIsNone(aktion(entscheide("cronjob_manage", {"action": "create", "prompt": "x", "schedule": "1h"})))
+
+    def test_nach_fremdem_inhalt_karte(self):
+        d = entscheide("memory", {"action": "add"}, mark={"tool": "web_extract"})
+        self.assertEqual(aktion(d), "approve")
+        self.assertIn("web_extract", d["directive"]["message"])
+        self.assertNotEqual(d["directive"]["rule_key"], "memory")   # kein „immer erlauben“
+
+    def test_lesende_werkzeuge_markieren_schon_vor_der_ausfuehrung(self):   # M2: post darf ausfallen
+        d = entscheide("web_extract", {"urls": ["https://example.org"]})
+        self.assertIsNone(aktion(d))
+        self.assertTrue(d["set_mark"])
+        self.assertFalse(entscheide("todo_list")["set_mark"])
+
+    def test_eng_sperrt_terminal_und_co_unabhaengig_von_regeln(self):   # H1 zweite Schicht
+        allow_all = pd.rules_state(json.dumps({"rules": [{"match": "*", "level": "allow"}]}))
+        for tool in ("terminal", "execute_code", "write_file", "browser_exec", "delegate_task", "read_file",
+                     "computer_use", "kanban_create"):
+            self.assertEqual(aktion(entscheide(tool, rules=allow_all)), "block", tool)
+            self.assertNotEqual(aktion(entscheide(tool, rules=allow_all, mode="extended")), "block", tool)
+
+    def test_unbekannter_modus_ist_eng(self):
+        self.assertEqual(aktion(entscheide("terminal", {"command": "ls"}, mode="kaputt")), "block")
+
+    def test_eigene_skills_nicht_aenderbar(self):
+        d = entscheide("skill_manage", {"operations": [{"action": "patch", "name": "smarthome", "content": "x"}]})
+        self.assertEqual(aktion(d), "block")
+        self.assertIsNone(aktion(entscheide("skill_manage", {"operations": [{"action": "create", "name": "neu", "content": "x"}]})))
+
+    def test_payload_ohne_werkzeug_wird_blockiert(self):
+        self.assertEqual(aktion(pd.decide("pre", {}, rules=NO_RULES, mode="narrow", mark=None, targets=set(), now_ns=1)),
+                         "block")
+
+    def test_zeitlimit(self):
+        r = pd.rules_state(json.dumps({"rules": [{"match": "terminal", "level": "allow", "timeout": 30}]}))
+        d = entscheide("terminal", {"command": "sleep 1", "timeout": 600}, rules=r, mode="extended")
+        self.assertEqual(d["directive"], {"action": "modify", "args": {"command": "sleep 1", "timeout": 30}})
+        self.assertIsNone(aktion(entscheide("terminal", {"command": "sleep 1", "timeout": 5}, rules=r, mode="extended")))
+
+
+class Unbeaufsichtigt(unittest.TestCase):
+    """Cron, Kanban, ohne Sitzung: niemand kann eine Karte beantworten, confirm wird zu Ablehnung."""
+
+    def test_erkennung(self):
+        self.assertEqual(pd.unattended({"session_id": "cron_abc_20261129_070000"}), "cron run")
+        self.assertEqual(pd.unattended({"session_id": ""}), "no session")
+        self.assertEqual(pd.unattended({"session_id": "x", "extra": {"kanban_task_id": "t1"}}), "kanban worker")
+        self.assertIsNone(pd.unattended({"session_id": "nuorb-ui-20261129-0700-abc123"}))
+
+    def test_confirm_wird_ablehnung(self):
+        r = pd.rules_state(json.dumps({"rules": [{"match": "mcp__smarthome_schalten__*", "level": "confirm"}]}))
+        d = entscheide("mcp__smarthome_schalten__schalten", rules=r, session="cron_job1_20261129_070000")
+        self.assertEqual(aktion(d), "block")
+        self.assertIn("nobody is present", d["directive"]["message"])
+
+    def test_wirkung_gilt_unbeaufsichtigt_als_nach_fremdem_inhalt(self):
+        # Der Auftrag eines Jobs kann fremden Text tragen (context_from, Skript-Ausgabe), ohne Werkzeugaufruf
+        self.assertEqual(aktion(entscheide("memory", {"action": "add"}, session="cron_j_1")), "block")
+        self.assertIsNone(aktion(entscheide("memory", {"action": "add"}, session="nuorb-ui-1")))
+        self.assertIsNone(aktion(entscheide("web_search", {"query": "x"}, session="cron_j_1")))   # lesen bleibt
+
+    def test_ausdrueckliches_allow_gilt_auch_unbeaufsichtigt(self):
+        r = pd.rules_state(json.dumps({"rules": [{"match": "memory", "level": "allow"}]}))
+        self.assertIsNone(aktion(entscheide("memory", rules=r, session="cron_j_1")))
+
+    def test_kaputte_regeln_unbeaufsichtigt_ablehnung(self):
+        self.assertEqual(aktion(entscheide("cronjob_manage", {"action": "pause"}, rules=pd.rules_state("{kaputt"),
+                                           session="")), "block")
+
+
+class CronJobs(unittest.TestCase):
+    """H1: cronjob_manage mit Skript, no_agent, Monitor-Skript, workdir oder zusätzlichen Toolsets."""
+
+    def test_eng_abgelehnt(self):
+        for args in ({"action": "create", "schedule": "1h", "prompt": "x", "enabled_toolsets": ["terminal"]},
+                     {"action": "create", "schedule": "1h", "script": "a.sh", "no_agent": True},
+                     {"action": "update", "job_id": "j", "workdir": "/opt/data"},
+                     {"action": "create", "schedule": "1h", "prompt": "x", "monitor": "check.py"},
+                     {"action": "create", "schedule": "1h", "prompt": "x", "enabled_toolsets": ["hermes-cli"]}):
+            self.assertEqual(aktion(entscheide("cronjob_manage", args)), "block", args)
+
+    def test_eng_harmlose_jobs_frei(self):
+        for args in ({"action": "create", "schedule": "every day at 7am", "prompt": "Wetter"},
+                     {"action": "create", "schedule": "1h", "prompt": "x", "enabled_toolsets": ["web"]},
+                     {"action": "create", "schedule": "1h", "prompt": "x", "monitor": "https://example.org/feed"},
+                     {"action": "pause", "job_id": "j"}):
+            self.assertIsNone(aktion(entscheide("cronjob_manage", args)), args)
+
+    def test_erweitert_immer_mit_karte(self):
+        d = entscheide("cronjob_manage", {"action": "create", "schedule": "1h", "script": "a.sh"}, mode="extended")
+        self.assertEqual(aktion(d), "approve")
+        self.assertIn("script", d["directive"]["message"])
+
+
+class Regeln(unittest.TestCase):
+    """M3: Fehler in rules.json führen nie zu „allow“ für Werkzeuge mit Wirkung."""
+
+    def test_fehlende_datei_standards(self):
+        st = pd.rules_state(None)
+        self.assertEqual((st["status"], st["degraded"]), ("missing", False))
+        self.assertIsNone(aktion(entscheide("memory", rules=st)))
+
+    def test_kaputtes_json_alles_mit_wirkung_bestaetigen(self):
+        st = pd.rules_state("{kaputt")
+        self.assertTrue(st["degraded"])
+        self.assertEqual(aktion(entscheide("memory", rules=st)), "approve")
+        self.assertEqual(aktion(entscheide("mcp__smarthome_schalten__schalten", rules=st)), "approve")
+        self.assertIsNone(aktion(entscheide("web_search", rules=st)))   # lesen bleibt erlaubt
+
+    def test_falsche_form(self):
+        for text in ("[]", '{"rules": "alles"}', "null"):
+            self.assertTrue(pd.rules_state(text)["degraded"], text)
+
+    def test_ungueltige_regel_bleibt_deny_fuer_ihr_muster(self):
+        st = pd.rules_state(json.dumps({"rules": [{"match": "memory", "level": "verbieten"},
+                                                  {"match": "web_search", "level": "deny"}]}))
+        self.assertEqual(st["status"], "partial")
+        self.assertFalse(st["degraded"])
+        self.assertEqual(aktion(entscheide("memory", rules=st)), "block")
+        self.assertEqual(aktion(entscheide("web_search", rules=st)), "block")
+        self.assertIsNone(aktion(entscheide("todo_list", rules=st)))
+        self.assertIn("invalid rules act as deny", st["problem"])
+
+    def test_ungueltige_regel_ohne_muster_macht_vorsichtig(self):
+        st = pd.rules_state(json.dumps({"rules": [{"level": "deny"}, {"match": "memory", "level": "allow"}]}))
+        self.assertTrue(st["degraded"])
+        self.assertEqual(aktion(entscheide("memory", rules=st)), "approve")   # allow für Wirkung gilt nicht mehr
+
+    def test_reihenfolge_bleibt(self):
+        st = pd.rules_state(json.dumps({"rules": [{"match": "mcp__fremd__harmlos", "level": "allow"},
+                                                  {"match": "mcp__fremd__*", "level": "deny"}]}))
+        self.assertIsNone(aktion(entscheide("mcp__fremd__harmlos", rules=st)))
+        self.assertEqual(aktion(entscheide("mcp__fremd__anderes", rules=st)), "block")
+
+    def test_outside_markiert(self):
+        st = pd.rules_state(json.dumps({"rules": [{"match": "mcp__smarthome__geraete", "level": "allow", "outside": True}]}))
+        self.assertTrue(entscheide("mcp__smarthome__geraete", rules=st)["set_mark"])
+
+    def test_admin_pruefung_wie_bisher(self):
+        _, err = pd.parse_rules({"rules": [{"match": "x", "level": "allow", "timeout": 0}, {"match": "y", "level": "allow", "foo": 1}]})
+        self.assertEqual(len(err), 2)
+        rules, err = pd.parse_rules({"rules": [{"match": "x", "level": "confirm", "timeout": 60, "note": "ok"}]})
+        self.assertEqual((len(rules), err), (1, []))
+
+
+class Heimnetz(unittest.TestCase):
+    """M4: Normalisierung mit ipaddress statt Textsuche. Nur eine Zusatzschicht (siehe Kommentar im Dienst)."""
+
+    ALLOWED = {("192.168.1.50", 11434), ("127.0.0.1", 18434)}
+
+    def ziele(self, text, shell=True):
+        return pd.home_targets(text, self.ALLOWED, shell=shell, resolver=fake_resolver)
+
+    def test_adressformen(self):
+        for cmd in ("curl http://127.1:8642/", "curl http://0x7f000001/", "curl http://2130706433/",
+                    "curl http://0177.0.0.1/", "curl http://0x7f.1/", "curl http://[::1]:8443/",
+                    "curl http://[::ffff:127.0.0.1]/", "curl http://[::ffff:7f00:1]/", "curl http://[fe80::1%25eth0]/",
+                    "curl http://[fd00::5]/", "curl http://169.254.169.254/latest/meta-data/",
+                    "curl http://localhost:8642/v1/runs", "curl http://homeassistant.local:8123",
+                    "curl http://rebind.example/", "curl http://router.example:22/", "curl http://[64:ff9b::7f00:1]/",
+                    "curl http://[2002:7f00:1::]/", "curl http://100.64.1.2/", "curl http://0.0.0.0:8642/",
+                    "nc 127.1 8642", "ping 0x7f000001", "curl 2130706433", "wget 172.16.0.5", "nc ::1 8642",
+                    "curl 127.0.0.1:8444", "ssh fritz.box", "curl [::1]:8642"):
+            self.assertTrue(self.ziele(cmd), cmd)
+
+    def test_eingetragene_ziele_frei(self):
+        self.assertEqual(self.ziele("curl http://192.168.1.50:11434/api/tags"), [])
+        self.assertEqual(self.ziele("curl http://127.0.0.1:18434/v1/models"), [])
+        self.assertEqual(self.ziele("ping 192.168.1.50"), [])   # ohne Port: Host steht in der Konfiguration
+
+    def test_eingetragene_loopback_gibt_nicht_den_container_frei(self):
+        self.assertTrue(self.ziele("curl http://127.0.0.1:8642/v1/runs"))
+        self.assertTrue(self.ziele("curl 127.0.0.1"))
+        self.assertTrue(self.ziele("curl http://192.168.1.50:22/"))
+
+    def test_interne_dienste_nie_freigebbar(self):
+        erlaubt = {("127.0.0.1", 8642)}
+        self.assertTrue(pd.home_targets("curl http://127.0.0.1:8642/v1/runs", erlaubt, resolver=fake_resolver))
+        self.assertTrue(pd.home_targets("curl http://169.254.169.254/", {("169.254.169.254", 80)}, resolver=fake_resolver))
+
+    def test_keine_fehlalarme_in_code_und_shell(self):
+        for text in ("sleep 10", "x = a[::2] + b[1::2]", "ratio = 0.5", "mask = 0x10", "timeout 60",
+                     "python3 -c 'print(1.5)'", "version 1.2.3", "echo 12:30", "std::cout << 1", "sleep 10.5",
+                     "curl https://93.184.215.14/", "curl https://example.org/a?b=1", "head -c 4096 f.txt"):
+            self.assertEqual(self.ziele(text, shell=False), [], text)
+        self.assertEqual(self.ziele("sleep 10.5"), [])
+
+    def test_parser(self):
+        self.assertEqual(str(pd.parse_ipv4_loose("127.1")), "127.0.0.1")
+        self.assertEqual(str(pd.parse_ipv4_loose("0x7f.0.0.1")), "127.0.0.1")
+        self.assertEqual(str(pd.parse_ipv4_loose("017700000001")), "127.0.0.1")
+        self.assertEqual(str(pd.parse_ipv4_loose("172.1048581")), "172.16.0.5")
+        self.assertIsNone(pd.parse_ipv4_loose("256.1.1.1"))
+        self.assertIsNone(pd.parse_ipv4_loose("1.2.3.4.5"))
+        self.assertIsNone(pd.parse_ipv4_loose("08.1"))
+        self.assertTrue(pd.internal_ip(ipaddress.ip_address("::ffff:192.168.1.50")))
+        self.assertFalse(pd.internal_ip(ipaddress.ip_address("2606:4700::1111")))
+
+    def test_python_und_browser(self):
+        d = entscheide("execute_code", {"code": "import urllib.request; urllib.request.urlopen('http://0x7f000001:8642')"},
+                       mode="extended")
+        self.assertEqual(aktion(d), "block")
+        self.assertEqual(aktion(entscheide("browser_exec", {"code": "goto('http://172.16.0.6/admin')"}, mode="extended")),
+                         "block")
+        self.assertIsNone(aktion(entscheide("web_search", {"query": "127.0.0.1 router"})))   # web_* prüft Hermes selbst
+
+    def test_allow_regel_hebt_heimnetz_sperre_nicht_auf(self):
+        r = pd.rules_state(json.dumps({"rules": [{"match": "terminal", "level": "allow"}]}))
+        self.assertEqual(aktion(entscheide("terminal", {"command": "curl http://127.1:8642"}, rules=r, mode="extended")),
+                         "block")
+
+
+class Vererbung(unittest.TestCase):
+    """M2: Unteragenten (delegate_task) tragen die conversation_id der Eltern."""
+
+    def test_schluessel(self):
+        keys = pd.session_keys({"session_id": "kind-1", "extra": {"conversation_id": "eltern-0"}})
+        self.assertEqual(keys, ["kind-1", "eltern-0"])
+        self.assertEqual(pd.session_keys({"session_id": "a", "extra": {"conversation_id": "a"}}), ["a"])
+
+
+class Dienst(unittest.TestCase):
+    """handle() mit echtem Zustand im Temp-Ordner (ohne Socket)."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="state-", dir=T))
+        self.store = pd.Store(self.dir / "state")
+        self.store.prepare()
+        self.rules = self.dir / "rules.json"
+        self.mode = self.dir / "mode.json"
+
+    def frage(self, op, tool, args=None, session="api-1", extra=None, now=1000.0):
+        req = {"op": op, "payload": {"tool_name": tool, "tool_input": args or {}, "session_id": session,
+                                     "extra": extra or {}}}
+        return pd.handle(req, self.store, rules_path=self.rules, mode_path=self.mode, now=now)
+
+    DENY = '{"rules": [{"match": "web_search", "level": "deny"}]}'
+
+    def neu_fragen(self, store, tool, session):
+        return pd.handle({"op": "pre", "payload": {"tool_name": tool, "tool_input": {}, "session_id": session}},
+                         store, rules_path=self.rules, mode_path=self.mode, now=1000.0)
+
+    def test_letzter_gueltiger_stand_deny_bleibt_bei_kaputter_datei(self):   # A8-Rest
+        self.rules.write_text(self.DENY)
+        self.assertEqual(self.frage("pre", "web_search")["directive"]["action"], "block")
+        self.rules.write_text("{kaputt")
+        self.assertEqual(self.frage("pre", "web_search", session="s2")["directive"]["action"], "block")
+        # degraded wie bisher: Wirkung braucht Bestätigung
+        self.assertEqual(self.frage("pre", "memory", {"action": "add"}, session="s3")["directive"]["action"], "approve")
+        self.assertIsNone(self.frage("pre", "web_extract", session="s4")["directive"])   # andere lesende Werkzeuge frei
+
+    def test_fuer_hermes_schreibbar_deny_bleibt(self):
+        self.rules.write_text(self.DENY)
+        self.frage("pre", "web_search")
+        self.rules.write_text('{"rules": []}')
+        os.chmod(self.rules, 0o666)   # world-writable gilt als für hermes schreibbar
+        self.assertEqual(self.frage("pre", "web_search", session="s2")["directive"]["action"], "block")
+
+    def test_teilweise_kaputt_deny_bleibt(self):   # Zusatz: partial mit degraded (Regel ohne lesbares match)
+        self.rules.write_text(self.DENY)
+        self.frage("pre", "web_search")
+        self.rules.write_text('{"rules": [{"level": "allow"}, {"match": "todo_*", "level": "deny"}]}')
+        self.assertEqual(self.frage("pre", "web_search", session="s2")["directive"]["action"], "block")
+        self.assertEqual(self.frage("pre", "todo_list", session="s3")["directive"]["action"], "block")   # lesbare bleibt
+
+    def test_ohne_gueltigen_stand_wie_bisher(self):
+        self.rules.write_text("{kaputt")
+        self.assertIsNone(self.frage("pre", "web_search")["directive"])
+        self.assertEqual(self.frage("pre", "memory", {"action": "add"}, session="s2")["directive"]["action"], "approve")
+
+    def test_neustart_mit_kaputter_datei_und_kopie(self):
+        self.rules.write_text(self.DENY)
+        self.frage("pre", "web_search")
+        self.assertTrue((self.dir / "state/rules-lkg.json").exists())
+        self.rules.write_text("{kaputt")
+        neu = pd.Store(self.dir / "state")   # neuer Dienstprozess
+        self.assertEqual(self.neu_fragen(neu, "web_search", "n1")["directive"]["action"], "block")
+
+    def test_kopie_fuer_hermes_schreibbar_zaehlt_nicht(self):
+        self.rules.write_text(self.DENY)
+        self.frage("pre", "web_search")
+        os.chmod(self.dir / "state/rules-lkg.json", 0o666)
+        self.rules.write_text("{kaputt")
+        neu = pd.Store(self.dir / "state")
+        self.assertIsNone(self.neu_fragen(neu, "web_search", "n1")["directive"])
+
+    def test_marke_im_pre_gilt_fuer_die_naechste_wirkung(self):
+        self.assertEqual(self.frage("pre", "web_extract")["directive"], None)
+        self.assertEqual(self.frage("pre", "memory", {"action": "add"})["directive"]["action"], "approve")
+        self.assertIsNone(self.frage("pre", "memory", {"action": "add"}, session="andere")["directive"])
+
+    def test_post_markiert_auch(self):
+        self.frage("post", "session_search", session="p1")
+        self.assertEqual(self.frage("pre", "memory", session="p1")["directive"]["action"], "approve")
+
+    def test_kind_erbt_marke_der_eltern_und_umgekehrt(self):
+        self.frage("pre", "web_search", session="eltern", extra={"conversation_id": "eltern"})
+        d = self.frage("pre", "memory", session="kind", extra={"conversation_id": "eltern"})
+        self.assertEqual(d["directive"]["action"], "approve")
+        self.frage("pre", "web_search", session="kind2", extra={"conversation_id": "eltern2"})
+        self.assertEqual(self.frage("pre", "memory", session="eltern2", extra={"conversation_id": "eltern2"})
+                         ["directive"]["action"], "approve")
+
+    def test_marke_laeuft_ab(self):
+        self.frage("pre", "web_search", now=1000.0)
+        self.assertIsNone(self.frage("pre", "memory", now=1000.0 + pd.MARK_TTL + 1)["directive"])
+
+    def test_kaputte_marke_zaehlt_als_markiert(self):
+        self.frage("pre", "web_search", session="k1")
+        for f in (self.dir / "state/marks").glob("*.json"):
+            f.write_text("{kaputt")
+        self.assertEqual(self.frage("pre", "memory", session="k1")["directive"]["action"], "approve")
+
+    def test_marke_nicht_schreibbar_quelle_blockiert(self):
+        if os.geteuid() == 0:
+            self.skipTest("läuft als root")
+        os.chmod(self.dir / "state/marks", 0o500)
+        try:
+            self.assertEqual(self.frage("pre", "web_search", session="w1")["directive"]["action"], "block")
+            self.assertFalse(self.frage("post", "web_search", session="w1")["ok"])   # post meldet den Fehler
+            self.assertIsNone(self.frage("pre", "todo_list", session="w1")["directive"])
+        finally:
+            os.chmod(self.dir / "state/marks", 0o750)
+
+    def test_protokoll_schwaerzt_und_hasht(self):
+        self.frage("pre", "web_search", {"query": "x", "api_key": "geheim",
+                                         "q": "Authorization: Bearer abcdefghijklmnop"}, session="meine-sitzung")
+        line = json.loads((self.dir / "state/log.jsonl").read_text().splitlines()[-1])
+        self.assertNotIn("abcdefghijklmnop", line["args"])
+        self.assertNotIn("geheim", line["args"])
+        self.assertNotIn("meine-sitzung", json.dumps(line))
+
+    def test_regeldatei_und_modus(self):
+        self.rules.write_text(json.dumps({"rules": [{"match": "web_search", "level": "deny"}]}))
+        self.assertEqual(self.frage("pre", "web_search")["directive"]["action"], "block")
+        self.assertEqual(self.frage("pre", "terminal", {"command": "ls"})["directive"]["action"], "block")   # kein mode.json
+        self.mode.write_text(json.dumps({"mode": "extended"}))
+        self.assertIsNone(self.frage("pre", "terminal", {"command": "ls"})["directive"])
+
+    def test_regeldatei_fuer_alle_schreibbar_gilt_als_manipuliert(self):   # H3
+        self.rules.write_text(json.dumps({"rules": [{"match": "*", "level": "allow"}]}))
+        os.chmod(self.rules, 0o666)
+        self.mode.write_text(json.dumps({"mode": "extended"}))
+        os.chmod(self.mode, 0o666)
+        d = self.frage("pre", "memory", session="h3")
+        self.assertEqual(d["directive"]["action"], "approve")
+        self.assertIn("not trustworthy", d["directive"]["message"])
+        self.assertEqual(self.frage("pre", "terminal", {"command": "ls"})["directive"]["action"], "block")   # narrow
+        self.assertIn("rules-problem", (self.dir / "state/log.jsonl").read_text())
+
+    def test_regeldatei_des_subjekts_gilt_als_manipuliert(self):
+        self.rules.write_text(json.dumps({"rules": []}))
+        ids = (os.getuid(), {os.getgid()})   # als wäre der Testbenutzer hermes
+        self.assertIn("writable", pd.untrusted(self.rules, ids))
+        self.assertIsNone(pd.untrusted(self.rules, (os.getuid() + 12345, {os.getgid() + 12345})))
+        link = self.dir / "link.json"
+        link.symlink_to(self.rules)
+        self.assertIn("not a regular file", pd.untrusted(link, (os.getuid() + 1, set())))
+
+    def test_unbekannte_op_und_ping(self):
+        self.assertEqual(pd.handle({"op": "ping"}, self.store)["pong"], True)
+        self.assertFalse(pd.handle({"op": "clear"}, self.store)["ok"])   # Marken löschen geht nicht über den Socket
+        self.assertFalse(pd.handle([1], self.store)["ok"])
+
+    def test_admin_loescht_marken(self):
+        self.frage("pre", "web_search", session="c1")
+        self.assertEqual(pd.clear_marks(self.dir / "state"), 1)
+        self.assertIsNone(self.frage("pre", "memory", session="c1")["directive"])
+
+    def test_zustand_fuer_subjekt_schreibbar_startet_nicht(self):
+        os.chmod(self.dir / "state", 0o777)
+        try:
+            self.assertIn("writable", pd.untrusted_state(self.store))
+        finally:
+            os.chmod(self.dir / "state", 0o750)
+
+
+class SocketUndClient(unittest.TestCase):
+    """Echter Dienst auf einem Unix-Socket, Client wie von Hermes aufgerufen; Fail-closed-Fälle des Clients."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sock = SOCK_DIR / "s"
+        cls.dir = Path(tempfile.mkdtemp(prefix="sock-", dir=T))
+        cls.stop, ready = threading.Event(), threading.Event()
+        cls.th = threading.Thread(target=pd.serve, args=(cls.sock, pd.Store(cls.dir / "state"), ready, cls.stop),
+                                  daemon=True)
+        cls.th.start()
+        assert ready.wait(5)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop.set()
+        cls.th.join(5)
+
+    def rufe(self, event, payload, path=None, timeout=3.0):
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        return cl.run(event, raw, str(path or self.sock), timeout)
+
+    def test_socket_ist_fuer_den_ordner_gedacht(self):
+        self.assertTrue(stat.S_ISSOCK(os.lstat(self.sock).st_mode))
+
+    def test_erlaubt_und_markiert(self):
+        out, code = self.rufe("pre", {"tool_name": "web_search", "tool_input": {"query": "x"}, "session_id": "sc1"})
+        self.assertEqual((out, code), ("", 0))
+        out, code = self.rufe("pre", {"tool_name": "memory", "tool_input": {"action": "add"}, "session_id": "sc1"})
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["action"], "approve")
+
+    def test_post_gibt_nie_eine_anweisung_aus(self):
+        out, code = self.rufe("post", {"tool_name": "web_search", "tool_input": {}, "session_id": "sc2"})
+        self.assertEqual((out, code), ("", 0))
+
+    def test_dienst_weg_blockiert(self):
+        out, code = self.rufe("pre", {"tool_name": "todo_list", "session_id": "x"}, path=SOCK_DIR / "fehlt")
+        self.assertEqual(code, 2)   # Exit 2 blockiert in Hermes immer (H:agent/shell_hooks.py:598-604)
+        self.assertEqual(json.loads(out)["action"], "block")
+        out, code = self.rufe("post", {"tool_name": "web_search", "session_id": "x"}, path=SOCK_DIR / "fehlt")
+        self.assertEqual((out, code), ("", 1))
+
+    def test_zeitueberschreitung_blockiert(self):
+        import socket as so
+        p = SOCK_DIR / "stumm"
+        srv = so.socket(so.AF_UNIX, so.SOCK_STREAM)
+        srv.bind(str(p))
+        srv.listen(1)
+        try:
+            out, code = self.rufe("pre", {"tool_name": "todo_list", "session_id": "x"}, path=p, timeout=0.3)
+            self.assertEqual(code, 2)
+            self.assertIn("timeout", json.loads(out)["message"])
+        finally:
+            srv.close()
+            p.unlink()
+
+    def test_kaputte_antwort_blockiert(self):
+        import socket as so
+        p = SOCK_DIR / "kaputt"
+        srv = so.socket(so.AF_UNIX, so.SOCK_STREAM)
+        srv.bind(str(p))
+        srv.listen(4)
+
+        def antworte(texte):
+            for t in texte:
+                c, _ = srv.accept()
+                c.recv(65536)
+                c.sendall(t)
+                c.close()
+        texte = [b"kein json\n", b'{"ok": true, "directive": {"action": "allow"}}\n',
+                 b'{"ok": true, "directive": {"action": "block"}}\n', b'{"ok": false, "error": "x"}\n']
+        th = threading.Thread(target=antworte, args=(texte,), daemon=True)
+        th.start()
+        try:
+            for _ in texte:
+                out, code = self.rufe("pre", {"tool_name": "todo_list", "session_id": "x"}, path=p)
+                self.assertEqual(code, 2, out)
+                self.assertEqual(json.loads(out)["action"], "block")
+        finally:
+            th.join(2)
+            srv.close()
+            p.unlink()
+
+    def test_kaputte_eingabe_blockiert(self):
+        out, code = self.rufe("pre", "{nicht json")
+        self.assertEqual(code, 2)
+        out, code = self.rufe("pre", "[1, 2]")
+        self.assertEqual(code, 2)
+
+    def test_konfigurierte_ziele_kommen_mit(self):
+        (T / "config.yaml").write_text("model:\n  base_url: http://192.168.1.50:11434/v1\n")
+        self.assertIn(["192.168.1.50", 11434], cl.configured_targets())
+
+
+class Ueberlast(unittest.TestCase):
+    """A7: DNS mit Zeitlimit und außerhalb des Locks, Verbindungen begrenzt (fail closed)."""
+
+    def test_dns_zeitlimit_wirft(self):
+        gate = threading.Event()
+        orig = pd.socket.getaddrinfo
+        pd.socket.getaddrinfo = lambda *a, **k: (gate.wait(5), [])[1]
+        try:
+            with self.assertRaises(pd.DnsTimeout):
+                pd._getaddrinfo("langsam.example", 0.1)
+        finally:
+            gate.set()
+            pd.socket.getaddrinfo = orig
+
+    def test_zu_viele_haengende_aufloesungen(self):
+        gate = threading.Event()
+        orig = pd.socket.getaddrinfo
+        pd.socket.getaddrinfo = lambda *a, **k: (gate.wait(5), [])[1]
+        try:
+            for _ in range(8):
+                with self.assertRaises(pd.DnsTimeout):
+                    pd._getaddrinfo("x.example", 0.01)
+            with self.assertRaises(pd.DnsTimeout):   # neunte: gar kein Thread mehr
+                pd._getaddrinfo("x.example", 0.01)
+        finally:
+            gate.set()
+            pd.socket.getaddrinfo = orig
+            for _ in range(100):   # Hilfsthreads auslaufen lassen
+                if pd._dns_slots.acquire(blocking=False):
+                    pd._dns_slots.release()
+                    if pd._dns_slots._value == 8:
+                        break
+                threading.Event().wait(0.05)
+
+    def test_handle_ok_false_bei_dns_problem_ausserhalb_des_locks(self):
+        store = pd.Store(Path(tempfile.mkdtemp(prefix="ue-", dir=T)) / "state")
+        orig = pd.resolve
+        seen = {}
+
+        def slow(host):
+            seen["gesperrt"] = store.lock.locked()
+            raise pd.DnsTimeout(host)
+        pd.resolve = slow
+        try:
+            r = pd.handle({"op": "pre", "payload": {"tool_name": "terminal", "session_id": "u1",
+                                                    "tool_input": {"command": "curl http://a.example/x"}}}, store)
+        finally:
+            pd.resolve = orig
+        self.assertFalse(r["ok"])
+        self.assertIs(seen["gesperrt"], False)
+
+    def test_zu_viele_namen(self):
+        cmd = " ".join(f"http://h{i}.example/" for i in range(pd.MAX_DNS_NAMES + 1))
+        with self.assertRaises(pd.DnsTimeout):
+            pd.prefetch_dns({"tool_name": "terminal", "tool_input": {"command": cmd}}, resolver=lambda h: ())
+
+    def test_verbindungslimit(self):
+        import socket as so
+        sock = SOCK_DIR / "ue"
+        stop, ready = threading.Event(), threading.Event()
+        old = pd.MAX_CONNECTIONS
+        pd.MAX_CONNECTIONS = 2
+        th = threading.Thread(target=pd.serve, args=(sock, pd.Store(Path(tempfile.mkdtemp(dir=T)) / "state"), ready, stop),
+                              daemon=True)
+        th.start()
+        self.assertTrue(ready.wait(5))
+        held = []
+        try:
+            for _ in range(2):   # zwei Verbindungen ohne Anfrage belegen die Plätze
+                c = so.socket(so.AF_UNIX)
+                c.connect(str(sock))
+                held.append(c)
+            threading.Event().wait(0.3)
+            c = so.socket(so.AF_UNIX)
+            c.settimeout(3)
+            c.connect(str(sock))
+            held.append(c)
+            self.assertEqual(json.loads(c.makefile().readline()), {"ok": False, "error": "busy"})
+        finally:
+            for c in held:
+                c.close()
+            stop.set()
+            th.join(5)
+            pd.MAX_CONNECTIONS = old
+
+
+if __name__ == "__main__":
+    unittest.main()

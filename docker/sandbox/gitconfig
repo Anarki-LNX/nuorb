@@ -1,0 +1,14 @@
+# NuOrb Coding-Sandbox: systemweite Git-Einstellungen für fremde Repos
+[core]
+	hooksPath = /dev/null
+	fsmonitor = false
+[protocol "file"]
+	allow = user
+[protocol "ext"]
+	allow = never
+[transfer]
+	fsckObjects = true
+[safe]
+	directory = /workspace/*
+[init]
+	defaultBranch = main

@@ -1,0 +1,42 @@
+# Eigener Testaufbau für die Coding-Sandbox (M4), parallel zu nuorb-test, ohne ihn zu berühren:
+# Projekt nuorb-sbx, Container nuorb-sbx*, Ports 29xxx, eigene Volumes nuorb-sbx_*, Modelle nur lesend aus
+# nuorb-test_models. NuOrb-Image fertig gebaut (hier nie bauen). Aus docker/:
+#   export NUORB_SANDBOX_PREFIX=nuorb-sbx
+#   docker compose -p nuorb-sbx -f compose.yaml -f compose.test.yaml \
+#     -f sandbox/compose.sandbox.yaml -f sandbox/compose.sbx-test.yaml up -d
+# Stoppen: dieselben Dateien, „down“ ohne -v. Mock-LLM vorher: python3 tools/mock-llm.py 28434
+services:
+  nuorb:
+    container_name: nuorb-sbx
+    image: ${NUORB_SBX_IMAGE:-nuorb:v078e-pin}
+    pull_policy: never
+    build: !reset null
+    env_file: !override sandbox/sbx-test.env
+    environment:
+      UI_PORT: "29443"
+      ADMIN_PORT: "29444"
+      HERMES_API_PORT: "29642"
+      STT_ROUTER_PORT: "29178"
+      NUORB_UI_PORT_PUBLIC: "29443"
+    volumes:
+      - models:/opt/models:ro
+  egress:
+    # Nachweis der Sperre nach der Auflösung (Review S1): Namen in der Test-Allowlist, die auf interne Ziele zeigen.
+    # host-gateway = Adresse des Docker-Rechners auf der Standard-Bridge. sandbox-e2e.sh: NUORB_REBIND_NAMES.
+    extra_hosts:
+      - "rebind-loop.test:127.0.0.1"
+      - "rebind-host.test:host-gateway"
+      - "rebind-lan.test:192.168.1.50"
+      - "rebind-meta.test:169.254.169.254"
+    volumes:
+      - ./sandbox/egress/allowlist.sbx-test.txt:/etc/squid/allowlist.txt:ro
+volumes:
+  data:
+    name: nuorb-sbx_data
+  models:
+    name: nuorb-test_models
+    external: true
+  state:
+    name: nuorb-sbx_state
+  ollama:
+    name: nuorb-sbx_ollama

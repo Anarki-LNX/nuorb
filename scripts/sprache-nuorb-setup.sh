@@ -60,7 +60,7 @@ hermes config set stt.openai.base_url http://127.0.0.1:8178/v1   # lokale URL ->
 hermes config set stt.openai.model parakeet                     # != whisper-1 -> JSON-Antwort
 hermes config set stt.openai.language de
 if [ "$STT_WEG" = router ]; then hermes config set stt.provider openai; else hermes config set stt.provider local; fi
-hermes config set voice.stop_phrases '["stopp", "stop", "danke nuorb"]'
+hermes config set voice.stop_phrases '["stopp", "stop"]'
 
 echo "--- aktiv:"
 for k in tts.provider tts.piper.voice stt.provider stt.language stt.local.model stt.openai.base_url; do

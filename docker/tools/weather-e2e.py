@@ -31,7 +31,8 @@ e2e = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(e2e)
 check, Client = e2e.check, e2e.Client
 PY = "/opt/nuorb/venv/bin/python"
-CONF = "/opt/data/nuorb/config"
+CONF = "/opt/nuorb-state/nuorb/config"            # ab v0.7.8 im Zustands-Volume
+CACHE = "/opt/nuorb-state/hermes/cache/weather"   # schreibt das Wetter (hermes)
 BERLIN = {"name": "Teststadt", "region": "Testland", "lat": 52.0, "lon": 13.0, "country_code": "DE", "timezone": "Europe/Berlin"}
 
 
@@ -49,7 +50,7 @@ def setze(c: str, settings: dict) -> None:
     # Einstellungen schreibt das Panel (nuorb, Gruppe hermes, 0640), den Zwischenspeicher leert das Wetter (hermes)
     dexec(c, f"cat > {CONF}/weather.json && (chown nuorb:hermes {CONF}/weather.json 2>/dev/null || true) && chmod 640 {CONF}/weather.json",
           user="root", stdin=json.dumps(settings).encode())
-    dexec(c, "rm -rf /opt/data/nuorb/cache/weather")
+    dexec(c, f"rm -rf {CACHE}")
 
 
 def run(app: Client, frage: str) -> tuple[str, list]:
@@ -185,7 +186,7 @@ def main() -> int:
         setze(C, BERLIN)
 
         # ------------------------------------------------ 4. über Hermes mit Mock-Gehirn
-        out = dexec(C, "grep -A6 '  wetter:' /opt/data/config.yaml | grep -c NUORB_WEATHER_MOCK")
+        out = dexec(C, "grep -A10 '  wetter:' /opt/data/config.yaml | grep -c NUORB_WEATHER_MOCK")
         dexec(C, "hermes config set tools.tool_search.enabled false >/dev/null 2>&1; true")
         st, d = adm.req("POST", "/api/setup/apply", {"mode": "local", "ollama_url": f"127.0.0.1:{a.mock_port}",
                                                     "ollama_model": model, "context": 65536, "remote_model": ""}, timeout=150)
@@ -208,7 +209,7 @@ def main() -> int:
         app.req("POST", "/api/unpair")
         adm.req("POST", "/api/setup/apply", {"mode": "local", "ollama_url": old_url, "ollama_model": model,
                                             "context": 65536, "remote_model": ""}, timeout=150)
-        dexec(C, f"rm -rf {CONF}/weather.json {CONF}/weather.env /opt/data/nuorb/cache/weather", user="root")
+        dexec(C, f"rm -rf {CONF}/weather.json {CONF}/weather.env {CACHE}", user="root")
         check("Aufgeräumt: Ort und Schlüssel gelöscht",
               "nicht eingerichtet" in dexec(C, f"{PY} -I /opt/nuorb/app/nuorb_weather_mcp.py --satz jetzt de"))
         if wmock:

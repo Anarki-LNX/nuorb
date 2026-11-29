@@ -36,13 +36,12 @@ def dexec(c: str, cmd: str, user: str = "hermes", stdin: bytes | None = None, ti
     return (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
-# Ab v0.7.4 läuft first_run wie in nuorb-init als nuorb mit den Fähigkeiten des Admin-Panels, danach gehört der Bereich
-# von Hermes wieder hermes. Ältere Images ohne Benutzer nuorb: direkt als hermes.
-FIRST_RUN = (". /opt/nuorb/bin/nuorb-env; if id nuorb >/dev/null 2>&1; then "
-             "setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=+chown,+dac_override,+fowner "
-             "--ambient-caps=+chown,+dac_override,+fowner $PY -I /opt/nuorb/app/first_run.py; "
-             "find /opt/data -xdev -path /opt/data/nuorb -prune -o -user nuorb -exec chown -h hermes:hermes {} +; "
-             "else su -s /bin/sh hermes -c \"$PY -I /opt/nuorb/app/first_run.py\"; fi")
+# Ab v0.7.8 wie in nuorb-init (Schritte 3 und 4): NuOrb-Teil als nuorb, Hermes-Teil als hermes, beide ohne Fähigkeiten;
+# was der Hermes-Teil für NuOrb meldet, geht über fd 3 an den Abschluss als nuorb.
+FIRST_RUN = (". /opt/nuorb/bin/nuorb-env; "
+             "setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=-all $PY -I /opt/nuorb/app/first_run.py nuorb && "
+             "setpriv --reuid=hermes --regid=hermes --init-groups --inh-caps=-all $PY -I /opt/nuorb/app/first_run.py hermes 3>&1 1>&2 "
+             "| setpriv --reuid=nuorb --regid=nuorb --init-groups --inh-caps=-all $PY -I /opt/nuorb/app/first_run.py nuorb-finish")
 
 
 def env_datei(p: Path) -> dict:
