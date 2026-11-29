@@ -59,6 +59,7 @@ import secrets
 import stat
 import sys
 import time
+from typing import Any
 from dataclasses import dataclass, field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # mit python -I fehlt der Skriptordner
@@ -170,7 +171,7 @@ def _save_clients(state_dir: str, clients: dict) -> None:
         os.close(dfd)
 
 
-def issue_client(state_dir: str, name: str, roles: list[str], *, allow_cloud: bool = False, tokens_day: int = 0,
+def issue_client(state_dir: str, name: Any, roles: list[str], *, allow_cloud: bool = False, tokens_day: int = 0,
                  requests_day: int = 0, handoff: str | None = None) -> tuple[str, str]:
     """Neuen Client anlegen. Gibt (id, token) zurück; das Token steht danach nirgends mehr im Klartext.
     tokens_day/requests_day = 0: ohne Grenze."""
@@ -365,7 +366,7 @@ class Resolver:
         return raw.decode("utf-8", "replace") if raw is not None else None
 
     def config(self) -> dict:
-        import yaml
+        import yaml  # type: ignore[import-untyped]  # types-PyYAML nicht in der CI
         raw = self._read(self.config_yaml)
         try:
             d = yaml.safe_load(raw) if raw else {}
@@ -428,7 +429,7 @@ class Route:
     key: str
 
 
-def resolve(res: Resolver, client: dict, alias: str, sensitive: bool) -> Route:
+def resolve(res: Resolver, client: dict, alias: Any, sensitive: bool) -> Route:
     pv = providers_module()
     if not isinstance(alias, str) or not alias.startswith(ALIAS_PREFIX):
         raise ProxyError(404, "Modell: nur nuorb/<rolle> (siehe /v1/models)", "model_not_found")

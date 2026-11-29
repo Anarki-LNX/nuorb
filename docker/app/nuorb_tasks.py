@@ -261,7 +261,7 @@ def _budget_reached(task: dict, now: float | None = None) -> str | None:
 
 
 # ------------------------------------------------------------------ Faltung: Ereignisse → Zustand (rein, deterministisch)
-EVENT_TYPES = ("task.created", "transition", "command", "budget.set", "usage", "run.submitting", "run.linked",
+EVENT_TYPES: tuple[str, ...] = ("task.created", "transition", "command", "budget.set", "usage", "run.submitting", "run.linked",
                "run.ended", "action.started", "action.finished", "action.unknown", "actions.acknowledged",
                "approval.pending", "approval.settled", "output", "note", "run.cursor", "diff", "blocked")
 ROUTES = ("voice", "coding")
@@ -954,7 +954,7 @@ class TaskStore:
         return {k: copy.deepcopy(t.get(k)) for k in
                 ("id", "title", "state", "reason", "created_at", "updated_at", "usage", "budget", "attempt",
                  "run_active", "project", "blocked", "run_route", "archived_at", "created_by")} | {
-            "label": LABELS_DE.get(t.get("state"), ""), "locked": None, "waiting": bool(t.get("pending_approval")),
+            "label": LABELS_DE.get(str(t.get("state")), ""), "locked": None, "waiting": bool(t.get("pending_approval")),
             "archived": bool(t.get("archived")), "input": bool(t.get("pending_input")),
             "forked_from": (t.get("forked_from") or {}).get("task"), "verified": verified}
 

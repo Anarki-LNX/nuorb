@@ -490,8 +490,9 @@ class TasksService:
             self.audit(source, f"Aufgabe {tid} in Quarantäne: quarantine/{name}")
             return {"ok": True, "moved_to": f"quarantine/{name}"}
         key = _key(body)
-        owner = bool(self.runner and self.runner.owner)
-        ad = self.runner.adapter if owner else None
+        runner = self.runner
+        owner = bool(runner and runner.owner)
+        ad = runner.adapter if runner is not None and owner else None
         with self.store.acting_as(source):
             if action == "cancel":
                 res = ad.cancel(tid, key=key) if ad else self.store.cancel(tid, key=key)
@@ -597,10 +598,10 @@ class TasksService:
         # Projekt-Aufgaben (Coding): Steer, Antwort und Abzweigen nur Admin oder Gerät mit Recht „coding“
         if task.get("project") and not self.can_code(source):
             raise PermissionError("Bei Projekt-Aufgaben nur im Admin-Panel oder mit dem Geräterecht „coding“")
-        owner = bool(self.runner and self.runner.owner)
-        if not owner:
+        runner = self.runner
+        if runner is None or not runner.owner:
             raise NotOwner("nur im Prozess des Runners")
-        ad = self.runner.adapter
+        ad = runner.adapter
         if action == "fork":
             title, prompt = body.get("title"), body.get("prompt")
             if not isinstance(title, str) or not title.strip() or len(title) > 200:
@@ -656,7 +657,7 @@ def _error(exc: Exception):
         return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=503)
     for cls, status in HTTP_STATUS:
         if isinstance(exc, cls):
-            return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=status)
+            return JSONResponse({"detail": str(exc), "code": getattr(exc, "code", "storage")}, status_code=status)
     return JSONResponse({"detail": "Aufgabenspeicher nicht nutzbar.", "code": "storage"}, status_code=503)
 
 
