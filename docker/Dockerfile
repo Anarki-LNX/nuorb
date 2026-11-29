@@ -14,8 +14,9 @@ COPY app/ /f/opt/nuorb/app/
 COPY rootfs/ /f/
 COPY licenses/ /f/usr/share/doc/nuorb/
 COPY patches/ /f/usr/share/doc/nuorb/patches/
-RUN mkdir -p /f/opt/nuorb/home/.config /f/opt/models \
- && mkdir -p /f/opt/nuorb/ui-home/.hermes/cache && ln -s /opt/models/voices /f/opt/nuorb/ui-home/.hermes/cache/piper-voices
+RUN mkdir -p /f/opt/nuorb/home/.config /f/opt/models /f/opt/nuorb-state \
+ && mkdir -p /f/opt/nuorb/ui-home/.hermes/cache && ln -s /opt/models/voices /f/opt/nuorb/ui-home/.hermes/cache/piper-voices \
+ && ln -s /opt/nuorb-state/policy /f/opt/nuorb-policy
 
 FROM ${HERMES_IMAGE}
 
@@ -33,10 +34,15 @@ RUN /opt/hermes/.venv/bin/python /tmp/hermes_hook_fail_closed.py /opt/hermes/age
 COPY requirements.txt /opt/nuorb/requirements.txt
 # Eigenes venv mit Debians Python 3.13 (Hermes nutzt sein eigenes 3.14-venv, das bleibt unberührt).
 # requirements.txt ist aus requirements.in erzeugt und enthält jedes Paket mit Hash: pip bricht ab, wenn eine Datei abweicht.
-# v0.7.4: eigener Benutzer für Admin-Panel und Oberfläche, getrennt von hermes (Werkzeuge des Sprachmodells)
+# v0.7.4: eigener Benutzer für Admin-Panel und Oberfläche, getrennt von hermes (Werkzeuge des Sprachmodells).
+# Ab v0.7.8 nicht mehr in der Gruppe hermes (Dateien von Hermes nur über den Hermes-Dateidienst, app/nuorb_hfs.py),
+# dazu der Benutzer nuorbpol für den Policy-Dienst (eigene Gruppe, keine Fähigkeiten, nicht in der Gruppe hermes).
 RUN groupadd --system --gid 10010 nuorb \
- && useradd --system --uid 10010 --gid nuorb --groups hermes --home-dir /opt/nuorb/home --no-create-home \
-      --shell /usr/sbin/nologin nuorb
+ && useradd --system --uid 10010 --gid nuorb --home-dir /opt/nuorb/home --no-create-home \
+      --shell /usr/sbin/nologin nuorb \
+ && groupadd --system --gid 10011 nuorbpol \
+ && useradd --system --uid 10011 --gid nuorbpol --home-dir /nonexistent --no-create-home \
+      --shell /usr/sbin/nologin nuorbpol
 RUN /usr/bin/python3 -m venv /opt/nuorb/venv \
  && /opt/nuorb/venv/bin/pip install --no-cache-dir --disable-pip-version-check --require-hashes --no-deps -r /opt/nuorb/requirements.txt \
  && find /opt/nuorb/venv -name '__pycache__' -prune -exec rm -rf {} + \
@@ -46,7 +52,7 @@ RUN /usr/bin/python3 -m venv /opt/nuorb/venv \
 # zusammenstellen und mit EINEM COPY übernehmen (wenige Schichten, wichtig bei Storage-Treibern wie vfs)
 COPY --from=files /f/ /
 RUN ln -sfn /opt/data /opt/nuorb/home/.hermes \
- && ln -sfn /opt/data/nuorb/config /opt/nuorb/home/.config/nuorb \
+ && ln -sfn /opt/nuorb-state/nuorb/config /opt/nuorb/home/.config/nuorb \
  && chown hermes:hermes /opt/models \
  && /opt/nuorb/venv/bin/python -m compileall -q /opt/nuorb/app /opt/nuorb/ui /opt/nuorb/admin /opt/nuorb/stt /opt/nuorb/smarthome \
  && /opt/nuorb/venv/bin/python -I /opt/nuorb/app/license_inventory.py /usr/share/doc/nuorb
@@ -65,8 +71,22 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 CMD ["/op
 # Keine Telemetrie: onnxruntime (pip, ab 1.32) sendet sonst Nutzungsdaten an Microsoft (1DS, OneCollector).
 # Nur die Umgebungsvariable wirkt (disable_telemetry_events() allein nicht, gemessen); ENV gilt für jeden Prozess.
 ENV ORT_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1
+# Ab v0.7.8 (Review Runde 2, A1-8): keine Nutzer-Site-Packages für irgendein Python im Container. Die venvs von Hermes
+# (/opt/hermes/.venv, pm-runtime: include-system-site-packages = false) und NuOrb (python3 -m venv) schalten sie schon
+# ab; ein Basis-Interpreter (/usr/bin/python3, /usr/local/bin/python3) mit HOME=/opt/data läse sonst .pth-Dateien aus
+# /opt/data/.local/lib (gehört hermes) bei jedem Start.
+ENV PYTHONNOUSERSITE=1
+# Werkzeug-Policy (ab v0.7.8): Dienst nuorb-policyd (Benutzer nuorbpol). Regeln, Modus und Zustand liegen im Volume
+# /opt/nuorb-state (/opt/nuorb-policy ist im Image ein Link auf /opt/nuorb-state/policy, gehört root, nur lesbar).
+# Für alle Prozesse gesetzt, auch für Hermes und seinen Hook.
+ENV NUORB_POLICY_SOCKET=/run/nuorb-policy/policy.sock \
+    NUORB_POLICY_RULES=/opt/nuorb-policy/rules.json \
+    NUORB_POLICY_STATE=/opt/nuorb-policy/state
 ARG NUORB_BUILD=dev
 ENV NUORB_BUILD=${NUORB_BUILD}
 # Vor dem Start des Gateways: config.yaml lesbar, NuOrbs Policy-Hooks drin (sonst kein Start, siehe app/hermes_guard.py)
-ENV PATH=/opt/nuorb/guard:/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Ab v0.7.8 (Review Runde 2, A1-8) ohne /opt/data/.local/bin: der Ordner gehört hermes (pip --user, uv tool), ein
+# Programm dort überschattete sonst git, ssh, ffmpeg, sleep … für das Gateway. Hermes sucht dort nur mit festem Pfad
+# (claude- und Auth-CLIs), nicht über den PATH. /etc/profile.d/hermes.sh (Login-Shells) hängt ihn nur hinten an.
+ENV PATH=/opt/nuorb/guard:/opt/hermes/bin:/opt/hermes/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CMD ["gateway", "run"]

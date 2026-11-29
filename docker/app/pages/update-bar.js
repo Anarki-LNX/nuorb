@@ -10,6 +10,9 @@ window.NuUpdate = (function () {
           waiting: "Update auf {v} angefordert, warte auf die Update-Hilfe …",
           rolled: "Das Update auf {v} ist nicht sauber gestartet. NuOrb ist zurück auf der vorigen Version, mit den Daten von vorher.",
           fail: "Das Update ist fehlgeschlagen: {m}", back: "Zurück zur vorigen Version:",
+          refused: "Das Update auf {v} wurde nicht eingespielt, es wurde nichts geändert. Grund: {m}",
+          needGh: "Die Update-Hilfe spielt nur ein, was eine aktuelle GitHub-CLI (gh, ohne Anmeldung, cli.github.com) geprüft hat. gh auf dem Rechner installieren und erneut versuchen, oder von Hand aktualisieren:",
+          manual: "Von Hand aktualisieren:",
           cmdDocker: "Auf dem Rechner mit NuOrb ausführen:", cmdProxmox: "Im Proxmox-Container ausführen (auf dem Host: pct enter <ID>):" },
     en: { check: "Check for updates", checking: "Checking …", current: "Up to date.", newer: "Update available: {v}", notes: "Release notes",
           failed: "Check failed.", now: "Update now", copy: "Copy command", copied: "Copied.",
@@ -18,6 +21,9 @@ window.NuUpdate = (function () {
           waiting: "Update to {v} requested, waiting for the update helper …",
           rolled: "The update to {v} did not start cleanly. NuOrb is back on the previous version, with the data from before.",
           fail: "The update failed: {m}", back: "Back to the previous version:",
+          refused: "The update to {v} was not installed, nothing was changed. Reason: {m}",
+          needGh: "The update helper only installs what a current GitHub CLI (gh, no login, cli.github.com) has verified. Install gh on the machine and try again, or update by hand:",
+          manual: "Update by hand:",
           cmdDocker: "Run on the machine with NuOrb:", cmdProxmox: "Run inside the Proxmox container (on the host: pct enter <ID>):" },
   };
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -91,6 +97,10 @@ window.NuUpdate = (function () {
       if (hs && !running && recent) {
         if (hs.state === "done" && wasRunning) { bar.append(el("span", "ver-status", t.done.replace("{v}", hs.release))); setTimeout(() => location.reload(), 3000); }
         if (hs.state === "rolled_back") bar.append(el("div", "ver-note", t.rolled.replace("{v}", hs.release)));
+        if (hs.state === "refused") {
+          bar.append(el("div", "ver-note", t.refused.replace("{v}", hs.release || "").replace("{m}", hs.message || "")));
+          bar.append(commandBox(t, /GitHub CLI/.test(hs.message || "") ? t.needGh : t.manual, (st.commands || {}).update || ""));
+        }
         if (hs.state === "failed") {
           bar.append(el("div", "ver-note", t.fail.replace("{m}", hs.message || "")));
           bar.append(commandBox(t, t.back, (st.commands || {}).rollback || ""));

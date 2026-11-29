@@ -303,7 +303,7 @@ async function viewModel(view) {
       <div id="lHelp" class="note small" hidden>Für Tool-Aufrufe: llama.cpp mit <code>--jinja</code> starten, vLLM mit <code>--enable-auto-tool-choice --tool-call-parser …</code>. NuOrb braucht mindestens 64k Kontext: llama.cpp <code>-c 65536</code>, vLLM <code>--max-model-len 65536</code>.
         <br><button class="btn small ghost mt" id="lTools" type="button">Werkzeuge prüfen</button> <span id="lToolsRes"></span></div><br>
       <div class="grid2">
-        <label class="field"><span>Kontextlänge (Token)</span><input id="mCtx" type="number" min="2048" step="1024" value="${esc(m.model.context_length || "")}"><small>64k = 65536. Mehr Kontext braucht mehr VRAM. NuOrb braucht mindestens 64k.</small></label>
+        <label class="field"><span>Kontextlänge (Token)</span><input id="mCtx" type="number" min="64000" max="1048576" step="any" value="${esc(m.model.context_length || "")}"><small>64k = 65536. Mehr Kontext braucht mehr VRAM. NuOrb braucht mindestens 64k.</small></label>
         <label class="field"><span>Denktiefe (global)</span><select id="mReason">${["none", "low", "medium", "high"].map((r) => `<option ${r === m.reasoning ? "selected" : ""} value="${r}">${{ none: "aus", low: "niedrig", medium: "mittel", high: "hoch" }[r]}</option>`).join("")}</select>
           <small>Sprachfragen vom Smartphone denken immer ohne, das hält die Antwort schnell.</small></label></div>
       <div class="note warn">Modelle, die nicht in den Grafikspeicher passen, machen den PC träge.</div><br>
@@ -510,11 +510,21 @@ async function viewJobs(view) {
 }
 
 /* ------------------------------------------------------------ MCP */
+/* Freigabe je lokalem Server (mcp-allow.json): im engen Modus läuft nur, was NuOrb gehört oder freigegeben ist */
+function mcpApproval(s, mode) {
+  if (!s.approval) return "";
+  const narrow = mode !== "extended";
+  const txt = s.approval === "own" ? "NuOrb-eigener Server, läuft immer"
+    : s.approval === "approved" ? (narrow ? "Freigegeben, läuft im engen Modus" : "Freigegeben")
+    : narrow ? "Nicht freigegeben, wird beim nächsten Start abgeschaltet" : "Nicht freigegeben (nur im erweiterten Modus nötig)";
+  return `<div class="meta small"><span class="tag ${s.approval === "not_approved" && narrow ? "amber" : "cyan"}">${esc(T(txt))}</span></div>`;
+}
+
 async function viewMcp(view) {
   const d = await api("/api/mcp");
   setHTML(view, `
     <div class="panel span-7"><h3>Eingetragene Server</h3><div class="rows">${d.items.map((s) => `<div class="row">${sw("mcp:" + s.name, s.enabled, `data-name="${esc(s.name)}"`)}
-        <div class="grow"><div class="title">${esc(s.name)}</div><div class="meta mono">${esc(s.url || [s.command, ...s.args].join(" "))}</div></div>
+        <div class="grow"><div class="title">${esc(s.name)}</div><div class="meta mono">${esc(s.url || [s.command, ...s.args].join(" "))}</div>${mcpApproval(s, d.mode)}</div>
         <button class="btn small danger" data-rm="${esc(s.name)}">Entfernen</button></div>`).join("") || `<div class="empty">Keine MCP-Server eingetragen.</div>`}</div></div>
     <div class="panel span-5"><h3>Server eintragen</h3>
       <label class="field"><span>Name</span><input id="mcName" class="mono" placeholder="z. B. homeassistant"></label>

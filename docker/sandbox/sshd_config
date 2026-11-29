@@ -1,0 +1,52 @@
+# NuOrb Coding-Sandbox: sshd als unprivilegierter Benutzer coder (kein root, kein PAM, keine Passwörter).
+# Erreichbar nur über 127.0.0.1:2222 in der Sandbox, davor socat am Unix-Socket (siehe entrypoint.sh).
+ListenAddress 127.0.0.1:2222
+HostKey /run/sshd-keys/ssh_host_ed25519_key
+AuthorizedKeysFile /run/sshd-keys/authorized_keys
+PidFile none
+
+# Anmeldung: nur Schlüssel, nur coder
+AllowUsers coder
+PermitRootLogin no
+PubkeyAuthentication yes
+PubkeyAcceptedAlgorithms ssh-ed25519
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+HostbasedAuthentication no
+GSSAPIAuthentication no
+UsePAM no
+StrictModes yes
+MaxAuthTries 2
+LoginGraceTime 20
+
+# Keine Wege zurück: keine Weiterleitungen in beide Richtungen (-L, -R, -W, -D), kein Agent, kein X11, kein Tunnel.
+# Besonders -R wäre ein Weg aus der Sandbox in den NuOrb-Container.
+DisableForwarding yes
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+PermitListen none
+PermitOpen none
+PermitUserEnvironment no
+PermitUserRC no
+# Kein AcceptEnv: sshd übernimmt keine Variablen vom Client. Hermes reicht über SendEnv nur terminal.env_passthrough
+# durch, das im Coding-Profil leer ist; so kommen auch versehentlich gesetzte Schlüssel nie an.
+
+# Hermes nutzt ControlMaster (viele Sitzungen über eine Verbindung) und scp (SFTP-Protokoll)
+MaxSessions 32
+MaxStartups 10:30:60
+Subsystem sftp internal-sftp
+ClientAliveInterval 30
+ClientAliveCountMax 4
+
+# Paket-Registries nur über den Egress-Proxy. Gilt für jede Sitzung, die Hermes öffnet.
+SetEnv HTTP_PROXY=http://egress:3128 HTTPS_PROXY=http://egress:3128 http_proxy=http://egress:3128 https_proxy=http://egress:3128 NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1 PIP_DISABLE_PIP_VERSION_CHECK=1
+
+PrintMotd no
+PrintLastLog no
+Banner none
+LogLevel VERBOSE

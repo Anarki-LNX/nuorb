@@ -29,6 +29,9 @@ LANG_SEL=""
 FIREWALL=1
 UNINSTALL=0
 ROLLBACK=0
+DEL_DATA=0                   # --uninstall --delete-data: ALLE Daten ohne Rückfrage löschen (Modelle, Sicherungen nur mit eigener Option)
+DEL_MODELS=0
+DEL_BACKUPS=0
 PANEL_UPDATE=1               # Hilfe für „Jetzt aktualisieren“ im Admin-Panel einrichten (Rückfrage, Standard ja)
 SOURCE=""                    # local docker/ folder instead of download (development, offline)
 IMAGE=""                     # use this image instead of ghcr.io/anarki-lnx/nuorb (development)
@@ -82,6 +85,9 @@ NuOrb server installer (install, update, repair)
   --no-firewall     do not check or change the firewall
   --bind ADDRESS    publish the ports only on this address (default: all, needed for VPN access)
   --uninstall       remove NuOrb (asks; data only with an extra confirmation)
+  --delete-data     with --uninstall: also delete ALL data (volumes data and state, .env, control/, certs/), no question
+  --delete-models   with --delete-data: also delete the downloaded models (volumes models and ollama)
+  --delete-backups  with --delete-data: also delete the backups in DIR/backups
   --rollback        restore the backup made before the last update (settings, compose files, data)
   --no-panel-update do not set up the helper for "Update now" in the admin panel
   --name NAME       other project/container name, for a second instance (default: nuorb)
@@ -104,6 +110,9 @@ while [ $# -gt 0 ]; do
     --bind) BIND="$2"; shift ;;
     --uninstall) UNINSTALL=1 ;;
     --rollback) ROLLBACK=1 ;;
+    --delete-data) DEL_DATA=1 ;;
+    --delete-models) DEL_MODELS=1 ;;
+    --delete-backups) DEL_BACKUPS=1 ;;
     --no-panel-update) PANEL_UPDATE=0 ;;
     --name) NAME="$2"; shift ;;
     --source) SOURCE="$2"; shift ;;
@@ -116,9 +125,10 @@ while [ $# -gt 0 ]; do
 done
 case "$UI_PORT$ADMIN_PORT" in *[!0-9]*|"") fail "--ports UI,ADMIN" ;; esac
 case "$NAME" in *[!a-z0-9_-]*|"") fail "--name: a-z 0-9 _ -" ;; esac
+[ "$DEL_DATA$DEL_MODELS$DEL_BACKUPS" = 000 ] || [ "$UNINSTALL" = 1 ] || fail "--delete-data/--delete-models/--delete-backups: --uninstall"
 [ -n "$LANG_SEL" ] && case "$LANG_SEL" in de|en) ;; *) fail "--lang de|en" ;; esac
 DIR="${DIR/#\~/$HOME}"
-VOL_PREFIX="$NAME"   # Volumes <name>_data, <name>_models
+VOL_PREFIX="$NAME"   # Volumes <name>_data, <name>_models, <name>_state (ab v0.7.8)
 
 # ------------------------------------------------------------------ system detection
 OS_ID="" OS_LIKE="" OS_NAME=""
@@ -220,10 +230,20 @@ open(p,"w").write(json.dumps(d, indent=2)+"\n")' "$f"
 }
 
 # ------------------------------------------------------------------ uninstall
+# „ALLE Daten löschen“ (ab v0.7.8, Review A4): Daten- und Zustands-Volume (Passwort, Schlüssel, Gedächtnis, Geräte,
+# Zertifikate, Regeln) und was davon im Ordner liegt (.env mit Einstellungen und API-Schlüssel, control/, Zustand der
+# Update-Hilfe, eigenes Zertifikat certs/). Geladene Modelle und die Sicherungen (enthalten dieselben Daten) nur nach
+# eigener Rückfrage. Ohne Terminal oder mit --yes nur, was ausdrücklich verlangt ist:
+#   --uninstall --delete-data [--delete-models] [--delete-backups] --yes
 uninstall() {
   step "$(t "Uninstall NuOrb" "NuOrb entfernen")"
   [ -f "$DIR/compose.yaml" ] || fail "$(t "No installation in $DIR (use --dir)." "Keine Installation in $DIR (--dir angeben).")"
-  confirm "$(t "Stop and remove the NuOrb container in $DIR?" "NuOrb-Container in $DIR stoppen und entfernen?")" n || exit 0
+  { [ "$DEL_MODELS" = 1 ] || [ "$DEL_BACKUPS" = 1 ]; } && [ "$DEL_DATA" != 1 ] && fail "--delete-models / --delete-backups: --delete-data"
+  local inter=0 del=0 a v left="" nb=0
+  [ -n "$TTY" ] && [ "$YES" = 0 ] && inter=1
+  if [ "$DEL_DATA" != 1 ]; then
+    confirm "$(t "Stop and remove the NuOrb container in $DIR?" "NuOrb-Container in $DIR stoppen und entfernen?")" n || exit 0
+  fi
   dc down && ok "$(t "Container removed." "Container entfernt.")"
   local scope="--user"; [ "$(id -u)" = 0 ] && scope=""
   # shellcheck disable=SC2086
@@ -231,18 +251,41 @@ uninstall() {
     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$NAME-update."{path,service} "/etc/systemd/system/$NAME-update."{path,service} 2>/dev/null
     ok "$(t "Update helper removed." "Update-Hilfe entfernt.")"
   fi
-  if [ -n "$TTY" ] && [ "$YES" = 0 ]; then
-    local a
-    printf '  %s!%s %s ' "$Y" "$N" "$(t "Also delete ALL data (password, keys, memory, paired phones)? Type DELETE to confirm, Enter keeps the data:" \
-                                         "Auch ALLE Daten löschen (Passwort, Schlüssel, Gedächtnis, gekoppelte Smartphones)? Zum Bestätigen LÖSCHEN eintippen, Enter behält sie:")" > "$TTY"
+  if [ "$DEL_DATA" = 1 ]; then del=1
+  elif [ "$inter" = 1 ]; then
+    printf '  %s!%s %s ' "$Y" "$N" "$(t "Also delete ALL data (password, keys, memory, paired phones, settings)? Type DELETE to confirm, Enter keeps the data:" \
+                                         "Auch ALLE Daten löschen (Passwort, Schlüssel, Gedächtnis, gekoppelte Smartphones, Einstellungen)? Zum Bestätigen LÖSCHEN eintippen, Enter behält sie:")" > "$TTY"
     IFS= read -r a < "$TTY" || true
-    if [ "$a" = DELETE ] || [ "$a" = "LÖSCHEN" ]; then
-      "${DOCKER[@]}" volume rm "${VOL_PREFIX}_data" "${VOL_PREFIX}_models" 2>/dev/null || true
-      "${DOCKER[@]}" volume rm "${VOL_PREFIX}_ollama" 2>/dev/null || true
-      ok "$(t "Data deleted." "Daten gelöscht.")"
-    else ok "$(t "Data kept (volumes ${VOL_PREFIX}_data, ${VOL_PREFIX}_models)." "Daten behalten (Volumes ${VOL_PREFIX}_data, ${VOL_PREFIX}_models).")"; fi
+    { [ "$a" = DELETE ] || [ "$a" = "LÖSCHEN" ]; } && del=1
   fi
-  if confirm "$(t "Remove the folder $DIR?" "Ordner $DIR löschen?")" n; then rm -rf -- "$DIR"; ok "$DIR"; fi
+  if [ "$del" = 1 ]; then
+    for v in data state; do
+      "${DOCKER[@]}" volume rm "${VOL_PREFIX}_$v" >/dev/null 2>&1 || true
+      "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_$v" >/dev/null 2>&1 && left="$left ${VOL_PREFIX}_$v"
+    done
+    rm -rf -- "${DIR:?}/.env" "${DIR:?}/control" "${DIR:?}/.update-helper" "${DIR:?}/certs" 2>/dev/null \
+      || warn "$(t "Some files in $DIR could not be deleted (owned by root?):" "Einige Dateien in $DIR ließen sich nicht löschen (gehören root?):") sudo rm -rf $DIR/control $DIR/certs"
+    if { [ "$DEL_MODELS" = 1 ] || { [ "$inter" = 1 ] && confirm "$(t "Also delete the downloaded models (${VOL_PREFIX}_models, ${VOL_PREFIX}_ollama; downloaded again when needed)?" \
+                                                                   "Auch die geladenen Modelle löschen (${VOL_PREFIX}_models, ${VOL_PREFIX}_ollama; werden bei Bedarf neu geladen)?")" n; }; }; then
+      for v in models ollama; do
+        "${DOCKER[@]}" volume rm "${VOL_PREFIX}_$v" >/dev/null 2>&1 || true
+        "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_$v" >/dev/null 2>&1 && left="$left ${VOL_PREFIX}_$v"
+      done
+      ok "$(t "Models deleted." "Modelle gelöscht.")"
+    else ok "$(t "Models kept (${VOL_PREFIX}_models, ${VOL_PREFIX}_ollama)." "Modelle behalten (${VOL_PREFIX}_models, ${VOL_PREFIX}_ollama).")"; fi
+    [ -d "$DIR/backups" ] && nb=$(find "$DIR/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)
+    if [ "$nb" -gt 0 ]; then
+      if [ "$DEL_BACKUPS" = 1 ] || { [ "$inter" = 1 ] && confirm "$(t "Also delete the $nb backups in $DIR/backups (they contain the same data)?" \
+                                                                  "Auch die $nb Sicherungen in $DIR/backups löschen (sie enthalten dieselben Daten)?")" n; }; then
+        rm -rf -- "${DIR:?}/backups"; ok "$(t "Backups deleted." "Sicherungen gelöscht.")"
+      else warn "$(t "Backups kept, they still contain the data: $DIR/backups" "Sicherungen behalten, sie enthalten die Daten weiterhin: $DIR/backups")"; fi
+    fi
+    [ -z "$left" ] || fail "$(t "Could not delete (still in use?):$left" "Ließ sich nicht löschen (noch in Benutzung?):$left")" "docker volume rm$left"
+    ulog "uninstall: data deleted"
+    ok "$(t "Data deleted." "Daten gelöscht.")"
+  else ok "$(t "Data kept (volumes ${VOL_PREFIX}_data, ${VOL_PREFIX}_state, ${VOL_PREFIX}_models)." "Daten behalten (Volumes ${VOL_PREFIX}_data, ${VOL_PREFIX}_state, ${VOL_PREFIX}_models).")"; fi
+  [ -d "$DIR/backups" ] && nb=$(find "$DIR/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)
+  if confirm "$(t "Remove the folder $DIR$([ "$nb" -gt 0 ] && echo " (with $nb backups)")?" "Ordner $DIR löschen$([ "$nb" -gt 0 ] && echo " (mit $nb Sicherungen)")?")" n; then rm -rf -- "$DIR"; ok "$DIR"; fi
   exit 0
 }
 
@@ -259,24 +302,161 @@ resolve_release() {
   esac
 }
 # Vertrauenskette: Ab v0.7.2 ist SHA256SUMS jedes Releases vom Release-Workflow attestiert (GitHub Artifact
-# Attestations). Ist die GitHub-CLI angemeldet, prüft das Skript die Attestierung. NUORB_REQUIRE_ATTESTATION=1
-# macht die Prüfung zur Pflicht. Ohne gh bleibt es bei SHA256SUMS (wie bis v0.7.1).
+# Attestations). Ab v0.7.8 wird das immer geprüft, ohne Anmeldung: Die Attestierung kommt über die öffentliche API.
+# Mit installierter GitHub-CLI kryptografisch (gh attestation verify --bundle, Workflow und Tag fest), ohne gh nur,
+# ob es sie in diesem Repository für genau diese SHA256SUMS gibt. Keine oder falsche Attestierung: Abbruch.
+# API nicht erreichbar: Warnung (die Update-Hilfe bricht dann ab). NUORB_REQUIRE_ATTESTATION=1 verlangt gh.
+# Ab v0.7.8 (A5) sind „gelistet“ und „API nicht erreichbar“ auch beim Update von Hand keine stille Freigabe: deutliche
+# Warnung und Nachfrage im Terminal (Vorgabe Nein); ohne Terminal oder mit --yes Abbruch, außer mit
+# NUORB_REQUIRE_ATTESTATION=0 (mit NUORB_REQUIRE_ATTESTATION=1 immer Abbruch).
+# json_bundles und check_attestation gleichlautend in nuorb-update-run (Test prüft das).
+ATT_REPO_ID=1470388425                      # numerische ID von Anarki-LNX/nuorb
+ATT_WORKFLOW="$REPO/.github/workflows/release-files.yml"
+ATT_HOW=""
+json_bundles() {   # every "bundle":{...} of an attestations API answer, one per line (JSON lines for gh --bundle)
+  tr -d '\n\r' | awk '
+    function skipws() { while (i <= n && index(" \t", substr(s, i, 1))) i++ }
+    function str_end(k,   d) { k++; while (k <= n) { d = substr(s, k, 1); if (d == "\\") k += 2; else if (d == "\"") return k; else k++ } return n }
+    { s = s $0 }
+    END {
+      n = length(s); i = 1
+      while (i <= n) {
+        if (substr(s, i, 1) != "\"") { i++; continue }
+        e = str_end(i); key = substr(s, i, e - i + 1); i = e + 1
+        if (key != "\"bundle\"") continue
+        skipws(); if (substr(s, i, 1) != ":") continue
+        i++; skipws(); if (substr(s, i, 1) != "{") continue
+        start = i; depth = 0
+        while (i <= n) {
+          c = substr(s, i, 1)
+          if (c == "\"") i = str_end(i)
+          else if (c == "{") depth++
+          else if (c == "}" && --depth == 0) break
+          i++
+        }
+        print substr(s, start, i - start + 1); i++
+      }
+    }'
+}
+check_attestation() {   # check_attestation FILE TAG TMPDIR: 0 ok (ATT_HOW), 1 no valid attestation, 2 not possible, 3 gh required
+  local f="$1" tag="$2" d="$3" h code gh="${NUORB_GH:-gh}" api="${NUORB_API_BASE:-https://api.github.com}"
+  h=$(sha256sum "$f" | cut -d' ' -f1)
+  code=$(curl -sS --retry 2 --max-time 60 -o "$d/att.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' \
+           -H 'User-Agent: NuOrb-Server' "$api/repos/$REPO/attestations/sha256:$h" 2>/dev/null) || return 2
+  case "$code" in 200) ;; 404) return 1 ;; *) return 2 ;; esac
+  grep -Eq "\"repository_id\" *: *${ATT_REPO_ID}([,} ]|$)" "$d/att.json" || return 1
+  json_bundles < "$d/att.json" > "$d/bundles.jsonl"
+  [ -s "$d/bundles.jsonl" ] || return 1
+  if command -v "$gh" >/dev/null 2>&1; then
+    "$gh" attestation verify "$f" --bundle "$d/bundles.jsonl" --repo "$REPO" --signer-workflow "$ATT_WORKFLOW" \
+      --source-ref "refs/tags/$tag" --deny-self-hosted-runners >/dev/null 2>&1 || return 1
+    ATT_HOW=attestation; return 0
+  fi
+  [ "${NUORB_REQUIRE_ATTESTATION:-}" = 1 ] && return 3
+  # Ohne gh: Die Attestierung liegt in diesem Repository und nennt genau diese SHA256SUMS (nicht kryptografisch geprüft)
+  grep -o '"payload" *: *"[A-Za-z0-9+/=]*"' "$d/att.json" | sed 's/.*"\([^"]*\)"$/\1/' | while IFS= read -r p; do
+    printf '%s' "$p" | base64 -d 2>/dev/null; echo
+  done > "$d/payloads"
+  grep -Eq "\"sha256\" *: *\"$h\"" "$d/payloads" || return 1
+  ATT_HOW=listed; return 0
+}
+unverified_gate() {   # unverified_gate FILE: weiter ohne kryptografische Prüfung nur mit Opt-out oder Ja im Terminal
+  local h
+  h=$(sha256sum "$1" | cut -d' ' -f1)
+  if [ "${NUORB_REQUIRE_ATTESTATION:-}" = 0 ]; then
+    warn "$(t "NUORB_REQUIRE_ATTESTATION=0: continuing without the cryptographic check." \
+              "NUORB_REQUIRE_ATTESTATION=0: weiter ohne kryptografische Prüfung.")"
+  elif [ "${NUORB_LISTED_CONFIRMED:-}" = "$h" ]; then
+    :   # schon bestätigt, für genau diese SHA256SUMS (Bootstrap startet die install.sh des Releases neu)
+  elif [ "$YES" = 1 ] || [ -z "$TTY" ]; then
+    fail "$(t "Without a terminal (or with --yes) this needs a current GitHub CLI gh and a reachable GitHub API, or NUORB_REQUIRE_ATTESTATION=0 at your own risk. Nothing was changed." \
+              "Ohne Terminal (oder mit --yes) braucht das eine aktuelle GitHub-CLI gh und eine erreichbare GitHub-API, oder NUORB_REQUIRE_ATTESTATION=0 auf eigenes Risiko. Es wurde nichts geändert.")"
+  elif confirm "$(t "Continue anyway without the cryptographic check?" "Trotzdem ohne kryptografische Prüfung weitermachen?")" n; then
+    export NUORB_LISTED_CONFIRMED="$h"
+  else
+    fail "$(t "Stopped. Nothing was changed. Install gh (or wait until the GitHub API is reachable) and run the installer again." \
+              "Abgebrochen. Es wurde nichts geändert. gh installieren (oder warten, bis die GitHub-API erreichbar ist) und den Installer erneut ausführen.")"
+  fi
+}
 verify_sums() {   # verify_sums FILE
-  local f="$1"
+  local f="$1" d rc NUORB_GH="${NUORB_GH:-gh}"
   if [ "$(printf '%s\n' v0.7.2 "$RELEASE" | sort -V | head -1)" != v0.7.2 ]; then return 0; fi   # vor v0.7.2: keine Attestierung
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    if gh attestation verify "$f" --repo "$REPO" >/dev/null 2>&1; then
-      ok "$(t "SHA256SUMS of $RELEASE is attested by the NuOrb release workflow" "SHA256SUMS von $RELEASE ist vom NuOrb-Release-Workflow attestiert")"
-      return 0
+  if ! gh_usable "$NUORB_GH"; then
+    if [ "$NUORB_GH" != gh ] || ! lxc_ensure_gh; then
+      NUORB_GH=/nonexistent/gh   # altes gh wie kein gh (sonst fälschlich „keine gültige Attestierung“)
     fi
-    fail "$(t "SHA256SUMS of $RELEASE has no valid attestation from $REPO. Nothing was changed, please report this." \
-              "SHA256SUMS von $RELEASE hat keine gültige Attestierung von $REPO. Es wurde nichts geändert, bitte melden.")"
   fi
-  if [ "${NUORB_REQUIRE_ATTESTATION:-}" = 1 ]; then
-    fail "$(t "NUORB_REQUIRE_ATTESTATION=1 needs the GitHub CLI, logged in (gh auth login)." \
-              "NUORB_REQUIRE_ATTESTATION=1 braucht die GitHub-CLI, angemeldet (gh auth login).")"
-  fi
+  d=$(mktemp -d "${TMPDIR:-/tmp}/nuorb-att.XXXXXX")
+  rc=0; check_attestation "$f" "$RELEASE" "$d" || rc=$?
+  rm -rf "$d"
+  case "$rc" in
+    0) if [ "$ATT_HOW" = attestation ]; then
+         ok "$(t "SHA256SUMS of $RELEASE is attested by the NuOrb release workflow (verified)" \
+                 "SHA256SUMS von $RELEASE ist vom NuOrb-Release-Workflow attestiert (geprüft)")"
+       else
+         warn "$(t "WARNING: SHA256SUMS of $RELEASE is only listed as attested, its signature was NOT verified. A current GitHub CLI (gh, https://cli.github.com, no login) verifies it fully." \
+                   "WARNUNG: SHA256SUMS von $RELEASE ist nur als attestiert gelistet, die Signatur wurde NICHT geprüft. Eine aktuelle GitHub-CLI (gh, https://cli.github.com, ohne Anmeldung) prüft sie voll.")"
+         unverified_gate "$f"
+       fi ;;
+    1) fail "$(t "SHA256SUMS of $RELEASE has no valid attestation from $REPO. Nothing was changed, please report this." \
+                 "SHA256SUMS von $RELEASE hat keine gültige Attestierung von $REPO. Es wurde nichts geändert, bitte melden.")" ;;
+    3) fail "$(t "NUORB_REQUIRE_ATTESTATION=1 needs the GitHub CLI (gh, no login needed)." \
+                 "NUORB_REQUIRE_ATTESTATION=1 braucht die GitHub-CLI (gh, ohne Anmeldung).")" ;;
+    *) if [ "${NUORB_REQUIRE_ATTESTATION:-}" = 1 ]; then
+         fail "$(t "The attestation of $RELEASE could not be checked (GitHub API not reachable). Nothing was changed." \
+                   "Die Attestierung von $RELEASE ließ sich nicht prüfen (GitHub-API nicht erreichbar). Es wurde nichts geändert.")"
+       fi
+       warn "$(t "WARNING: the attestation of $RELEASE could not be checked (GitHub API not reachable). Only the checksums are checked, the origin is NOT verified." \
+                 "WARNUNG: Die Attestierung von $RELEASE ließ sich nicht prüfen (GitHub-API nicht erreichbar). Nur die Prüfsummen sind geprüft, die Herkunft NICHT.")"
+       unverified_gate "$f" ;;
+  esac
   return 0
+}
+# Image (Review Runde 2, A5-Rest): nach dem Pull per Tag wird der Digest des Images (Index, amd64 und arm64) gegen
+# seine Attestierung aus docker.yml für genau dieses Tag geprüft (Bundle über die öffentliche API, gh mit --bundle,
+# ohne Anmeldung) und dann in der .env festgelegt (NUORB_IMAGE_DIGEST, compose.yaml hängt ihn an das Tag an). Wer das
+# Tag in der Registry austauscht, bekommt so kein anderes Image in einen laufenden Container.
+IMG_REPO="ghcr.io/anarki-lnx/nuorb"
+ATT_IMG_WORKFLOW="$REPO/.github/workflows/docker.yml"
+check_image_attestation() {   # check_image_attestation DIGEST TAG TMPDIR [REPO]: 0 ok, 1 keine gültige, 2 nicht möglich, 3 ohne gh
+  local dig="$1" tag="$2" d="$3" repo="${4:-$IMG_REPO}" code gh="${NUORB_GH:-gh}" api="${NUORB_API_BASE:-https://api.github.com}"
+  case "$dig" in sha256:*) ;; *) return 1 ;; esac
+  code=$(curl -sS --retry 2 --max-time 60 -o "$d/img.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' \
+           -H 'User-Agent: NuOrb-Server' "$api/repos/$REPO/attestations/$dig" 2>/dev/null) || return 2
+  case "$code" in 200) ;; 404) return 1 ;; *) return 2 ;; esac
+  grep -Eq "\"repository_id\" *: *${ATT_REPO_ID}([,} ]|$)" "$d/img.json" || return 1
+  json_bundles < "$d/img.json" > "$d/img.jsonl"
+  [ -s "$d/img.jsonl" ] || return 1
+  gh_usable "$gh" || return 3
+  "$gh" attestation verify "oci://$repo@$dig" --bundle "$d/img.jsonl" --repo "$REPO" --signer-workflow "$ATT_IMG_WORKFLOW" \
+    --source-ref "refs/tags/$tag" --deny-self-hosted-runners >/dev/null 2>&1 || return 1
+  return 0
+}
+pin_image() {   # pin_image: Digest des eben geladenen Release-Images prüfen und festlegen
+  # Das Repository des Images kommt aus der compose.yaml des Releases (über SHA256SUMS und deren Attestierung geprüft,
+  # im Release ghcr.io/anarki-lnx/nuorb; im lokalen Rückweg-Test eine Registry auf 127.0.0.1). Die Prüfung bindet den
+  # Digest kryptografisch an docker.yml und das Tag, der Name allein gibt nichts frei.
+  local ref repo dig d rc
+  ref=$(dc config --images 2>/dev/null | head -1 || true)
+  repo="${ref%@*}"; repo="${repo%:*}"
+  dig=$("${DOCKER[@]}" image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" 2>/dev/null \
+          | awk -v p="$repo@" 'index($0, p) == 1 { d = substr($0, length(p) + 1); if (d ~ /^sha256:[a-f0-9]+$/ && length(d) == 71) { print d; exit } }' || true)
+  [ -n "$dig" ] || fail "$(t "The image $ref has no digest from $repo. Nothing was started." \
+                             "Das Image $ref hat keinen Digest von $repo. Es wurde nichts gestartet.")"
+  d=$(mktemp -d "${TMPDIR:-/tmp}/nuorb-img.XXXXXX")
+  rc=0; check_image_attestation "$dig" "$RELEASE" "$d" "$repo" || rc=$?
+  rm -rf "$d"
+  case "$rc" in
+    0) ok "$(t "Image $dig is attested by the NuOrb image workflow for $RELEASE (verified)" \
+                 "Image $dig ist vom NuOrb-Image-Workflow für $RELEASE attestiert (geprüft)")" ;;
+    1) fail "$(t "The image of $RELEASE ($dig) has no valid attestation from $REPO. It was not started, please report this. Going back: install.sh --rollback" \
+                 "Das Image von $RELEASE ($dig) hat keine gültige Attestierung von $REPO. Es wurde nicht gestartet, bitte melden. Zurück: install.sh --rollback")" ;;
+    *) warn "$(t "WARNING: the image of $RELEASE ($dig) could not be verified (no current GitHub CLI gh or GitHub API not reachable). It is pinned to this digest, its origin is NOT verified." \
+                   "WARNUNG: Das Image von $RELEASE ($dig) ließ sich nicht prüfen (keine aktuelle GitHub-CLI gh oder GitHub-API nicht erreichbar). Es ist auf diesen Digest festgelegt, seine Herkunft ist NICHT geprüft.")"
+       # dieselbe Regel wie bei SHA256SUMS: Opt-out, Ja im Terminal, oder schon bestätigt (SHA256SUMS dieses Laufs)
+       [ -n "${NUORB_LISTED_CONFIRMED:-}" ] || unverified_gate /dev/null ;;
+  esac
+  set_env NUORB_IMAGE_DIGEST "@$dig"
 }
 SUMS=""
 release_file() {   # release_file NAME DEST: aus dem Release laden und gegen SHA256SUMS prüfen
@@ -339,38 +519,107 @@ old_install_check() {
 BACKUPS_KEEP=5
 ulog() { mkdir -p "$DIR" && printf '%s %s\n' "$(date '+%F %T')" "$1" >> "$DIR/update.log" 2>/dev/null || true; }
 
-backup_before_update() {   # Einstellungen, Compose-Dateien und das Daten-Volume sichern, bevor etwas geändert wird
+# Ab v0.7.8 (Review A4): Daten- und Zustands-Volume gehören zusammen (gleicher Zeitpunkt, Container gestoppt). Lässt sich
+# eines davon nicht sichern, bricht das Update ab, bevor etwas geändert wird: Eine halbe Sicherung würde die Rückkehr
+# (von Hand oder automatisch durch die Update-Hilfe) mit nicht zusammenpassenden Ständen enden lassen.
+backup_volume() {   # backup_volume data|state BACKUP IMAGE: <name>_<vol> als BACKUP/<vol>.tar.gz
+  local v="$1" b="$2" img="$3"
+  if [ "$v" = data ]; then
+    # Ohne cache/ und installs/: Zwischenspeicher und Laufzeiten von Hermes, die Hermes selbst wieder anlegt (sonst GB je Sicherung)
+    "${DOCKER[@]}" run --rm --network none --user 0 --entrypoint sh -v "${VOL_PREFIX}_data:/d:ro" -v "$b:/b" "$img" \
+      -c "tar czf /b/data.tar.gz --exclude=./cache --exclude=./installs -C /d . && chown $(id -u):$(id -g) /b/data.tar.gz && chmod 600 /b/data.tar.gz" >/dev/null 2>&1
+  else
+    # NuOrbs Zustand (Admin-Zugang, Geräte, Zertifikate, Regeln) ohne Protokolle und Zwischenspeicher, Besitzer als Zahl
+    # (die Benutzer heißen nicht in jeder Version gleich).
+    "${DOCKER[@]}" run --rm --network none --user 0 --entrypoint sh -v "${VOL_PREFIX}_state:/s:ro" -v "$b:/b" "$img" \
+      -c "tar czf /b/state.tar.gz --numeric-owner --exclude=./nuorb/logs --exclude=./hermes/logs --exclude=./hermes/cache --exclude='./.rolled-back-*' -C /s . && chown $(id -u):$(id -g) /b/state.tar.gz && chmod 600 /b/state.tar.gz" >/dev/null 2>&1
+  fi
+  [ -s "$b/$v.tar.gz" ] && gzip -t "$b/$v.tar.gz" 2>/dev/null
+}
+
+backup_abort() {   # backup_abort BACKUP WAS_RUNNING TEXT: halbe Sicherung entfernen, NuOrb wieder starten, abbrechen
+  rm -rf -- "$1"
+  [ -z "$2" ] || dc start nuorb >/dev/null 2>&1 || true
+  ulog "backup failed ($3), update stopped"
+  fail "$(t "Backup failed: $3. The update was stopped, nothing was changed." "Sicherung fehlgeschlagen: $3. Das Update wurde abgebrochen, es wurde nichts geändert.")" \
+       "$(t "Without a backup (no way back): NUORB_NO_BACKUP=1" "Ohne Sicherung (dann ohne Rückweg): NUORB_NO_BACKUP=1")"
+}
+
+backup_before_update() {   # Einstellungen, Compose-Dateien, Daten- und Zustands-Volume sichern, bevor etwas geändert wird
   [ -f "$DIR/compose.yaml" ] && [ -f "$DIR/.env" ] || return 0      # Erstinstallation: nichts zu sichern
   [ "${NUORB_NO_BACKUP:-}" = 1 ] && return 0
   step "$(t "Backup before the update" "Sicherung vor dem Update")"
-  local old b img
+  local old b img v vols="" was_running=""
   old=$(get_env NUORB_VERSION); old="${old:-unknown}"
   b="$DIR/backups/$(date +%Y%m%d-%H%M%S)-$old"
   mkdir -p "$b" && chmod 700 "$DIR/backups" "$b"
   cp -p "$DIR/.env" "$DIR/compose.yaml" "$b/"
   [ -f "$DIR/compose.override.yaml" ] && cp -p "$DIR/compose.override.yaml" "$b/"
-  img=$(dc config --images 2>/dev/null | head -1 || true)
-  if [ -n "$img" ] && "${DOCKER[@]}" image inspect "$img" >/dev/null 2>&1 \
-     && "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_data" >/dev/null 2>&1; then
-    local was_running; was_running=$(dc ps -q nuorb 2>/dev/null | head -1 || true)
-    [ -n "$was_running" ] && dc stop nuorb >/dev/null 2>&1
-    # mit dem vorhandenen NuOrb-Image (kein zusätzlicher Download), danach gehört die Datei wieder dem Nutzer.
-    # Ohne cache/ und installs/: Zwischenspeicher und Laufzeiten von Hermes, die Hermes selbst wieder anlegt (sonst GB je Sicherung)
-    if "${DOCKER[@]}" run --rm --network none --user 0 --entrypoint sh -v "${VOL_PREFIX}_data:/d:ro" -v "$b:/b" "$img" \
-         -c "tar czf /b/data.tar.gz --exclude=./cache --exclude=./installs -C /d . && chown $(id -u):$(id -g) /b/data.tar.gz && chmod 600 /b/data.tar.gz" >/dev/null 2>&1; then
-      ok "$(t "Data volume saved" "Daten-Volume gesichert") ($(du -h "$b/data.tar.gz" | cut -f1))"
-    else
-      rm -f "$b/data.tar.gz"
-      warn "$(t "The data volume could not be saved, only settings and compose files." "Das Daten-Volume ließ sich nicht sichern, nur Einstellungen und Compose-Dateien.")"
+  for v in data state; do   # state erst ab v0.7.8; fehlt es, ist die Sicherung eine von vor v0.7.8 (siehe restore_state)
+    "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_$v" >/dev/null 2>&1 && vols="$vols $v"
+  done
+  if [ -n "$vols" ]; then
+    # mit dem vorhandenen NuOrb-Image (kein zusätzlicher Download, außer es wurde entfernt), danach gehört die Datei dem Nutzer
+    img=$(dc config --images 2>/dev/null | head -1 || true)
+    if [ -z "$img" ] || ! "${DOCKER[@]}" image inspect "$img" >/dev/null 2>&1; then dc pull --quiet nuorb >/dev/null 2>&1 || true; fi
+    if [ -z "$img" ] || ! "${DOCKER[@]}" image inspect "$img" >/dev/null 2>&1; then
+      backup_abort "$b" "" "$(t "the image of the installed version (${img:-?}) is not available" "das Image der installierten Version (${img:-?}) ist nicht verfügbar")"
     fi
-    [ -n "$was_running" ] && dc start nuorb >/dev/null 2>&1
+    was_running=$(dc ps -q nuorb 2>/dev/null | head -1 || true)
+    [ -z "$was_running" ] || dc stop nuorb >/dev/null 2>&1 || true
+    for v in $vols; do
+      backup_volume "$v" "$b" "$img" || backup_abort "$b" "$was_running" "${VOL_PREFIX}_$v"
+      ok "$(t "Volume saved:" "Volume gesichert:") ${VOL_PREFIX}_$v ($(du -h "$b/$v.tar.gz" | cut -f1))"
+    done
+    [ -z "$was_running" ] || dc start nuorb >/dev/null 2>&1 || true
   fi
-  ulog "backup $b (version $old)"
+  ulog "backup $b (version $old, volumes:${vols:- none})"
   ok "$(t "Backup:" "Sicherung:") $b"
   local n; n=$(find "$DIR/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)
   if [ "$n" -gt "$BACKUPS_KEEP" ]; then
     find "$DIR/backups" -mindepth 1 -maxdepth 1 -type d | sort | head -n $((n - BACKUPS_KEEP)) | while IFS= read -r d; do rm -rf -- "$d"; done
   fi
+}
+
+restore_state() {   # restore_state BACKUP IMAGE: Zustands-Volume (ab v0.7.8) wie zur Zeit der Sicherung
+  local b="$1" img="$2" ts
+  if [ -f "$b/state.tar.gz" ]; then
+    "${DOCKER[@]}" run --rm --network none --user 0 --entrypoint sh -v "${VOL_PREFIX}_state:/s" -v "$b:/b:ro" "$img" \
+      -c 'find /s -mindepth 1 -maxdepth 1 ! -name ".rolled-back-*" -exec rm -rf {} + && tar xzf /b/state.tar.gz --numeric-owner -C /s' \
+      || fail "$(t "Restoring the state failed. The backup is still in $b." "Wiederherstellen des Zustands fehlgeschlagen. Die Sicherung liegt weiter in $b.")"
+    ok "$(t "State restored" "Zustand wiederhergestellt")"
+  elif "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_state" >/dev/null 2>&1; then
+    # Sicherung einer Version vor v0.7.8: die alte Version nutzt /opt/data/nuorb. Den Stand im Zustands-Volume beiseite
+    # legen (nicht löschen), damit das nächste Update auf v0.7.8 den dann aktuellen alten Ordner neu übernimmt.
+    ts=$(date +%Y%m%d-%H%M%S)
+    "${DOCKER[@]}" run --rm --network none --user 0 --entrypoint sh -v "${VOL_PREFIX}_state:/s" "$img" \
+      -c "mkdir -m 700 /s/.rolled-back-$ts && find /s -mindepth 1 -maxdepth 1 ! -name '.rolled-back-*' -exec mv -t /s/.rolled-back-$ts {} +" \
+      && ok "$(t "State of the newer version set aside" "Zustand der neueren Version beiseitegelegt") (${VOL_PREFIX}_state/.rolled-back-$ts)" \
+      || warn "$(t "The state of the newer version could not be set aside." "Der Zustand der neueren Version ließ sich nicht beiseitelegen.")"
+  fi
+}
+
+leftover_volumes() {   # Neuinstallation (keine .env in $DIR), aber Volumes einer früheren Installation sind noch da
+  [ -f "$DIR/.env" ] && return 0
+  local v found="" wd here
+  # Zweite Instanz (Review A4): Gehört der Name schon einer Installation in einem anderen Ordner, würde diese hier ihren
+  # Container und ihre Volumes verlieren. Abbrechen statt übernehmen.
+  wd=$("${DOCKER[@]}" inspect "$NAME" --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null || true)
+  here=$(cd -P -- "$DIR" 2>/dev/null && pwd -P || printf '%s' "$DIR")
+  if [ -n "$wd" ] && [ "$wd" != "<no value>" ] && [ "$wd" != "$here" ] && [ "$wd" != "$DIR" ]; then
+    fail "$(t "The name $NAME belongs to the NuOrb installation in $wd. Nothing was changed." "Der Name $NAME gehört zur NuOrb-Installation in $wd. Es wurde nichts geändert.")" \
+         "$(t "Second instance: choose its own name, e.g. --name nuorb2 --ports 9443,9444" "Zweite Instanz: eigenen Namen wählen, z. B. --name nuorb2 --ports 9443,9444")"
+  fi
+  for v in data state; do
+    "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_$v" >/dev/null 2>&1 && found="$found ${VOL_PREFIX}_$v"
+  done
+  [ -n "$found" ] || return 0
+  warn "$(t "Data of an earlier NuOrb installation found (volumes:$found)." "Daten einer früheren NuOrb-Installation gefunden (Volumes:$found).")"
+  warn "$(t "The new installation uses them: same admin password, paired phones, certificates, memory." \
+            "Die neue Installation übernimmt sie: gleiches Admin-Passwort, gekoppelte Smartphones, Zertifikate, Gedächtnis.")"
+  cmdline "$(t "# to start fresh instead (deletes them):" "# stattdessen frisch beginnen (löscht sie):") docker volume rm$found"
+  ulog "fresh install with existing volumes:$found"
+  confirm "$(t "Continue with the existing data?" "Mit den vorhandenen Daten weitermachen?")" y || exit 0
 }
 
 rollback() {   # die Sicherung vor dem letzten Update wiederherstellen
@@ -381,6 +630,16 @@ rollback() {   # die Sicherung vor dem letzten Update wiederherstellen
   printf '  %s\n' "$b"
   if [ "$YES" != 1 ]; then
     confirm "$(t "Replace the current settings and data with this backup?" "Aktuelle Einstellungen und Daten durch diese Sicherung ersetzen?")" n || exit 0
+  fi
+  # Erst prüfen, dann ändern: Daten und Zustand werden nur zusammen zurückgeschrieben (Review A4)
+  local f
+  for f in .env compose.yaml; do [ -f "$b/$f" ] || fail "$(t "The backup $b is incomplete ($f missing). Nothing was changed." "Die Sicherung $b ist unvollständig ($f fehlt). Es wurde nichts geändert.")"; done
+  for f in data.tar.gz state.tar.gz; do
+    [ ! -e "$b/$f" ] || gzip -t "$b/$f" 2>/dev/null \
+      || fail "$(t "The backup $b is damaged ($f). Nothing was changed." "Die Sicherung $b ist beschädigt ($f). Es wurde nichts geändert.")"
+  done
+  if [ -f "$b/state.tar.gz" ] && [ ! -f "$b/data.tar.gz" ]; then
+    fail "$(t "The backup $b has the state but not the data. Nothing was changed." "Die Sicherung $b enthält den Zustand, aber nicht die Daten. Es wurde nichts geändert.")"
   fi
   cp -p "$b/.env" "$b/compose.yaml" "$DIR/"
   if [ -f "$b/compose.override.yaml" ]; then cp -p "$b/compose.override.yaml" "$DIR/"; else rm -f "$DIR/compose.override.yaml"; fi
@@ -393,6 +652,7 @@ rollback() {   # die Sicherung vor dem letzten Update wiederherstellen
       -c 'find /d -mindepth 1 -maxdepth 1 ! -name cache ! -name installs -exec rm -rf {} + && tar xzf /b/data.tar.gz -C /d' \
       || fail "$(t "Restoring the data failed. The backup is still in $b." "Wiederherstellen der Daten fehlgeschlagen. Die Sicherung liegt weiter in $b.")"
     ok "$(t "Data restored" "Daten wiederhergestellt")"
+    restore_state "$b" "$img"
   fi
   dc up -d --remove-orphans 2>&1 | sed 's/^/    /' || true
   ulog "rollback to $b"
@@ -405,8 +665,83 @@ rollback() {   # die Sicherung vor dem letzten Update wiederherstellen
 # nuorb-update-run (aus dem Release, gegen SHA256SUMS geprüft), das install.sh des neueren Releases ausführt.
 install_kind() { if [ "$IN_LXC" = 1 ] && [ -x /usr/local/bin/update ]; then echo proxmox; else echo docker; fi; }
 
+# control/ ist im Container beschreibbar (root dort hat DAC_OVERRIDE): Unterordner und Dateien darin können jederzeit
+# Symlinks sein. Darum nichts darin per Pfad öffnen, sondern im geprüften Ordner arbeiten und nur per rename ersetzen.
+ctl_dir() {   # ctl_dir SUB CMD...: CMD inside control/SUB, only if that really is the folder (no symlink, not moved)
+  local real
+  real="$(cd -P -- "$DIR" && pwd -P)/control/$1" || return 1
+  shift
+  ( cd -P -- "$real" 2>/dev/null && [ "$(pwd -P)" = "$real" ] && "$@" )
+}
+ctl_publish() {   # ctl_publish NAME TEXT: control/status/NAME ersetzen (Zwischendatei im privaten Ordner der Hilfe)
+  local p="$DIR/.update-helper" tmp
+  [ -d "$p" ] && [ ! -L "$p" ] || return 1
+  tmp=$(mktemp "$p/.publish.XXXXXX") || return 1
+  printf '%s\n' "$2" > "$tmp" && chmod 644 "$tmp" && ctl_dir status mv -fT -- "$tmp" "$1" && return 0
+  rm -f "$tmp"; return 1
+}
+
+gh_usable() {   # gh_usable GH: a GitHub CLI that can verify like check_attestation wants (old distro packages cannot)
+  local help
+  command -v "$1" >/dev/null 2>&1 || return 1
+  help=$(GH_PROMPT_DISABLED=1 "$1" attestation verify --help 2>/dev/null) || return 1
+  case "$help" in *--source-ref*) ;; *) return 1 ;; esac
+  case "$help" in *--deny-self-hosted-runners*) ;; *) return 1 ;; esac
+  case "$help" in *--signer-workflow*) return 0 ;; *) return 1 ;; esac
+}
+# Proxmox-LXC (Review Runde 2, N1): Das Kommando update älterer Container ruft install.sh mit --yes auf, dort gibt es
+# meist keine gh. In so einem Container (erkennbar an /usr/local/lib/nuorb/release.sh von ct-setup.sh, als root, mit
+# apt) holt install.sh gh aus dem apt-Repo von cli.github.com, Schlüssel per Fingerabdruck geprüft. Dieselbe Liste
+# steht in proxmox/ct-setup.sh (ein Test vergleicht sie). Scheitert es: Repo und Schlüssel wieder weg, weiter ohne gh.
+NUORB_GH_KEY_URL="https://cli.github.com/packages/githubcli-archive-keyring.gpg"
+NUORB_GH_KEY_FPRS="7F38BBB59D064DBCB3D84D725612B36462313325 2C6106201985B60E6C7AC87323F3D4EA75716059"   # aktueller zuerst
+NUORB_GH_ROOT="${NUORB_GH_ROOT:-}"   # nur Tests: Wurzel für /etc/apt
+write_gh_pin() {   # write_gh_pin FILE: apt nimmt von cli.github.com nur gh, kein dist-upgrade ersetzt dort Systempakete
+  local pref="$1"
+  printf '%s\n' "# NuOrb: from cli.github.com only gh, never other packages (written by install.sh)" \
+    "Package: gh" "Pin: origin cli.github.com" "Pin-Priority: 500" "" \
+    "Package: *" "Pin: origin cli.github.com" "Pin-Priority: 100" > "$pref" || return 1
+}
+lxc_ensure_gh() {   # lxc_ensure_gh: rc 0, wenn danach eine geeignete gh da ist
+  local tmp key="$NUORB_GH_ROOT/etc/apt/keyrings/githubcli-archive-keyring.gpg"
+  local list="$NUORB_GH_ROOT/etc/apt/sources.list.d/github-cli.list" fprs f good=0
+  local pref="$NUORB_GH_ROOT/etc/apt/preferences.d/nuorb-github-cli"   # Pinning: von dort nur gh (Review F3)
+  # Quelle schon da (auch von Hand nach der Anleitung von cli.github.com): Pinning nachziehen
+  # (nur im NuOrb-LXC als root; auf anderen Rechnern ändert install.sh die apt-Einstellungen nie)
+  [ -r "${NUORB_LXC_MARK:-/usr/local/lib/nuorb/release.sh}" ] && [ "$(id -u)" = 0 ] || return 1
+  if [ -f "$list" ] && [ ! -f "$pref" ]; then install -d -m 0755 "${pref%/*}" && write_gh_pin "$pref" || true; fi
+  gh_usable gh && return 0
+  command -v apt-get >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 || return 1
+  step "$(t "Installing the GitHub CLI gh (cli.github.com) for the origin check" "GitHub-CLI gh (cli.github.com) für die Herkunftsprüfung installieren")"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/nuorb-gh.XXXXXX") || return 1
+  if curl -fsSL --retry 3 "$NUORB_GH_KEY_URL" -o "$tmp/key.gpg"; then
+    fprs=$(GNUPGHOME="$tmp" gpg --batch --show-keys --with-colons "$tmp/key.gpg" 2>/dev/null \
+             | awk -F: '$1 == "pub" {p = 1; next} $1 == "fpr" && p {print $10; p = 0}') || fprs=""
+    good=1
+    [ -n "$fprs" ] || good=0
+    for f in $fprs; do case " $NUORB_GH_KEY_FPRS " in *" $f "*) ;; *) good=0 ;; esac; done   # nur bekannte Schlüssel
+    case "$fprs" in *"${NUORB_GH_KEY_FPRS%% *}"*) ;; *) good=0 ;; esac                          # der aktuelle dabei
+  fi
+  if [ "$good" = 1 ] && install -d -m 0755 "${key%/*}" "${list%/*}" "${pref%/*}" && write_gh_pin "$pref" \
+     && install -m 0644 "$tmp/key.gpg" "$key" \
+     && printf 'deb [arch=%s signed-by=%s] https://cli.github.com/packages stable main\n' \
+          "$(dpkg --print-architecture)" "/etc/apt/keyrings/githubcli-archive-keyring.gpg" > "$list" \
+     && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gh >/dev/null && gh_usable gh; then
+    rm -rf "$tmp"
+    ok "$(t "GitHub CLI gh installed" "GitHub-CLI gh installiert")"
+    return 0
+  fi
+  rm -f "$list" "$key" "$pref"; rm -rf "$tmp"
+  warn "$(t "Could not install the GitHub CLI gh from cli.github.com (key fingerprint unknown or no connection). Install it by hand: https://github.com/cli/cli/blob/trunk/docs/install_linux.md" \
+            "Die GitHub-CLI gh ließ sich nicht von cli.github.com installieren (Fingerabdruck des Schlüssels unbekannt oder keine Verbindung). Von Hand installieren: https://github.com/cli/cli/blob/trunk/docs/install_linux.md")"
+  return 1
+}
+# Ab v0.7.8 (Review A5) spielt die Hilfe als root nur ein, was eine aktuelle GitHub-CLI kryptografisch geprüft hat.
+# Ohne gh wird die Hilfe trotzdem installiert (sie lehnt dann ab), aber helper.json nicht veröffentlicht: Das Panel
+# zeigt den Befehl statt des Knopfs. NUORB_REQUIRE_ATTESTATION=0 beim Installieren schaltet die Pflicht ab (in die
+# Unit geschrieben, Warnung), ein erneuter Lauf ohne die Variable schaltet sie wieder ein.
 setup_update_helper() {
-  [ "$PANEL_UPDATE" = 1 ] || { rm -f "$DIR/control/status/helper.json" 2>/dev/null; return 0; }
+  [ "$PANEL_UPDATE" = 1 ] || { ctl_dir status rm -f -- helper.json 2>/dev/null || true; return 0; }
   command -v systemctl >/dev/null 2>&1 || { warn "$(t "No systemd: updates from the admin panel are not available, it shows the command instead." \
                                                          "Kein systemd: Updates aus dem Admin-Panel gehen hier nicht, es zeigt stattdessen den Befehl.")"; return 0; }
   if [ "${DOCKER[0]}" = sudo ]; then
@@ -415,10 +750,17 @@ setup_update_helper() {
     return 0
   fi
   [ "$YES" = 1 ] || confirm "$(t "Allow updates from the admin panel (button Update now)?" "Updates aus dem Admin-Panel erlauben (Knopf Jetzt aktualisieren)?")" y || return 0
-  local c="$DIR/control" bin unitdir scope="--user" kind target=default.target
+  local c="$DIR/control" bin unitdir scope="--user" kind target=default.target sub
   kind=$(install_kind)
-  mkdir -p "$c/request" "$c/status" "$DIR/bin"
-  chmod 755 "$c" "$c/status"
+  mkdir -p "$c" "$DIR/bin"
+  chmod 755 "$c"                                 # der Ordner selbst liegt auf dem Rechner, nur sein Inhalt ist im Container
+  [ -e "$DIR/.update-helper" ] || [ -L "$DIR/.update-helper" ] || mkdir -m 700 "$DIR/.update-helper"
+  for sub in request status; do
+    if [ -L "$c/$sub" ] || { [ -e "$c/$sub" ] && [ ! -d "$c/$sub" ]; }; then rm -f -- "${c:?}/$sub"; fi
+    mkdir -p "$c/$sub"
+  done
+  ctl_dir status chmod 755 . || true
+  ctl_dir status rm -f -- .lock last-id last-run || true   # Zustand der Hilfe liegt ab v0.7.8 in .update-helper/
   bin="$DIR/bin/nuorb-update-run"
   if [ -n "$SOURCE" ]; then cp "$SOURCE/nuorb-update-run" "$bin"; else release_file nuorb-update-run "$bin"; fi
   chmod 755 "$bin"
@@ -430,12 +772,35 @@ setup_update_helper() {
     "[Install]" "WantedBy=$target" > "$unitdir/$NAME-update.path"
   printf '%s\n' "# NuOrb: führt ein angefordertes Update aus (written by install.sh)" \
     "[Unit]" "Description=NuOrb update helper ($NAME)" "[Service]" "Type=oneshot" \
-    "Environment=\"HOME=$HOME\"" "ExecStart=\"$bin\" --dir \"$DIR\" --name $NAME" "Nice=10" > "$unitdir/$NAME-update.service"
+    "Environment=\"HOME=$HOME\"" "ExecStart=\"$bin\" --dir \"$DIR\" --name $NAME" "Nice=10" "TimeoutStartSec=2h" \
+    > "$unitdir/$NAME-update.service"
+  if [ "${NUORB_REQUIRE_ATTESTATION:-}" = 0 ]; then
+    printf '%s\n' "# WARNING: origin of updates NOT verified cryptographically (NUORB_REQUIRE_ATTESTATION=0 at install time)" \
+      "Environment=\"NUORB_REQUIRE_ATTESTATION=0\"" >> "$unitdir/$NAME-update.service"
+  fi
+  local verify=gh
+  if ! gh_usable "${NUORB_GH:-gh}"; then
+    if [ "${NUORB_REQUIRE_ATTESTATION:-}" = 0 ]; then
+      verify=listed
+      warn "$(t "WARNING: NUORB_REQUIRE_ATTESTATION=0. Updates from the admin panel run as root WITHOUT a cryptographic check of their origin (only checksum and a listed attestation). Run the installer again without the variable to switch the check back on." \
+                "WARNUNG: NUORB_REQUIRE_ATTESTATION=0. Updates aus dem Admin-Panel laufen als root OHNE kryptografische Prüfung der Herkunft (nur Prüfsumme und gelistete Attestierung). Erneut installieren ohne die Variable schaltet die Prüfung wieder ein.")"
+    else
+      verify=""
+      warn "$(t "Updates from the admin panel need a current GitHub CLI (gh with 'gh attestation verify', https://cli.github.com, no login) to verify each release before it runs as root. Not found or too old (distribution packages often are): the admin panel shows the update command instead. Install gh, then run the installer again." \
+                "Updates aus dem Admin-Panel brauchen eine aktuelle GitHub-CLI (gh mit 'gh attestation verify', https://cli.github.com, ohne Anmeldung), damit jedes Release vor dem Lauf als root geprüft wird. Nicht gefunden oder zu alt (Pakete der Distribution sind es oft): Das Admin-Panel zeigt stattdessen den Befehl. gh installieren, dann den Installer erneut ausführen.")"
+    fi
+  fi
   # shellcheck disable=SC2086
   if systemctl $scope daemon-reload 2>/dev/null && systemctl $scope enable --now "$NAME-update.path" >/dev/null 2>&1; then
-    printf '{"variant":"%s","version":1,"auto_rollback":%s}\n' "$kind" \
-      "$([ "${NUORB_AUTO_ROLLBACK:-1}" = 1 ] && echo true || echo false)" > "$c/status/helper.json"
     set_env NUORB_INSTALL_KIND "$kind"
+    if [ -z "$verify" ]; then   # die Hilfe läuft (und lehnt jede Anforderung ab), das Panel zeigt den Befehl
+      ctl_dir status rm -f -- helper.json || true
+      return 0
+    fi
+    ctl_publish helper.json "$(printf '{"variant":"%s","version":1,"auto_rollback":%s}' "$kind" \
+      "$([ "${NUORB_AUTO_ROLLBACK:-1}" = 1 ] && echo true || echo false)")" \
+      || warn "$(t "control/status is not a plain folder, the admin panel shows the command instead." \
+                   "control/status ist kein normaler Ordner, das Admin-Panel zeigt stattdessen den Befehl.")"
     ok "$(t "Updates from the admin panel: on" "Updates aus dem Admin-Panel: an") ($NAME-update.path)"
     if [ -n "$scope" ] && ! loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q yes; then
       loginctl enable-linger "$(id -un)" 2>/dev/null \
@@ -444,14 +809,14 @@ setup_update_helper() {
   else
     warn "$(t "The update helper could not be started (systemd). The admin panel shows the command instead." \
               "Die Update-Hilfe ließ sich nicht starten (systemd). Das Admin-Panel zeigt stattdessen den Befehl.")"
-    rm -f "$c/status/helper.json"
+    ctl_dir status rm -f -- helper.json || true
   fi
 }
 
 # ------------------------------------------------------------------ files
 fetch_files() {
   step "$(t "Preparing $DIR" "$DIR vorbereiten")"
-  mkdir -p "$DIR"
+  mkdir -p "$DIR" "$DIR/control"   # Bind-Quelle anlegen, sonst legt Docker sie als root an (Löschen ginge dann nicht)
   local f
   if [ -n "$SOURCE" ]; then
     for f in compose.yaml .env.example README.md; do cp "$SOURCE/$f" "$DIR/$f"; done
@@ -474,7 +839,7 @@ fetch_files() {
       if [ -n "$IMAGE" ]; then echo "    image: $IMAGE"; echo "    pull_policy: never"; fi
       if [ "$VOL_PREFIX" != nuorb ]; then
         echo "volumes:"
-        for v in data models ollama; do printf '  %s:\n    name: %s_%s\n' "$v" "$VOL_PREFIX" "$v"; done
+        for v in data models state ollama; do printf '  %s:\n    name: %s_%s\n' "$v" "$VOL_PREFIX" "$v"; done
       fi
     } > "$DIR/compose.override.yaml"
     ok "compose.override.yaml ($NAME)"
@@ -687,8 +1052,11 @@ firewall() {
 start() {
   step "$(t "Downloading and starting NuOrb" "NuOrb laden und starten")"
   # Image auf die Version des Releases festlegen statt latest (Update: neues Release, neue Version)
-  if [ -z "$SOURCE" ] && [ -z "$IMAGE" ] && [ -n "$RELEASE" ]; then set_env NUORB_VERSION "${RELEASE#v}"; fi
+  local pin=0
+  set_env NUORB_IMAGE_DIGEST ""   # erst per Tag laden, dann den geprüften Digest festlegen (pin_image)
+  if [ -z "$SOURCE" ] && [ -z "$IMAGE" ] && [ -n "$RELEASE" ]; then set_env NUORB_VERSION "${RELEASE#v}"; pin=1; fi
   if [ -z "$IMAGE" ]; then dc pull --quiet nuorb || fail "$(t "Image download failed (internet? Docker Hub/GHCR reachable?)." "Download des Images fehlgeschlagen (Internet? GHCR erreichbar?).")"; fi
+  [ "$pin" = 1 ] && pin_image
   local img; img=$(dc config --images 2>/dev/null | head -1 || true)
   # Hat ein Container Internet? (ufw-Forwarding, daemon.json) – kurz mit dem NuOrb-Image testen
   if ! "${DOCKER[@]}" run --rm --entrypoint curl "$img" -fsS -m 10 -o /dev/null https://huggingface.co 2>/dev/null; then
@@ -708,7 +1076,7 @@ start() {
     [ "$st" = healthy ] && break
     [ "$st" = exited ] && { echo; fail "$(t "The container stopped:" "Der Container hat sich beendet:")" "cd $DIR && docker compose logs --tail 50"; }
     if [ $((i % 5)) -eq 0 ]; then
-      prog=$("${DOCKER[@]}" exec "$cname" sh -c 'cat /opt/data/nuorb/models-status.json 2>/dev/null' | tr -d '\n ' | sed -n 's/.*"done_mb":\([0-9]*\).*"total_mb":\([0-9]*\).*/\1\/\2 MB/p' || true)
+      prog=$("${DOCKER[@]}" exec "$cname" sh -c 'cat /opt/nuorb-state/hermes/models-status.json 2>/dev/null || cat /opt/data/nuorb/models-status.json 2>/dev/null' | tr -d '\n ' | sed -n '/"state":"loading"/s/.*"done_mb":\([0-9]*\).*"total_mb":\([0-9]*\).*/\1\/\2 MB/p' || true)
       printf '%s' "${prog:+ [$prog]}"
     fi
     printf '.'; sleep 2
@@ -732,7 +1100,7 @@ start() {
 
 finish() {
   local code
-  code=$("${DOCKER[@]}" exec "$CNAME" sh -c 'cat /opt/data/nuorb/admin/setup-code.txt 2>/dev/null' || true)
+  code=$("${DOCKER[@]}" exec "$CNAME" sh -c 'cat /opt/nuorb-state/nuorb/admin/setup-code.txt 2>/dev/null || cat /opt/data/nuorb/admin/setup-code.txt 2>/dev/null' || true)
   printf '\n%s' "$B$G"
   printf '  ══════════════════════════════════════════════════════════════\n'
   printf '   NuOrb %s\n' "$(t "is ready" "ist bereit")"
@@ -749,7 +1117,7 @@ finish() {
   else
     printf '\n   %s\n' "$(t "Already set up. Log in with your password. Phones stay paired." "Schon eingerichtet. Mit deinem Passwort anmelden. Smartphones bleiben gekoppelt.")"
   fi
-  local ms; ms=$("${DOCKER[@]}" exec "$CNAME" sh -c 'cat /opt/data/nuorb/models-status.json 2>/dev/null' 2>/dev/null | tr -d '\n ' || true)
+  local ms; ms=$("${DOCKER[@]}" exec "$CNAME" sh -c 'cat /opt/nuorb-state/hermes/models-status.json 2>/dev/null || cat /opt/data/nuorb/models-status.json 2>/dev/null' 2>/dev/null | tr -d '\n ' || true)
   case "$ms" in *'"state":"ready"'*|"") ;; *)
     printf '\n   %s\n' "$(t "Speech models (~530 MB) are still downloading. The setup page shows the progress; voice works afterwards." \
                              "Die Sprachmodelle (~530 MB) laden noch. Die Einrichtung zeigt den Fortschritt; Sprache geht danach.")" ;;
@@ -768,6 +1136,7 @@ check_docker
 old_install_check
 [ "$UNINSTALL" = 1 ] && uninstall
 [ "$ROLLBACK" = 1 ] && rollback
+leftover_volumes
 backup_before_update
 fetch_files
 configure

@@ -292,7 +292,7 @@ NO_BRAIN = {"de": "{brand} hat noch kein Gehirn. Bitte im Admin-Panel unter „E
 
 
 async def wakeword(request: Request):
-    """openWakeWord-Dateien für die App, nur wenn der Betreiber sie unter /opt/data/nuorb/wakeword/ abgelegt hat."""
+    """openWakeWord-Dateien für die App, nur wenn der Betreiber sie unter /opt/nuorb-state/nuorb/wakeword/ abgelegt hat (bis v0.7.7 /opt/data/nuorb/wakeword/, wird übernommen)."""
     name = request.path_params["name"]
     p = WAKE_DIR / name
     if name not in WAKE_FILES or not p.is_file():

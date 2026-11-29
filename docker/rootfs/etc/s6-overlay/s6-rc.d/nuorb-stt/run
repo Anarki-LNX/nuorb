@@ -1,4 +1,6 @@
 #!/command/with-contenv sh
+# shellcheck shell=sh
 . /opt/nuorb/bin/nuorb-env
+drop_init_env
 exec 2>&1
 exec s6-setuidgid hermes /opt/nuorb/bin/start-stt

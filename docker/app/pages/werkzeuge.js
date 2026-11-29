@@ -9,7 +9,7 @@
     h_mode: "Tools of the assistant", narrow: "Standard (recommended)",
     narrow_d: "Web search, web pages, images, memory, reminders, skills and all {brand} tools (smart home, weather, name). No shell, no files, no browser.",
     extended: "Extended", extended_d: "Additionally shell commands, Python, reading and writing files, the browser and sub-agents.",
-    warn: "Extended tools are a risk. A web page or a document can contain hidden instructions. With shell and file access the model can then read the passwords and keys of this server or reach devices in your home network. Only switch this on if you need it and know the risk.",
+    warn: "Extended tools are a risk. A web page or a document can contain hidden instructions. With shell and file access the model can then read the passwords and keys of this server or reach devices in your home network. In extended mode the shell can read the local API key of this server and use it to approve its own actions, so the confirmation card is not a security boundary there. The network filter for home addresses is only an extra layer and can be bypassed. Only switch this on if you need it and know the risk.",
     save: "Save", h_rules: "Rules that always apply",
     rule_outside: "After the assistant has read outside content (web search, web page, file, image, an added MCP server), every action with an effect needs your confirmation on a card. This applies to the whole conversation.",
     rule_net: "Shell, Python and browser may not reach addresses in your home network. Only the addresses you entered for the brain, MCP servers and smart home are allowed.",
@@ -24,7 +24,7 @@
     h_mode: "Werkzeuge des Assistenten", narrow: "Standard (empfohlen)",
     narrow_d: "Websuche, Webseiten, Bilder, Gedächtnis, Erinnerungen, Skills und alle Werkzeuge von {brand} (Smart Home, Wetter, Name). Keine Shell, keine Dateien, kein Browser.",
     extended: "Erweitert", extended_d: "Zusätzlich Shell-Befehle, Python, Dateien lesen und schreiben, der Browser und Unteragenten.",
-    warn: "Erweiterte Werkzeuge sind ein Risiko. Eine Webseite oder ein Dokument kann versteckte Anweisungen enthalten. Mit Shell- und Dateizugriff kann das Modell dann die Passwörter und Schlüssel dieses Servers lesen oder Geräte in deinem Heimnetz ansprechen. Nur einschalten, wenn du es brauchst und das Risiko kennst.",
+    warn: "Erweiterte Werkzeuge sind ein Risiko. Eine Webseite oder ein Dokument kann versteckte Anweisungen enthalten. Mit Shell- und Dateizugriff kann das Modell dann die Passwörter und Schlüssel dieses Servers lesen oder Geräte in deinem Heimnetz ansprechen. Im erweiterten Modus kann die Shell den lokalen API-Schlüssel dieses Servers lesen und sich damit selbst Freigaben erteilen, die Bestätigungskarte ist dort also keine Sicherheitsgrenze. Der Netzwerk-Filter für Heimnetz-Adressen ist nur eine Zusatzschicht und lässt sich umgehen. Nur einschalten, wenn du es brauchst und das Risiko kennst.",
     save: "Speichern", h_rules: "Regeln, die immer gelten",
     rule_outside: "Hat der Assistent fremde Inhalte gelesen (Websuche, Webseite, Datei, Bild, ein hinzugefügter MCP-Server), braucht jede Aktion mit Wirkung deine Bestätigung auf einer Karte. Das gilt für das ganze Gespräch.",
     rule_net: "Shell, Python und Browser dürfen keine Adressen in deinem Heimnetz ansprechen. Erlaubt sind nur die Adressen, die du für Gehirn, MCP-Server und Smart Home eingetragen hast.",
@@ -41,9 +41,9 @@
           allowR: "allowed", confirmR: "card", blockR: "blocked", modifyR: "time limit set", markedR: "marked", effect: "(tools with an effect)" },
   };
   const M = {
-    de: { saved: "Gespeichert. Hermes startet neu.", same: "Unverändert.", busy: "Einen Moment …", applied: "Übernommen. Gilt ab dem nächsten Werkzeugaufruf.",
+    de: { blocked: "Hermes ist gestoppt, weil NuOrb Reste aus dem erweiterten Modus gefunden hat. Grund: ", restarting: "NuOrb startet neu, das dauert etwa 30 Sekunden. Diese Seite lädt danach von selbst neu.", saved: "Gespeichert. Hermes startet neu.", same: "Unverändert.", busy: "Einen Moment …", applied: "Übernommen. Gilt ab dem nächsten Werkzeugaufruf.",
           sure: "Erweiterte Werkzeuge wirklich einschalten? Lies bitte vorher den Hinweis unter der Auswahl." },
-    en: { saved: "Saved. Hermes restarts.", same: "Unchanged.", busy: "One moment …", applied: "Applied. Valid from the next tool call.",
+    en: { blocked: "Hermes is stopped because NuOrb found leftovers from extended mode. Reason: ", restarting: "NuOrb is restarting, this takes about 30 seconds. This page reloads by itself afterwards.", saved: "Saved. Hermes restarts.", same: "Unchanged.", busy: "One moment …", applied: "Applied. Valid from the next tool call.",
           sure: "Really switch on extended tools? Please read the note below the choice first." },
   };
   let state = { mode: "narrow" }, m = M.en;
@@ -56,6 +56,13 @@
     $("warn").hidden = chosen() !== "extended";
   };
   document.querySelectorAll('input[name="mode"]').forEach((r) => r.addEventListener("change", show));
+
+  // Echter Zustand nach dem Neustart: blockiert der Guard das Gateway, steht der Grund hier (Text von hermes, nur textContent).
+  const showGuard = (g) => {
+    const el = $("guardMsg");
+    el.hidden = !(g && g.blocked);
+    el.textContent = g && g.blocked ? m.blocked + String(g.reason || "") : "";
+  };
 
   const cell = (tr, text, cls) => { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; tr.append(td); };
   function showPolicy(p) {
@@ -102,12 +109,25 @@
     I.init(d, { en: EN, de: DE }, "title");
     m = M[I.lang] || M.en;
     showPolicy(d.policy || {});
+    showGuard(d.guard || {});
     state = d;
     const r = document.querySelector(`input[name="mode"][value="${d.mode === "extended" ? "extended" : "narrow"}"]`);
     if (r) r.checked = true;
     show();
     if (d.notice) I.api("/api/tools", { notice_seen: true }).catch(() => {});
   }).catch((e) => { $("msg").textContent = String(e.message || e); });
+
+  // Zurück auf eng startet den Container neu: warten, bis das Panel wieder antwortet, dann Seite neu laden.
+  const waitBack = () => {
+    let tries = 0;
+    const tick = () => {
+      tries += 1;
+      fetch("/api/auth/state", { cache: "no-store", credentials: "same-origin" })
+        .then((r) => { if (r.ok && tries > 2) location.reload(); else setTimeout(tick, 3000); })
+        .catch(() => { if (tries < 100) setTimeout(tick, 3000); });
+    };
+    setTimeout(tick, 4000);
+  };
 
   $("save").addEventListener("click", async () => {
     const mode = chosen();
@@ -116,7 +136,9 @@
     $("save").disabled = true; $("msg").textContent = m.busy;
     try {
       state = await I.api("/api/tools", { mode });
+      if (state.restarting) { $("msg").textContent = m.restarting; waitBack(); return; }
       $("msg").textContent = m.saved;
+      showGuard(state.guard || {});
     } catch (e) { $("msg").textContent = I.tr(String(e.message || e)); }
     $("save").disabled = false;
   });

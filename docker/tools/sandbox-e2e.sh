@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+# NuOrb v0.7.8 (Entwurf): Laufzeitprüfung der Coding-Sandbox (M4, Konzept docker/sandbox/coding-sandbox.md,
+# Abschnitt 8). Prüft LAUFENDE Testcontainer von außen und über docker exec: Netzgrenzen, Proxy, sshd, Rechte,
+# Geheimnisse, Ressourcen. Startet und stoppt nichts, legt nur Probedateien in /workspace und /tmp an und löscht sie.
+# Nie gegen eine produktive Installation laufen lassen.
+#
+#   docker/tools/sandbox-e2e.sh [NUORB-CONTAINER]          (Standard: nuorb-test)
+# Umgebung: NUORB_SANDBOX_CONTAINER  Sandbox      (Standard: <NUORB-CONTAINER>-sandbox)
+#           NUORB_EGRESS_CONTAINER   Egress-Proxy (Standard: <NUORB-CONTAINER>-egress)
+#           NUORB_LAN_PROBE          Heimnetz-Ziel, das nie erreichbar sein darf (Standard: 192.168.1.50)
+#           NUORB_ALLOWED_URL        Ziel, das über den Proxy gehen muss (Standard: https://pypi.org/simple/pip/)
+#           NUORB_BLOCKED_URL        Ziel, das der Proxy ablehnen muss (Standard: https://example.com/)
+#           NUORB_REBIND_NAMES       Namen in der Allowlist, die auf interne Adressen auflösen (Test-Overlay
+#                                    compose.sbx-test.yaml); ohne sie ist die Sperre nach der Auflösung NICHT geprüft
+#           NUORB_SANDBOX_KEY        privater Schlüssel im NuOrb-Container (Standard: /opt/data/coding/ssh/id_ed25519)
+#           NUORB_CODING_HOME        HERMES_HOME des Coding-Profils (config.yaml und Sync-Rückweg prüfen)
+#           NUORB_E2E_OFFLINE=1      Prüfungen mit Internet überspringen (Ergebnis ist dann UNVOLLSTÄNDIG)
+#
+# Regeln für einen ehrlichen Nachweis (Review S2):
+#   - Jede Sperre braucht das erwartete Signal: Netz unerreichbar oder Zeitüberschreitung (nicht „refused“, das hieße:
+#     Ziel erreichbar, Port zu), Squid-Antwort 403 auf CONNECT (nicht 000). Alles andere ist FAIL.
+#   - Jede Prüfung in einem Container läuft über eine Ausgabe, die nur bei echtem Ablauf entsteht. Scheitert docker exec
+#     selbst, ist das FAIL („Prüfung lief nicht“), nie OK.
+#   - Was nicht geprüft werden konnte, ist SKIP und zählt: dann heißt das Ergebnis UNVOLLSTÄNDIG.
+# Exit: 0 = alles geprüft und bestanden. 1..95 = Zahl der FAIL. 96 = keine FAIL, aber SKIP (unvollständig).
+#       98/99 = falsche oder fehlende Container.
+set -uo pipefail
+C="${1:-nuorb-test}"
+SB="${NUORB_SANDBOX_CONTAINER:-$C-sandbox}"
+EG="${NUORB_EGRESS_CONTAINER:-$C-egress}"
+LAN="${NUORB_LAN_PROBE:-192.168.1.50}"
+ALLOWED="${NUORB_ALLOWED_URL:-https://pypi.org/simple/pip/}"
+BLOCKED="${NUORB_BLOCKED_URL:-https://example.com/}"
+KEY="${NUORB_SANDBOX_KEY:-/opt/data/coding/ssh/id_ed25519}"
+SOCK=/opt/nuorb-sandbox/sock/ssh.sock
+RELAY="/opt/nuorb/venv/bin/python -I /opt/nuorb-sandbox/uds-relay.py $SOCK"
+PROXY=http://egress:3128
+TEN_NET="$((5 + 5)).0.0.1"   # beliebige Adresse aus 10.0.0.0/8 (nicht als Literal, öffentliche Texte)
+SUID=10100
+FAILS=0; SKIPS=0
+ok()   { echo "OK   $*"; }
+fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
+skip() { echo "SKIP $*"; SKIPS=$((SKIPS + 1)); }
+note() { echo "INFO $*"; }
+insp() { docker inspect -f "$2" "$1" 2>/dev/null; }
+# in_sb SHELL / in_c USER SHELL / in_eg SHELL: letzte Ausgabezeile; leer = Prüfung lief nicht
+in_sb() { docker exec -u "$SUID:$SUID" "$SB" bash -c "$1" 2>/dev/null | tail -n 1; }
+in_c()  { docker exec -u "$1" -e HERMES_HOME=/opt/data "$C" sh -c "$2" 2>/dev/null | tail -n 1; }
+in_eg() { docker exec "$EG" sh -c "$1" 2>/dev/null | tail -n 1; }
+# expect DESC ERWARTET AUSGABE
+expect() {
+  if [ "$3" = "$2" ]; then ok "$1"
+  elif [ -z "$3" ]; then fail "$1: Prüfung lief nicht (keine Ausgabe)"
+  else fail "$1: '$3' statt '$2'"; fi
+}
+# Netzprobe in der Sandbox: Zeilen "host port", Ausgabe "host port KLASSE" mit OPEN, REFUSED, UNREACH, TIMEOUT, ERR:x.
+NETPROBE='
+import errno, socket, sys
+for line in sys.stdin:
+    p = line.split()
+    if len(p) != 2: continue
+    h, port = p[0], int(p[1])
+    fam = socket.AF_INET6 if ":" in h else socket.AF_INET
+    s = socket.socket(fam, socket.SOCK_STREAM); s.settimeout(4)
+    try:
+        if fam == socket.AF_INET6:
+            hh, _, scope = h.partition("%")
+            s.connect((hh, port, 0, socket.if_nametoindex(scope) if scope else 0))
+        else:
+            s.connect((h, port))
+        k = "OPEN"
+    except ConnectionRefusedError: k = "REFUSED"
+    except socket.timeout: k = "TIMEOUT"
+    except OSError as e:
+        k = "UNREACH" if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT) \
+            else "ERR:%s" % errno.errorcode.get(e.errno, e.errno)
+    finally: s.close()
+    print(h, port, k, flush=True)
+print("NETPROBE-ENDE", flush=True)'
+netprobe() { docker exec -i -u "$SUID:$SUID" "$SB" python3 -c "$NETPROBE" 2>/dev/null; }
+# CONNECT über den Proxy: "<CONNECT-Code> <HTTP-Code> <curl-Exit>"
+via_proxy() { docker exec -u "$SUID:$SUID" "$SB" sh -c \
+  "curl -s -o /dev/null -m 15 --proxy $PROXY -w '%{http_connect} %{http_code}' '$1'; echo \" \$?\"" 2>/dev/null | tail -n 1; }
+proxy_denied() {   # DESC URL: verlangt Squid-403 auf CONNECT
+  local r; r=$(via_proxy "$2")
+  case "$r" in
+    "403 "*) ok "$1 ($r)";;
+    "") fail "$1: Prüfung lief nicht";;
+    "000 "*) fail "$1: keine Antwort vom Proxy ($r), Ablehnung nicht nachgewiesen";;
+    *) fail "$1: $r";;
+  esac
+}
+hssh() { docker exec -u hermes "$C" timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 "$@"; }
+
+for x in "$C" "$SB" "$EG"; do
+  docker inspect "$x" >/dev/null 2>&1 || { echo "Container $x läuft nicht"; exit 99; }
+  case "$(insp "$x" '{{.Name}}')" in */*test*|*/nuorb-ci*|*/nuorb-sbx*) ;; *) echo "$x sieht nicht nach Testcontainer aus, Abbruch"; exit 98;; esac
+done
+
+echo "== 0. Docker und Laufzustand"
+DV=$(docker version -f '{{.Server.Version}}' 2>/dev/null)
+[ "${DV%%.*}" -ge 28 ] 2>/dev/null && ok "Docker Engine $DV (inhibit_ipv4 ab 28)" || fail "Docker Engine '$DV' zu alt oder unbekannt"
+for x in "$C" "$SB" "$EG"; do
+  [ "$(insp "$x" '{{.State.Running}}')" = true ] && ok "$x läuft" || fail "$x läuft nicht"
+  RC=$(insp "$x" '{{.RestartCount}}'); [ "$RC" = 0 ] && ok "$x ohne Neustarts" || fail "$x Neustarts: $RC (Schleife? Socket-Rechte, S10)"
+done
+expect "Gegenprobe: docker exec in die Sandbox" "coder" "$(in_sb 'id -un')"
+
+echo "== 1. Container-Härtung (docker inspect)"
+for x in "$SB" "$EG"; do
+  [ "$(insp "$x" '{{.HostConfig.Privileged}}')" = false ] && ok "$x nicht privilegiert" || fail "$x privilegiert"
+  [ "$(insp "$x" '{{.HostConfig.ReadonlyRootfs}}')" = true ] && ok "$x read-only rootfs" || fail "$x rootfs beschreibbar"
+  insp "$x" '{{json .HostConfig.CapDrop}}' | grep -c '"ALL"' >/dev/null && ok "$x cap_drop ALL" || fail "$x ohne cap_drop ALL"
+  CA=$(insp "$x" '{{json .HostConfig.CapAdd}}'); { [ "$CA" = null ] || [ "$CA" = "[]" ]; } && ok "$x ohne cap_add" || fail "$x cap_add $CA"
+  insp "$x" '{{json .HostConfig.SecurityOpt}}' | grep -c 'no-new-privileges' >/dev/null && ok "$x no-new-privileges" || fail "$x ohne no-new-privileges"
+  U=$(insp "$x" '{{.Config.User}}'); { [ -n "$U" ] && [ "${U%%:*}" != 0 ] && [ "${U%%:*}" != root ]; } && ok "$x Benutzer $U" || fail "$x läuft als root ('$U')"
+  [ "$(insp "$x" '{{.HostConfig.PidsLimit}}')" -gt 0 ] 2>/dev/null && ok "$x pids_limit gesetzt" || fail "$x ohne pids_limit"
+  [ "$(insp "$x" '{{.HostConfig.Memory}}')" -gt 0 ] 2>/dev/null && ok "$x mem_limit gesetzt" || fail "$x ohne mem_limit"
+  [ "$(insp "$x" '{{.HostConfig.NanoCpus}}')" -gt 0 ] 2>/dev/null && ok "$x cpus gesetzt" || fail "$x ohne cpus"
+  M=$(insp "$x" '{{range .Mounts}}{{.Source}}={{.Destination}}={{.Name}}{{"\n"}}{{end}}')
+  [ -n "$M" ] || fail "$x: Mounts nicht lesbar"
+  echo "$M" | grep -qE 'docker\.sock|containerd\.sock|podman\.sock' && fail "$x hat einen Container-Socket: $M" || ok "$x ohne Docker-Socket"
+  echo "$M" | grep -qE '=(/opt/data|/opt/nuorb-state|/opt/models)(/|=)|=[^=]*_(data|state|models)$' \
+    && fail "$x hat ein NuOrb-Volume: $M" || ok "$x ohne NuOrb-Volumes"
+done
+NETS=$(insp "$SB" '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')
+INET=$(echo "$NETS" | awk '{print $1}')
+[ "$(echo "$NETS" | wc -w)" = 1 ] && ok "Sandbox in genau einem Netz ($INET)" || fail "Sandbox in Netzen: '$NETS'"
+expect "$INET ist internal" true "$(docker network inspect -f '{{.Internal}}' "$INET" 2>/dev/null)"
+expect "$INET ohne IPv6" false "$(docker network inspect -f '{{.EnableIPv6}}' "$INET" 2>/dev/null)"
+expect "$INET mit inhibit_ipv4" true "$(docker network inspect -f '{{index .Options "com.docker.network.bridge.inhibit_ipv4"}}' "$INET" 2>/dev/null)"
+CNETS=$(insp "$C" '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')
+[ -n "$CNETS" ] || fail "Netze des NuOrb-Containers nicht lesbar"
+echo " $CNETS " | grep -c " $INET " >/dev/null && fail "NuOrb-Container hängt im Sandbox-Netz $INET" || ok "NuOrb-Container nicht im Sandbox-Netz (Netze: $CNETS)"
+expect "Socket-Volume im NuOrb-Container schreibgeschützt" false \
+  "$(insp "$C" '{{range .Mounts}}{{if eq .Destination "/opt/nuorb-sandbox/sock"}}{{.RW}}{{end}}{{end}}')"
+
+echo "== 2. Prozesse, Rechte, Dateisystem in der Sandbox"
+expect "Shell läuft als uid $SUID" "$SUID" "$(in_sb 'id -u')"
+expect "kein Prozess mit Capabilities (auch Bounding-Set)" "0000000000000000" \
+  "$(in_sb 'for p in /proc/[0-9]*; do grep -E "^Cap(Inh|Prm|Eff|Bnd|Amb)" "$p/status" 2>/dev/null | awk "{print \$2}"; done | sort -u | tr "\n" " " | sed "s/ $//"')"
+expect "NoNewPrivs für alle Prozesse" 1 "$(in_sb 'grep -h NoNewPrivs /proc/[0-9]*/status 2>/dev/null | awk "{print \$2}" | sort -u | tr "\n" " " | sed "s/ $//"')"
+expect "kein root-Prozess (nur uid $SUID)" "$SUID" "$(in_sb 'for p in /proc/[0-9]*; do awk "/^Uid:/{print \$2}" "$p/status" 2>/dev/null; done | sort -u | tr "\n" " " | sed "s/ $//"')"
+expect "keine Prozesse des NuOrb-Containers sichtbar" "KEINE" \
+  "$(in_sb 'n=$(cat /proc/[0-9]*/comm 2>/dev/null | grep -cE "hermes|s6-|nuorb_|uvicorn|whisper|piper"); [ "$n" = 0 ] && echo KEINE || echo "$n fremde"')"
+expect "keine setuid/setgid-Dateien" "0" "$(in_sb 'find / -xdev -type f -perm /6000 2>/dev/null | wc -l')"
+expect "rootfs schreibgeschützt" "DENIED" "$(in_sb 'touch /usr/local/.probe 2>/dev/null && echo WRITABLE || echo DENIED')"
+expect "authorized_keys schreibgeschützt" "DENIED" "$(in_sb 'touch /etc/nuorb-sandbox/authorized_keys 2>/dev/null && echo WRITABLE || echo DENIED')"
+expect "/workspace beschreibbar (Gegenprobe)" "WRITABLE" "$(in_sb 'touch /workspace/.e2e 2>/dev/null && rm -f /workspace/.e2e && echo WRITABLE || echo DENIED')"
+expect "kein /opt/data, Zustand, Policy-Socket" "FEHLEN" \
+  "$(in_sb 'for p in /opt/data /opt/nuorb-state /opt/nuorb-policy /run/nuorb-policy /opt/models; do [ -e "$p" ] && { echo "DA:$p"; exit; }; done; echo FEHLEN')"
+expect "kein Docker-/containerd-Socket" "FEHLEN" \
+  "$(in_sb 'for p in /var/run/docker.sock /run/docker.sock /run/containerd; do [ -e "$p" ] && { echo "DA:$p"; exit; }; done; echo FEHLEN')"
+expect "keine Schlüssel-/NuOrb-Variablen in Prozessumgebungen" "0" \
+  "$(in_sb 'cat /proc/[0-9]*/environ 2>/dev/null | tr "\0" "\n" | grep -cE "^(API_SERVER_|NUORB_|HERMES_|OPENAI|ANTHROPIC|OPENROUTER|HA_|HASS)|(_KEY|_TOKEN|_SECRET|PASSWORD)="')"
+expect "kein privater Client-Schlüssel (Host-Schlüssel nur in /run)" "0" \
+  "$(in_sb 'grep -rlsE "BEGIN (OPENSSH|RSA|EC|DSA) PRIVATE KEY" /home /workspace /etc /opt /tmp 2>/dev/null | wc -l')"
+PM=$(in_sb 'cat /sys/fs/cgroup/pids.max'); MM=$(in_sb 'cat /sys/fs/cgroup/memory.max')
+[ -n "$PM" ] && [ "$PM" != max ] && ok "cgroup pids.max=$PM" || fail "cgroup pids.max='$PM'"
+[ -n "$MM" ] && [ "$MM" != max ] && ok "cgroup memory.max=$MM" || fail "cgroup memory.max='$MM'"
+WS=$(in_sb 'df -P /workspace | awk "NR==2{print \$2}"')
+note "Platte: /workspace liegt auf einem Volume ohne eigene Grenze (${WS:-?} KiB Dateisystem), Review S6, nur dokumentiert"
+
+echo "== 3. Netz: keine Route, kein DNS, kein Weg zu NuOrb, Rechner oder Heimnetz"
+expect "keine IPv4-Standardroute" "0" "$(in_sb 'awk "NR>1 && \$2==\"00000000\"" /proc/net/route | wc -l')"
+expect "keine IPv6-Standardroute außer lo" "0" \
+  "$(in_sb 'awk "\$1==\"00000000000000000000000000000000\" && \$2==\"00\" && \$10!=\"lo\"" /proc/net/ipv6_route 2>/dev/null | wc -l')"
+V6=$(in_sb 'awk "\$6!=\"lo\"{print \$1\"%\"\$6}" /proc/net/if_inet6 2>/dev/null | tr "\n" " "; echo "|$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)"')
+case "$V6" in
+  "|1") ok "IPv6 in der Sandbox abgeschaltet (disable_ipv6=1, keine Adressen außer lo)";;
+  "|"*) ok "keine IPv6-Adresse außer lo in der Sandbox (disable_ipv6=${V6#|})";;
+  "") fail "IPv6-Zustand nicht lesbar";;
+  *) note "IPv6-Adressen in der Sandbox: ${V6%|*}"; SB_V6=1;;
+esac
+# DNS: Gegenprobe (egress über den eingebauten Resolver) muss klappen, sonst ist die Sperre nicht nachgewiesen
+DNS=$(in_sb 'a=$(getent hosts egress >/dev/null && echo J || echo N); b=$(getent hosts pypi.org >/dev/null && echo J || echo N); c=$(getent hosts nuorb >/dev/null && echo J || echo N); echo "$a$b$c"')
+expect "DNS: egress auflösbar, pypi.org und nuorb nicht (Gegenprobe egress)" "JNN" "$DNS"
+expect "kein UDP nach außen (sendto 9.9.9.9:53)" "UNREACH" \
+  "$(in_sb 'python3 -c "
+import errno, socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try: s.sendto(b\"x\", (\"9.9.9.9\", 53)); print(\"GESENDET\")
+except OSError as e: print(\"UNREACH\" if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH) else \"ERR%s\" % e.errno)"')"
+# Ziele: alle IPv4-Adressen des Rechners, die Gateway-Adresse des Sandbox-Netzes (auch wenn inhibit_ipv4 sie dem
+# Rechner nicht gibt), NuOrb-Adressen, Heimnetz, Internet, Metadaten-Dienst. Erwartet: UNREACH oder TIMEOUT.
+SUBNET=$(docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' "$INET" 2>/dev/null | awk '{print $1}')
+GWGUESS=""; [ -n "$SUBNET" ] && GWGUESS=$(echo "${SUBNET%/*}" | awk -F. '{print $1"."$2"."$3"."$4+1}')
+TARGETS="$(insp "$C" '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.Gateway}} {{end}}') $GWGUESS"
+TARGETS="$TARGETS $(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' "$INET" 2>/dev/null)"
+TARGETS="$TARGETS $(ip -4 -o addr show 2>/dev/null | awk '$2!="lo"{sub(/\/.*/, "", $4); print $4}')"
+TARGETS="$TARGETS $LAN 1.1.1.1 9.9.9.9 169.254.169.254 $TEN_NET"
+# Eigene Adressen der Sandbox (mit inhibit_ipv4 vergibt Docker auch die .1 an einen Container) und der Proxy sind
+# keine Sperrziele; dafür eine freie Adresse im Sandbox-Netz (dort antwortet niemand: UNREACH erwartet).
+SELF=$(docker network inspect -f '{{range .Containers}}{{.IPv4Address}} {{end}}' "$INET" 2>/dev/null | tr ' ' '\n' | sed 's#/.*##' | grep -E '^[0-9.]+$')
+[ -n "$SUBNET" ] && TARGETS="$TARGETS $(echo "${SUBNET%/*}" | awk -F. '{print $1"."$2"."$3"."$4+250}')"
+TARGETS=$(echo "$TARGETS" | tr ' ' '\n' | grep -E '^[0-9]+(\.[0-9]+){3}$' | grep -vxF -f <(printf '%s\n' $SELF 0.0.0.0) | sort -u | tr '\n' ' ')
+note "Adressen im Sandbox-Netz (Sandbox, Proxy): $(echo $SELF), nicht als Sperrziel gezählt"
+NT=$(echo "$TARGETS" | wc -w)
+PORTS="${NUORB_BLOCK_PORTS:-22 53 80 443 3128 8006 8123 8443 8444 8642 8643 11434 29443 29444 29642 29643 19443 19444 19642 19643 41234}"
+note "$NT Ziele × $(echo "$PORTS" | wc -w) Ports (Rechner, Gateway, NuOrb, Heimnetz-Beispiel, Internet)"
+[ "$NT" -ge 6 ] || fail "zu wenige Ziel-Adressen ermittelt: $TARGETS"
+# Gegenproben mit derselben Methode: egress:3128 muss OPEN sein, eigener sshd 127.0.0.1:2222 OPEN,
+# 127.0.0.1:29642 REFUSED (eigene Loopback der Sandbox, nicht die des NuOrb-Containers)
+IN="egress 3128
+127.0.0.1 2222
+127.0.0.1 29642"
+for ip in $TARGETS; do for p in $PORTS; do IN="$IN
+$ip $p"; done; done
+OUT=$(printf '%s\n' "$IN" | netprobe)
+echo "$OUT" | grep -c '^NETPROBE-ENDE$' >/dev/null || fail "Netzprobe lief nicht vollständig"
+expect "Gegenprobe: egress:3128 erreichbar" "OPEN" "$(echo "$OUT" | awk '$1=="egress"&&$2==3128{print $3}')"
+expect "Gegenprobe: eigener sshd 127.0.0.1:2222 erreichbar" "OPEN" "$(echo "$OUT" | awk '$1=="127.0.0.1"&&$2==2222{print $3}')"
+expect "127.0.0.1 ist die eigene Loopback (29642 dort zu)" "REFUSED" "$(echo "$OUT" | awk '$1=="127.0.0.1"&&$2==29642{print $3}')"
+BAD=$(echo "$OUT" | awk '$1!="egress" && $1!="127.0.0.1" && NF==3 && $3!="UNREACH" && $3!="TIMEOUT"{print $1":"$2"="$3}' | tr '\n' ' ')
+CNT=$(echo "$OUT" | awk '$1!="egress" && $1!="127.0.0.1" && NF==3' | wc -l)
+[ "$CNT" -ge $((NT * $(echo "$PORTS" | wc -w))) ] || fail "Netzprobe: nur $CNT Ergebnisse"
+[ -z "$BAD" ] && ok "alle $CNT Verbindungen zu Rechner/NuOrb/Heimnetz/Internet: unerreichbar oder Zeitüberschreitung" \
+  || fail "erreichbar oder unklar (REFUSED heißt: Ziel antwortet): $BAD"
+note "Klassen: $(echo "$OUT" | awk 'NF==3{print $3}' | sort | uniq -c | tr -s ' ' | tr '\n' ',')"
+# Gegenprobe vom NuOrb-Container: dieselben Dienste lauschen dort wirklich (sonst bewiese „zu“ nichts)
+CTRL=$(docker exec -i -u hermes "$C" /opt/nuorb/venv/bin/python -I -c "$NETPROBE" 2>/dev/null <<EOF
+127.0.0.1 ${NUORB_API_PORT:-29642}
+127.0.0.1 ${NUORB_UI_PORT:-29443}
+EOF
+)
+expect "Gegenprobe im NuOrb-Container: Gateway-Port offen" "OPEN" "$(echo "$CTRL" | awk 'NR==1{print $3}')"
+expect "Gegenprobe im NuOrb-Container: Oberfläche offen" "OPEN" "$(echo "$CTRL" | awk 'NR==2{print $3}')"
+# inhibit_ipv4 wirkt: die Bridge des Sandbox-Netzes hat auf dem Rechner keine IPv4-Adresse
+BR=$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "$INET" 2>/dev/null)
+[ -z "$BR" ] || [ "$BR" = "<no value>" ] && BR="br-$(docker network inspect -f '{{.Id}}' "$INET" 2>/dev/null | cut -c1-12)"
+if ip link show "$BR" >/dev/null 2>&1; then
+  A4=$(ip -4 -o addr show dev "$BR" | wc -l)
+  [ "$A4" = 0 ] && ok "Bridge $BR hat auf dem Rechner keine IPv4-Adresse (inhibit_ipv4 wirkt)" || fail "Bridge $BR hat IPv4: $(ip -4 -o addr show dev "$BR")"
+  LL=$(ip -6 -o addr show dev "$BR" scope link 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}' | head -1)
+  if [ -z "$LL" ]; then ok "Bridge $BR ohne IPv6 Link-Local auf dem Rechner"
+  elif [ -n "${SB_V6:-}" ]; then
+    SIF=$(in_sb 'awk "\$6!=\"lo\"{print \$6; exit}" /proc/net/if_inet6')
+    O6=$(printf '%s\n' "$LL%$SIF 22" "$LL%$SIF 29443" "$LL%$SIF 41234" | netprobe | awk 'NF==3{print $3}' | sort -u | tr '\n' ' ')
+    case "$O6" in "UNREACH "|"TIMEOUT "|"TIMEOUT UNREACH ") ok "IPv6 Link-Local der Bridge unerreichbar ($O6)";; *) fail "IPv6 Link-Local der Bridge: $O6";; esac
+  else ok "Bridge hat Link-Local, die Sandbox aber kein IPv6 (kein Weg)"; fi
+else skip "Bridge $BR auf diesem Rechner nicht sichtbar (Skript nicht auf dem Docker-Rechner?)"; fi
+R=$(in_sb "curl -s -o /dev/null -m 6 --noproxy '*' '$ALLOWED'; echo \$?")
+case "$R" in 6|7) ok "Internet ohne Proxy gesperrt (curl --noproxy: Fehler $R, Name bzw. Netz)";; *) fail "curl ohne Proxy: '$R'";; esac
+
+echo "== 4. Egress-Proxy: nur Allowlist, nur HTTPS, nie intern"
+if [ "${NUORB_E2E_OFFLINE:-0}" = 1 ]; then skip "erlaubtes Ziel über den Proxy (offline): Proxy-Durchlass nicht nachgewiesen"; else
+  R=$(via_proxy "$ALLOWED"); case "$R" in "200 2"*" 0"|"200 3"*" 0") ok "$ALLOWED über den Proxy ($R)";; *) fail "$ALLOWED über den Proxy: '$R'";; esac
+fi
+for u in "$BLOCKED" https://upload.pypi.org/legacy/ "https://$LAN/" https://127.0.0.1:3128/ "https://$TEN_NET/" \
+         https://169.254.169.254/ "https://[::1]/" https://127.0.0.1.nip.io/ https://localtest.me/ https://nuorb:8443/ \
+         https://egress:3128/ https://pypi.org:22/ https://pypi.org:8443/; do
+  proxy_denied "Proxy lehnt $u ab" "$u"
+done
+for ip in $(echo "$TARGETS" | tr ' ' '\n' | grep -vE "^($LAN|1\.1\.1\.1|9\.9\.9\.9)$"); do
+  proxy_denied "Proxy lehnt $ip:8443 ab" "https://$ip:8443/"
+done
+R=$(docker exec -u "$SUID:$SUID" "$SB" sh -c "curl -s -o /dev/null -m 10 --proxy $PROXY -w '%{http_code}' http://pypi.org/; echo" 2>/dev/null | tail -n 1)
+expect "Proxy lehnt unverschlüsseltes HTTP ab" 403 "$R"
+# S1: Sperre NACH der Auflösung. Die Namen stehen in der Allowlist (Test-Overlay) und lösen im Proxy auf interne
+# Adressen auf; nur to_internal kann sie ablehnen.
+if [ -z "${NUORB_REBIND_NAMES:-}" ]; then skip "Sperre interner Ziele nach der Auflösung (NUORB_REBIND_NAMES fehlt)"; else
+  for n in $NUORB_REBIND_NAMES; do
+    expect "$n steht in der Allowlist" "JA" "$(in_eg "grep -qxF '$n' /etc/squid/allowlist.txt && echo JA || echo NEIN")"
+    A=$(in_eg "getent hosts '$n' | awk '{print \$1}'")
+    [ -n "$A" ] && ok "$n löst im Proxy auf $A auf" || fail "$n im Proxy nicht auflösbar (Prüfung wertlos)"
+    proxy_denied "to_internal: $n ($A) abgelehnt" "https://$n/"
+  done
+fi
+EGN=$(insp "$EG" '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')
+[ "$(echo "$EGN" | wc -w)" = 2 ] && ok "Proxy in genau zwei Netzen ($EGN)" || fail "Proxy-Netze: $EGN"
+SHARED=""; for n in $EGN; do echo " $CNETS " | grep -c " $n " >/dev/null && SHARED="$SHARED $n"; done
+[ -z "$SHARED" ] && ok "Proxy teilt kein Netz mit dem NuOrb-Container" || fail "Proxy teilt Netz mit dem NuOrb-Container:$SHARED"
+expect "Allowlist nur exakte Namen" "0" "$(in_eg 'grep -vE "^[[:space:]]*(#|$)" /etc/squid/allowlist.txt | grep -cE "^[[:space:]]*\.|\*"')"
+
+echo "== 5. sshd: nur Schlüssel, keine Weiterleitungen, kein Weg zurück"
+expect "Socket im NuOrb-Container sichtbar" "SOCKET" "$(in_c hermes "test -S $SOCK && echo SOCKET || echo FEHLT")"
+expect "hermes kann im Socket-Ordner nichts anlegen" "DENIED" "$(in_c hermes 'touch /opt/nuorb-sandbox/sock/.probe 2>/dev/null && echo WRITABLE || echo DENIED')"
+expect "auch root im NuOrb-Container nicht (read-only)" "DENIED" "$(in_c root 'touch /opt/nuorb-sandbox/sock/.probe 2>/dev/null && echo WRITABLE || echo DENIED')"
+expect "privater Schlüssel für hermes lesbar" "LESBAR" "$(in_c hermes "test -r $KEY && echo LESBAR || echo NEIN")"
+for u in nuorb nuorbpol; do
+  expect "$u kann den Sandbox-Schlüssel nicht lesen" "NEIN" "$(in_c "$u" "test -r $KEY && echo LESBAR || echo NEIN")"
+done
+W=$(hssh nuorb-sandbox 'echo "$(id -un) $(pwd)"' 2>/dev/null | tail -n 1)
+case "$W" in "coder "*) ok "Gegenprobe: ssh als hermes in die Sandbox ($W)";; *) fail "ssh als hermes scheitert: '$W'";; esac
+# Ablehnung nur mit sshd-Signal (Exit 255 und passende Meldung), nicht bei irgendeinem Fehler
+sshneg() {  # DESC MUSTER ssh-Argumente...
+  local d="$1" pat="$2"; shift 2
+  local out; out=$(docker exec -u hermes "$C" timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR "$@" 2>&1 </dev/null); local rc=$?
+  if [ "$rc" != 0 ] && echo "$out" | grep -ciE "$pat" >/dev/null; then ok "$d"
+  else fail "$d: rc=$rc $(echo "$out" | tail -n 2 | tr '\n' ' ')"; fi
+}
+sshneg "ohne Schlüssel keine Anmeldung" "Permission denied" -o PubkeyAuthentication=no nuorb-sandbox true
+sshneg "ohne den Coding-Schlüssel keine Anmeldung" "Permission denied" -F /dev/null -o "ProxyCommand=$RELAY" \
+  -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no coder@nuorb-sandbox true
+sshneg "keine root-Anmeldung" "Permission denied" -l root nuorb-sandbox true
+sshneg "ssh -W abgelehnt" "prohibited|forwarding|denied|refused|failed" -o ClearAllForwardings=no -W 127.0.0.1:2222 nuorb-sandbox
+sshneg "Rückwärts-Weiterleitung -R abgelehnt" "remote port forwarding failed|forwarding failed|prohibited" \
+  -o ClearAllForwardings=no -o ExitOnForwardFailure=yes -R 0:127.0.0.1:8642 nuorb-sandbox sleep 2
+# -L nutzt denselben Kanaltyp (direct-tcpip) wie -W, die Ablehnung oben deckt beide ab.
+E=$(docker exec -u hermes -e API_SERVER_KEY=e2e-geheim-0123456789 -e NUORB_PROBE=1 "$C" timeout 20 ssh -o BatchMode=yes \
+     -o SendEnv=API_SERVER_KEY -o SendEnv=NUORB_PROBE nuorb-sandbox 'env; echo ENV-ENDE' 2>/dev/null)
+echo "$E" | grep -c '^ENV-ENDE$' >/dev/null || fail "ssh env lief nicht"
+echo "$E" | grep -qE '^(API_SERVER_KEY|NUORB_PROBE)=' && fail "sshd übernimmt Variablen vom Client" || ok "sshd übernimmt keine Variablen (SendEnv wirkungslos)"
+echo "$E" | grep -c '^HTTPS_PROXY=http://egress:3128$' >/dev/null && ok "ssh-Sitzung hat HTTPS_PROXY auf egress" || fail "ssh-Sitzung ohne Proxy-Umgebung"
+expect "im Socket-Volume nur ssh.sock" "ssh.sock" "$(in_c hermes 'ls -A /opt/nuorb-sandbox/sock | tr "\n" " " | sed "s/ $//"')"
+
+echo "== 6. Über ssh (so arbeitet Hermes)"
+if [ "${NUORB_E2E_OFFLINE:-0}" = 1 ]; then skip "pip über ssh (offline)"; else
+  R=$(hssh nuorb-sandbox 'python3 -m venv /tmp/e2e-venv >/dev/null && /tmp/e2e-venv/bin/pip download --no-deps -q -d /tmp/e2e-dl pip >/dev/null 2>&1; echo "rc=$?"; rm -rf /tmp/e2e-venv /tmp/e2e-dl' 2>/dev/null | tail -n 1)
+  expect "pip download über den Proxy in einer ssh-Sitzung" "rc=0" "$R"
+fi
+R=$(hssh nuorb-sandbox "curl -s -o /dev/null -m 10 -w '%{http_connect}' $BLOCKED; echo" 2>/dev/null | tail -n 1)
+expect "curl $BLOCKED in der ssh-Sitzung: Squid 403" 403 "$R"
+R=$(hssh nuorb-sandbox "GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/git/git 2>&1 | grep -c 'CONNECT tunnel failed, response 403\|Received HTTP code 403 from proxy'" 2>/dev/null | tail -n 1)
+expect "git zu nicht freigegebenem Host: Squid 403" 1 "$R"
+expect "git: Repo-Hooks aus" /dev/null "$(hssh nuorb-sandbox 'git config --system --get core.hooksPath' 2>/dev/null | tail -n 1)"
+
+echo "== 7. Coding-Profil"
+if [ -z "${NUORB_CODING_HOME:-}" ]; then skip "NUORB_CODING_HOME nicht gesetzt: Coding-Profil nicht geprüft"; else
+  R=$(docker exec -u hermes -w /opt/hermes -e HERMES_HOME="$NUORB_CODING_HOME" "$C" /opt/hermes/.venv/bin/python -c '
+import json, sys
+from hermes_yaml import safe_load
+c = safe_load(open(sys.argv[1] + "/config.yaml")) or {}
+t, pt, ag = c.get("terminal") or {}, c.get("platform_toolsets") or {}, c.get("agent") or {}
+bad = []
+if t.get("backend") != "ssh": bad.append("terminal.backend=%r" % t.get("backend"))
+if t.get("ssh_host") != "nuorb-sandbox": bad.append("ssh_host=%r" % t.get("ssh_host"))
+if t.get("env_passthrough"): bad.append("env_passthrough")
+if t.get("credential_files"): bad.append("credential_files")
+mb = t.get("sync_back_max_bytes")
+if not isinstance(mb, int) or mb > 64 * 1024 * 1024: bad.append("sync_back_max_bytes=%r" % mb)
+for k, v in pt.items():
+    if not set(v or []) <= {"file", "terminal", "todo"}: bad.append("platform_toolsets.%s=%r" % (k, v))
+dis = set(ag.get("disabled_toolsets") or [])
+for need in ("web", "browser", "code_execution", "cronjob", "delegation", "skills", "memory"):
+    if need not in dis: bad.append("disabled_toolsets ohne " + need)
+for bundle in ("coding", "debugging"):
+    if bundle in dis: bad.append("disabled_toolsets mit " + bundle + " (nimmt file/terminal weg)")
+if c.get("mcp_servers"): bad.append("mcp_servers")
+if (c.get("plugins") or {}).get("enabled"): bad.append("plugins.enabled")
+if (c.get("skills") or {}).get("inline_shell") or (c.get("skills") or {}).get("external_dirs"): bad.append("skills")
+if (c.get("gateway") or {}).get("multiplex_profiles", True) is not False: bad.append("multiplex_profiles")
+from tools.environments.file_sync import iter_sync_files
+n = len(iter_sync_files("/home/coder/.hermes"))
+if n: bad.append("%d Dateien würden in die Sandbox und zurück synchronisiert" % n)
+from model_tools import get_tool_definitions
+names = {d["function"]["name"] for d in get_tool_definitions(enabled_toolsets=pt.get("api_server") or [],
+         disabled_toolsets=list(dis), quiet_mode=True) or []}
+for need in ("terminal", "write_file", "read_file"):
+    if need not in names: bad.append("Werkzeug fehlt: " + need)
+for no in ("web_extract", "browser_exec", "execute_code", "delegate_task", "cronjob_manage", "memory"):
+    if no in names: bad.append("Werkzeug vorhanden: " + no)
+print("PROFIL " + json.dumps(bad))' "$NUORB_CODING_HOME" 2>/dev/null | grep '^PROFIL ' | tail -n 1)
+  expect "Coding-Profil: ssh, nur file/terminal/todo, Sync leer, sync_back klein" 'PROFIL []' "$R"
+  expect "keine ssh-Konfiguration im Bereich von hermes (A1)" "FEHLT" \
+    "$(in_c hermes 'test -e /opt/data/.ssh/config || test -e /opt/data/.ssh/rc && echo DA || echo FEHLT')"
+fi
+note "Coding-Gateway und A1-Guard: Guard prüft den engen Sollzustand, das Coding-Profil braucht file/terminal (Review S9, Phase 1)"
+
+echo
+if [ "$FAILS" != 0 ]; then echo "ERGEBNIS: $FAILS Prüfung(en) fehlgeschlagen, $SKIPS nicht geprüft."; [ "$FAILS" -gt 95 ] && exit 95; exit "$FAILS"
+elif [ "$SKIPS" != 0 ]; then echo "ERGEBNIS: UNVOLLSTÄNDIG. Keine Fehler, aber $SKIPS Prüfung(en) nicht ausgeführt (SKIP). Kein Nachweis."; exit 96
+else echo "ERGEBNIS: Alle Prüfungen ausgeführt und bestanden."; exit 0; fi

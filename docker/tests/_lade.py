@@ -23,6 +23,9 @@ def temp_ordner(name: str) -> Path:
 
 
 def lade(modulname: str, datei: Path, env: dict[str, str]):
+    if "HERMES_HOME" in env:   # ab v0.7.8: NuOrb-Zustand im eigenen Volume, im Test daneben im Temp-Ordner
+        h = Path(env["HERMES_HOME"])
+        env = {"NUORB_STATE_ROOT": str(h.parent / f"{h.name}-state"), **env}
     os.environ.update(env)
     pfad = str(datei.parent)
     if pfad not in sys.path:

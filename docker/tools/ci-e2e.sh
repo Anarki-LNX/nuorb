@@ -27,16 +27,26 @@ docker build -t nuorb:test --build-arg NUORB_BUILD="${NUORB_BUILD:-ci}" .
 "${C[@]}" up -d --no-build
 echo "Warte auf den Container"
 for _ in $(seq 1 180); do
-  curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:19444/api/auth/state 2>/dev/null | grep -q 200 && break
+  curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:19444/api/auth/state 2>/dev/null | grep -c 200 >/dev/null && break
   sleep 2
 done
 # Modelle laden beim ersten Start; e2e-test.py prüft Sprache, also warten bis sie da sind
 for _ in $(seq 1 300); do
-  docker exec nuorb-test cat /opt/data/nuorb/models-status.json 2>/dev/null | grep -q '"state": *"ready"' && break
+  docker exec nuorb-test cat /opt/nuorb-state/hermes/models-status.json 2>/dev/null | grep -c '"state": *"ready"' >/dev/null && break
   sleep 2
 done
-CODE=$(docker exec nuorb-test cat /opt/data/nuorb/admin/setup-code.txt | tr -d '[:space:]')
+CODE=$(docker exec nuorb-test cat /opt/nuorb-state/nuorb/admin/setup-code.txt | tr -d '[:space:]')
 PW=$(python3 -c 'import secrets; print("Ci-" + secrets.token_urlsafe(18))')
 E2E_PASSWORD="$PW" python3 tools/e2e-test.py --ui https://127.0.0.1:19443 --admin https://127.0.0.1:19444 --setup-code "$CODE"
 # Wetter nur gegen den lokalen Wetter-Mock (keine echten Abfragen)
 E2E_PASSWORD="$PW" python3 tools/weather-e2e.py --ui https://127.0.0.1:19443 --admin https://127.0.0.1:19444
+# Laufzeitprüfungen v0.7.8 gegen denselben Testcontainer (nach dem e2e, beide starten ihn neu: Dateirechte zweimal,
+# Policy Abschnitt 9 zweimal; zusammen etwa 5 bis 10 Minuten). Abschalten: NUORB_CI_SEC=0
+if [ "${NUORB_CI_SEC:-1}" = 1 ]; then
+  SECF=0
+  echo "== Laufzeitprüfung Dateirechte (sec-e2e-files.sh)"
+  bash tools/sec-e2e-files.sh nuorb-test || SECF=$((SECF + 1))
+  echo "== Laufzeitprüfung Werkzeuggrenzen und Policy (sec-e2e-policy.sh)"
+  bash tools/sec-e2e-policy.sh nuorb-test || SECF=$((SECF + 1))
+  [ "$SECF" = 0 ] || { echo "Laufzeitprüfungen: $SECF Skript(e) mit Fehlern"; exit 1; }
+fi

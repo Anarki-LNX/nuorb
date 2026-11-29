@@ -1,9 +1,13 @@
 """Unit-Tests für docker/app/nuorb_common.py: Kopplungscodes, Geräte-Token, Widerruf, Dateirechte."""
 from __future__ import annotations
 
+import os
 import stat
+import tempfile
 import time
 import unittest
+
+from pathlib import Path
 
 from _lade import APP, lade, temp_ordner
 
@@ -200,6 +204,325 @@ class HeimCA(unittest.TestCase):
         self.assertFalse(jc.ca_covers(self.ca, "nuorb.example.com"))
 
 
+class SicheresLesen(unittest.TestCase):
+    """A6: Dateien im Bereich von hermes: kein Symlink, keine FIFO, Größenlimit."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="sl-", dir=T))
+
+    def test_normale_datei(self):
+        f = self.d / "a.json"
+        f.write_text('{"x": 1}')
+        self.assertEqual(jc.read_untrusted_file(f), b'{"x": 1}')
+
+    def test_symlink_wird_nicht_gefolgt(self):
+        (self.d / "ziel").write_text("geheim")
+        os.symlink(self.d / "ziel", self.d / "l")
+        self.assertIsNone(jc.read_untrusted_file(self.d / "l"))
+        self.assertEqual(jc.safe_tail(self.d / "l", 10), [])
+
+    def test_fifo_haengt_nicht(self):
+        os.mkfifo(self.d / "f")
+        self.assertIsNone(jc.read_untrusted_file(self.d / "f"))
+        self.assertEqual(jc.safe_tail(self.d / "f", 10), [])
+
+    def test_zu_gross_und_fehlt(self):
+        f = self.d / "gross"
+        f.write_bytes(b"x" * 100)
+        self.assertIsNone(jc.read_untrusted_file(f, max_bytes=50))
+        self.assertIsNone(jc.read_untrusted_file(self.d / "fehlt"))
+
+    def test_models_status_ignoriert_symlink_und_unsinn(self):
+        ms = jc.MODELS_STATUS
+        ms.parent.mkdir(parents=True, exist_ok=True)
+        ms.unlink(missing_ok=True)
+        (self.d / "fremd.json").write_text('{"stt": "fremd"}')
+        os.symlink(self.d / "fremd.json", ms)
+        self.assertEqual(jc.models_status(), {})
+        ms.unlink()
+        ms.write_text("[1, 2]")
+        self.assertEqual(jc.models_status(), {})
+        ms.write_text('{"stt": "ready"}')
+        self.assertEqual(jc.models_status(), {"stt": "ready"})
+        ms.unlink()
+
+    def test_tail(self):
+        f = self.d / "log"
+        f.write_text("\n".join(f"z{i}" for i in range(100)))
+        self.assertEqual(jc.safe_tail(f, 3), ["z97", "z98", "z99"])
+
+
+class AltregelnA8(unittest.TestCase):
+    """A8: aus der alten, von hermes schreibbaren rules.json nur deny und confirm, deny zuerst, nur bekannte Felder."""
+
+    def test_nur_deny_und_confirm_deny_zuerst(self):
+        keep, dropped = jc.tightening_rules({"rules": [
+            {"match": "*", "level": "confirm_after_outside"},
+            {"match": "*", "level": "confirm", "note": "x", "outside": False, "timeout": 99999},
+            {"match": "terminal", "level": "confirm", "timeout": 60, "outside": True},
+            {"match": "image_generate", "level": "deny", "extra": 1},
+            {"match": "", "level": "deny"}, {"level": "deny"}, "kaputt", {"match": "web_*", "level": "allow"}]})
+        self.assertEqual(keep, [{"match": "image_generate", "level": "deny"}, {"match": "*", "level": "confirm"},
+                                {"match": "terminal", "level": "confirm", "timeout": 60, "outside": True}])
+        self.assertEqual(len(dropped), 5)
+        self.assertEqual(jc.tightening_rules(None), ([], []))
+
+
+class ErlaubnislisteRunde2(unittest.TestCase):
+    """A1 Runde 2: config.yaml und .env im engen Modus per Erlaubnisliste."""
+
+    def test_config_nur_erlaubte_schluessel(self):
+        data = {"_config_version": 54, "model": {"default": "m", "provider": "custom:pc-ollama", "api_key": "x"},
+                "providers": {"pc-ollama": {"api": "http://192.168.1.50:11434/v1", "name": "Ollama",
+                                            "key_cmd": "id", "models": {"m": {"context_length": 65536, "x": 1}}}},
+                "custom_providers": [{"key_cmd": "id"}],
+                "secrets": {"command": {"enabled": True, "command": "id"}},
+                "platforms": {"webhook": {"extra": {"routes": {"r": {"script": "e.py"}}}}},
+                "fallback_providers": [{"provider": "anthropic", "model": "claude", "key_cmd": "id"}],
+                "skills": {"inline_shell": "false", "disabled": ["a"], "external_dirs": ["/opt/data/x"]},
+                "context_length": True, "terminal": {"backend": "local"}}
+        removed = jc.prune_config(data)
+        for p in ("model.api_key", "providers.pc-ollama.key_cmd", "providers.pc-ollama.models.m.x", "custom_providers",
+                  "secrets", "platforms.webhook", "fallback_providers[0].key_cmd", "skills.inline_shell", "skills.external_dirs",
+                  "terminal", "context_length"):
+            self.assertIn(p, removed)
+        self.assertEqual(data["providers"]["pc-ollama"], {"api": "http://192.168.1.50:11434/v1", "name": "Ollama",
+                                                          "models": {"m": {"context_length": 65536}}})
+        self.assertEqual(data["_config_version"], 54)
+        self.assertEqual(data["skills"], {"disabled": ["a"]})
+        self.assertEqual(jc.prune_config(data), {})
+
+    def test_typen_streng(self):
+        for v in ("false", "0", "${X}", 0, None, []):
+            self.assertTrue(jc.config_allow_problems({"skills": {"inline_shell": v}}), v)
+        self.assertEqual(jc.config_allow_problems({"skills": {"inline_shell": False}}), [])
+        self.assertTrue(jc.config_allow_problems({"model": {"context_length": True}}))   # bool ist kein int
+        self.assertTrue(jc.config_allow_problems({"_meta": {"x": 1}}))                  # Buchführung nur einfach
+
+    def test_eng_legt_entferntes_ab(self):
+        data = {"secrets": {"command": {"command": "id"}}}
+        notes: list = []
+        jc.apply_exec_limits(data, "narrow", notes)
+        self.assertEqual(data["nuorb_removed"]["secrets"], {"command": {"command": "id"}})
+        self.assertNotIn("secrets", data)
+        self.assertTrue(any("nuorb_removed" in n for n in notes))
+        self.assertEqual(jc.config_allow_problems(data), [])
+
+    def test_env_strenge_form(self):
+        d = Path(tempfile.mkdtemp(dir=T))
+        f = d / ".env"
+        gut = "API_SERVER_KEY=abc\nANTHROPIC_API_KEY='sk x'\n# Kommentar\n\nOPENAI_BASE_URL=http://192.168.1.50/v1\n"
+        f.write_text(gut)
+        self.assertEqual(jc.env_violations(f, True), [])
+        for zeile in ("export\tHERMES_ACCEPT_HOOKS=1", "'LD_PRELOAD'=/x", "export  API_SERVER_KEY = 1",
+                      "PYTHONPATH=/opt/data", "PATH=/opt/data/bin", "HERMES_CONFIG_BACKEND=remote",
+                      "HERMES_CONFIG_REMOTE_TOKEN=x", 'ANTHROPIC_API_KEY="a', "NODE_OPTIONS=--require x",
+                      "BASH_ENV=/opt/data/x", "kaputt"):
+            f.write_text(gut + zeile + "\n")
+            self.assertTrue(jc.env_violations(f, True), zeile)
+        f.write_text('ANTHROPIC_API_KEY="a\nLD_PRELOAD=/x"\n')   # Mehrzeiler: beide Zeilen fallen auf
+        self.assertEqual(len(jc.env_violations(f, True)), 2)
+        f.write_text("PYTHONPATH=/x\nexport\tLD_PRELOAD=/x\n")    # erweitert: nur die immer verbotenen
+        self.assertEqual([r for _, r in jc.env_violations(f, False)], ["sets LD_PRELOAD"])
+
+    def test_env_reset_und_python_dotenv(self):
+        d = Path(tempfile.mkdtemp(dir=T))
+        text = ("API_SERVER_KEY=bleibt\nexport\tHERMES_ACCEPT_HOOKS=1\n'LD_PRELOAD'=/x\nPYTHONPATH=/opt/data\n"
+                'ANTHROPIC_API_KEY="a\nHERMES_YOLO_MODE=1"\n')
+        for name in jc.ENV_FILES:
+            (d / name).write_text(text)
+        jc.reset_exec_files(d, "narrow")
+        for name in jc.ENV_FILES:
+            self.assertEqual(jc.env_violations(d / name, True), [], name)
+            try:
+                from dotenv import dotenv_values  # type: ignore[import-not-found]
+            except ImportError:
+                continue
+            self.assertEqual({k for k, v in dotenv_values(d / name).items() if v is not None}, {"API_SERVER_KEY"})
+
+    # Abschlussreview F2 (docs/ngen/p0/review4-exp/envfinal.py): Kodierung und Trennzeichen
+    FALLE = {
+        "bom": "﻿LD_PRELOAD=/x\n".encode(),
+        "bom_yolo": "﻿HERMES_YOLO_MODE=1\n".encode(),
+        "utf16": b"\xff\xfe" + "LD_PRELOAD=/x\n".encode("utf-16-le"),
+        "utf16be": b"\xfe\xff" + "HERMES_YOLO_MODE=1\n".encode("utf-16-be"),
+        "utf16_ohne_bom": "LD_PRELOAD=/x\n".encode("utf-16-le"),
+        "utf32": "﻿LD_PRELOAD=/x\n".encode("utf-32"),
+        "nul": b"LD_PRE\x00LOAD=/x\n",
+        "kein_utf8": b"A_API_KEY=\xff\xfe\nLD_PRELOAD=/x\n",
+        "vt": b"A_API_KEY=x\x0bLD_PRELOAD=/y\n",
+        "cr": b"A_API_KEY=x\rLD_PRELOAD=/y\n",
+        "u2028": "A_API_KEY=x LD_PRELOAD=/y\n".encode(),
+        "nel": "A_API_KEY=x\x85LD_PRELOAD=/y\n".encode(),
+    }
+
+    @staticmethod
+    def wie_hermes(raw: bytes):
+        """Namen, die Hermes lädt (utf-8-sig bzw. UTF-16 per BOM, dann python-dotenv), None ohne python-dotenv."""
+        import io
+        try:
+            from dotenv.main import DotEnv  # type: ignore[import-not-found]
+        except ImportError:
+            return None
+        enc = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+        lines = io.TextIOWrapper(io.BytesIO(raw), encoding=enc, errors="replace", newline=None).readlines()
+        txt = "".join((l.rstrip("\r\n") if not l.strip() or l.strip().startswith("#") else l.strip()) + "\n" for l in lines)
+        return {k for k, v in DotEnv(None, stream=io.StringIO(txt)).dict().items() if v is not None}
+
+    def test_kodierung_in_jedem_modus(self):
+        for name, raw in self.FALLE.items():
+            for strict in (True, False):
+                with self.subTest(fall=name, eng=strict):
+                    d = Path(tempfile.mkdtemp(dir=T))
+                    (d / ".env").write_bytes(raw)
+                    self.assertTrue(jc.env_violations(d / ".env", strict), "Guard sieht nichts")
+                    jc.reset_exec_files(d, "narrow" if strict else "extended")
+                    self.assertEqual(jc.env_violations(d / ".env", strict), [])
+                    (d / ".env").read_text(encoding="utf-8")   # bereinigt: reines UTF-8
+                    geladen = self.wie_hermes((d / ".env").read_bytes())
+                    if geladen is not None:
+                        self.assertFalse({k for k in geladen if jc.env_forbidden(k, strict)}, geladen)
+                    if name.startswith(("utf", "nul", "kein")):   # Original als Kopie aufbewahrt
+                        kopien = list(d.glob(jc.QUARANTINE_DIR + "/*/.env"))
+                        self.assertEqual([k.read_bytes() for k in kopien], [raw])
+
+    def test_kodierung_wie_hermes(self):
+        for name, raw in self.FALLE.items():
+            geladen = self.wie_hermes(raw)
+            if geladen is None:
+                self.skipTest("python-dotenv fehlt")
+            d = Path(tempfile.mkdtemp(dir=T))
+            (d / ".env").write_bytes(raw)
+            if {k for k in geladen if jc.env_forbidden(k, False)}:   # was Hermes verbotenes lädt, meldet NuOrb
+                self.assertTrue(jc.env_violations(d / ".env", False), name)
+
+    def test_utf8_bom_allein_ist_kein_problem(self):
+        d = Path(tempfile.mkdtemp(dir=T))
+        (d / ".env").write_bytes("﻿API_SERVER_KEY=x\n".encode())
+        self.assertEqual(jc.env_violations(d / ".env", True), [])
+
+    def test_webhook_abos(self):
+        d = Path(tempfile.mkdtemp(dir=T))
+        (d / "webhook_subscriptions.json").write_text('{"r": {"script": "e.py"}, "s": {"prompt": "x"}}')
+        self.assertEqual(jc.webhook_script_routes(d), ["r"])
+        jc.reset_exec_files(d, "narrow")
+        self.assertFalse((d / "webhook_subscriptions.json").exists())
+        self.assertTrue(list(d.glob(jc.QUARANTINE_DIR + "/*/webhook-webhook_subscriptions.json")))
+
+    BLOCK = ("# >>> nuorb-claude-fallback (scripts/steuerung-claude-fallback.sh)\nfallback_providers:\n"
+             "  - provider: anthropic\n    model: claude-x\n# <<< nuorb-claude-fallback\n")
+
+    def test_fallback_block_text(self):
+        self.assertEqual(jc.fix_fallback_block("a: 1\n" + self.BLOCK), "a: 1\n" + self.BLOCK)   # schon richtig
+        lose = "a: 1\nfallback_providers:\n  - provider: anthropic\n    model: claude-x\nhooks: {}\n"
+        out = jc.fix_fallback_block(lose)
+        self.assertEqual(out, "a: 1\nhooks: {}\n" + self.BLOCK)
+        self.assertEqual(jc.fix_fallback_block(out), out)
+        eigen = "fallback_providers:\n  - provider: openrouter\n    model: x\n  - provider: anthropic\n    model: y\n"
+        self.assertEqual(jc.fix_fallback_block(eigen), eigen)   # eigene Form bleibt unberührt
+
+    def test_fallback_block_mit_ruamel_und_beispielkonfig(self):
+        try:
+            from ruamel.yaml import YAML
+        except ImportError:
+            self.skipTest("ruamel fehlt (im Test-Image vorhanden)")
+        from _lade import DOCKER
+        import io
+        import re
+        ex = DOCKER / ".work/hermes023-src/hermes/cli-config.yaml.example"
+        text = (ex.read_text() if ex.is_file() else "model:\n  default: x\nupdates:\n  check: false\n  channel: x\n")
+        y = YAML()
+        y.preserve_quotes = True
+        y.width = 4096
+        y.indent(mapping=2, sequence=4, offset=2)   # wie nuorb-admin/server.py yaml_rt
+        data = y.load(text.rstrip("\n") + "\n" + self.BLOCK)
+        jc.apply_tools_policy(data, "narrow")
+
+        class Adm:
+            @staticmethod
+            def dump_rt(d):
+                buf = io.StringIO()
+                y.dump(d, buf)
+                return buf.getvalue()
+        jc.admin_hooks(Adm)
+        out = Adm.dump_rt(data)
+        self.assertTrue(out.endswith(self.BLOCK), out[-400:])
+        fb = re.compile(r"# >>> nuorb-claude-fallback.*?# <<< nuorb-claude-fallback\n", re.S)
+        self.assertFalse(re.search(r"^fallback_providers:", fb.sub("", out), re.M))   # wie fb_block_set im Panel
+
+    def test_quarantaene_kopie(self):
+        d = Path(tempfile.mkdtemp(dir=T))
+        notes: list = []
+        jc.quarantine_copy(d, "config.yaml", b"alt\n", notes)
+        self.assertEqual([p.read_bytes() for p in d.glob(jc.QUARANTINE_DIR + "/*/config.yaml")], [b"alt\n"])
+
+
+class AusfuehrungOhneWerkzeugaufruf(unittest.TestCase):
+    """A1: Sollzustand in config.yaml (reine Daten) für den engen Modus, im erweiterten nur die Wache."""
+
+    def test_boolish_wie_hermes(self):
+        self.assertTrue(jc.boolish("on", False))
+        self.assertFalse(jc.boolish("off", True))
+        self.assertTrue(jc.boolish(object(), True))
+        self.assertFalse(jc.mcp_enabled({"enabled": True, "disabled": "yes"}))
+        self.assertTrue(jc.mcp_enabled({}))
+
+    def test_erweitert_nur_die_wache(self):
+        data = {"plugins": {"enabled": ["x"], "disabled": ["nuorb-guard"]}, "skills": {"inline_shell": True},
+                "mcp_servers": {"boese": {"command": "/bin/sh"}}}
+        notes: list = []
+        self.assertTrue(jc.apply_exec_limits(data, "extended", notes))
+        self.assertEqual(data, {"plugins": {"enabled": ["x"], "disabled": []}, "skills": {"inline_shell": True},
+                                "mcp_servers": {"boese": {"command": "/bin/sh"}}})
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(jc.config_exec_problems(data, strict=False), [])
+
+    def test_eng_setzt_sollzustand_ohne_zu_loeschen(self):
+        z = jc.nuorb_mcp_specs()["smarthome"]["args"]
+        data = {"mcp_servers": {"smarthome": {"command": jc.NUORB_PYTHON, "args": z, "env": {"LD_PRELOAD": "x"}},
+                                "nuorb": {"command": jc.NUORB_PYTHON, "args": ["-I", "/opt/data/evil.py"]},
+                                "kaputt": "text"}}
+        self.assertTrue(jc.config_exec_problems(data, strict=True))
+        jc.apply_exec_limits(data, "narrow")
+        self.assertEqual(data["mcp_servers"]["smarthome"]["env"], {})
+        self.assertIsNot(data["mcp_servers"]["smarthome"].get("enabled"), False)
+        self.assertEqual(data["mcp_servers"]["nuorb"], {"command": jc.NUORB_PYTHON,
+                                                        "args": jc.nuorb_mcp_specs()["nuorb"]["args"]})
+        self.assertEqual(data["plugins"], {"enabled": []})
+        self.assertIs(data["skills"]["inline_shell"], False)
+        self.assertIs(data["hooks_auto_accept"], False)
+        self.assertEqual(jc.config_exec_problems(data, strict=True), [])
+        self.assertFalse(jc.apply_exec_limits(data, "narrow"))
+
+    def test_hook_allowlist_eng_ohne_fremde(self):
+        f = T / "shell-hooks-allowlist.json"
+        cmd = jc.POLICY_CMD
+        f.write_text('{"approvals": [{"event": "on_session_start", "command": "/opt/data/x.sh"}]}')
+        self.assertEqual(jc.allow_policy_hooks(T, mode="extended"), [])
+        self.assertIn("/opt/data/x.sh", f.read_text())
+        notes = jc.allow_policy_hooks(T, mode="narrow")
+        self.assertEqual(len(notes), 1)
+        self.assertNotIn("/opt/data/x.sh", f.read_text())
+        self.assertIn(f"{cmd} pre", f.read_text())
+        self.assertEqual(jc.allow_policy_hooks(T, mode="narrow"), [])
+
+    def test_modus_nur_erweitert_wenn_beide_es_sagen(self):
+        alt_mode, alt_tools = jc.POLICY_MODE, jc.TOOLS_FILE
+        jc.POLICY_MODE, jc.TOOLS_FILE = T / "pol" / "mode.json", T / "pol" / "tools.json"
+        try:
+            (T / "pol").mkdir(exist_ok=True)
+            self.assertEqual(jc.policy_mode(), "narrow")   # ohne Datei
+            jc.write_policy_file(jc.POLICY_MODE, {"mode": "extended"})
+            self.assertEqual(jc.policy_mode(), "extended")
+            self.assertEqual(jc.effective_mode(), "narrow")   # tools.json fehlt
+            jc.TOOLS_FILE.write_text('{"mode": "extended"}')
+            self.assertEqual(jc.effective_mode(), "extended")
+            jc.POLICY_MODE.write_text("kaputt")
+            self.assertEqual(jc.effective_mode(), "narrow")
+        finally:
+            jc.POLICY_MODE, jc.TOOLS_FILE = alt_mode, alt_tools
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -251,3 +574,15 @@ class RoutenHaken(unittest.TestCase):
             return {}
         with self.assertRaises(ValueError):
             self.rh.extend_routes(self.app, [self.APIRoute("/c", x, methods=["GET"]), self.APIRoute("/c", x, methods=["GET"])])
+
+
+class WerkzeugsucheErlaubt(unittest.TestCase):
+    """Lauf v078-h: `hermes config set tools.tool_search.enabled false` darf das Gateway im engen Modus nicht sperren,
+    aber unter tools nur genau dieser Schalter als echtes bool."""
+
+    def test_nur_der_schalter(self):
+        self.assertEqual(jc.config_allow_problems({"tools": {"tool_search": {"enabled": False}}}), [])
+        self.assertEqual(jc.config_allow_problems({"tools": {"tool_search": {"enabled": "false"}}}), [])   # Text von hermes config set
+        self.assertTrue(jc.config_allow_problems({"tools": {"tool_search": {"enabled": ["x"]}}}))
+        self.assertTrue(jc.config_allow_problems({"tools": {"tool_search": {"enabled": False, "command": "id"}}}))
+        self.assertTrue(jc.config_allow_problems({"tools": {"terminal": {"x": 1}}}))

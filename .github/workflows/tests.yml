@@ -42,7 +42,7 @@ jobs:
         run: mypy
       - name: shellcheck
         run: |
-          shellcheck -S warning -x install.sh proxmox/*.sh proxmox/tests/*.sh docker/tools/*.sh \
+          shellcheck -S warning -x install.sh docker/nuorb-update-run proxmox/*.sh proxmox/tests/*.sh docker/tools/*.sh \
             docker/rootfs/opt/nuorb/bin/nuorb-env docker/rootfs/opt/nuorb/bin/nuorb-init
 
   audit:
@@ -64,8 +64,27 @@ jobs:
   e2e:
     if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Image build and model download (~530 MB) plus e2e take about 25 to 35 minutes; the runtime checks
+    # (sec-e2e-files.sh, sec-e2e-policy.sh, both restart the test container) add about 5 to 10 minutes.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-      - name: End-to-end test (image, compose.test.yaml, mock LLM)
+      - name: End-to-end test and runtime checks (image, compose.test.yaml, mock LLM)
         run: docker/tools/ci-e2e.sh
+
+  migration:
+    # Update 0.7.7 -> 0.7.8 with a real old state (rollback included) and with a forged old folder.
+    # Needs the published 0.7.7 image (docker pull) and the tag v0.7.7, so only on main, on tags and by hand.
+    # Optional: a failure is reported but does not fail the run.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          fetch-depth: 0   # tag v0.7.7: compose files of the old version
+      - name: Migration tests (mig-e2e.sh, mig-fake-e2e.sh)
+        run: bash docker/tools/ci-mig-e2e.sh

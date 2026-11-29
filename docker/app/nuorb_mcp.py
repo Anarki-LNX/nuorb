@@ -14,7 +14,7 @@ import sys
 import urllib.request
 
 ADMIN_URL = os.environ.get("ADMIN_URL", "https://127.0.0.1:8444")
-TOKEN_FILE = os.environ.get("ADMIN_TOKEN_FILE", "/opt/data/nuorb/config/internal.token")
+TOKEN_FILE = os.environ.get("ADMIN_TOKEN_FILE", "/opt/nuorb-state/nuorb/config/mcp.token")   # first_run setzt es
 NAME = {"type": "string", "minLength": 1, "maxLength": 40}
 
 TOOLS = [

@@ -1,16 +1,28 @@
 #!/usr/bin/env bash
 # NuOrb update helper (host side). Started by systemd when the admin panel writes control/request/request.json.
 # Runs install.sh of a newer, checked NuOrb release (backup included), watches the new container and rolls back
-# automatically if it does not become healthy. Writes status.json and update.log to control/status/.
+# automatically if it does not become healthy. Publishes status.json and update.log to control/status/.
 #
 #   nuorb-update-run --dir DIR [--name NAME]
 #
-# The request is data, never commands: exactly {"action":"update","release":"vX.Y.Z","id":"<hex>"}, at most 512 bytes,
-# no symlinks. At most one run at a time and one per 10 minutes. Only newer versions (going back: install.sh --rollback).
-# Release files are checked against SHA256SUMS of the release, and against its GitHub attestation when the GitHub CLI
-# is logged in (NUORB_REQUIRE_ATTESTATION=1 makes that mandatory). NUORB_AUTO_ROLLBACK=0 switches the rollback off.
+# The request is data, never commands: exactly {"action":"update","release":"vX.Y.Z","id":"<hex>"}, at most 512 bytes.
+# At most one run at a time and one per 10 minutes. Only newer versions (going back: install.sh --rollback).
+#
+# control/ is writable from inside the container (root there has DAC_OVERRIDE), so everything in it is hostile:
+# - lock, last id, last run and the full log live in DIR/.update-helper (0700, not visible to the container)
+# - the request is hard-linked into that private folder first (link() never follows a symlink) and only read there,
+#   if it is a plain file, at most 512 bytes
+# - files in control/status are only ever replaced by rename from the private folder, inside the status folder
+#   after checking that it really is DIR/control/status (cd -P + pwd -P). Nothing there is opened for writing.
+# Origin: install.sh must match SHA256SUMS of the release, and SHA256SUMS must have a GitHub attestation of the
+# release workflow for exactly this tag (public API, no login), verified cryptographically by a current GitHub CLI
+# (gh attestation verify: Sigstore signature, signer workflow, tag, no self-hosted runner; no login needed).
+# From v0.7.8 (review A5) this runs as root only after that full check: without a usable gh, with a failed check, no
+# attestation, or the check not possible there is no update (status "refused"). That an attestation is merely listed
+# in the repository is no approval. Opt-out, at your own risk: NUORB_REQUIRE_ATTESTATION=0 (exactly 0) for the
+# service, then a listed attestation is enough (logged as WARNING). NUORB_AUTO_ROLLBACK=0 switches the rollback off.
 set -uo pipefail
-umask 022
+umask 077
 # systemd starts this without HOME; install.sh needs it
 [ -n "${HOME:-}" ] || HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
 export HOME="${HOME:-/root}"
@@ -18,78 +30,196 @@ export HOME="${HOME:-/root}"
 DIR="" NAME="nuorb"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --dir) DIR="$2"; shift ;;
-    --name) NAME="$2"; shift ;;
+    --dir) DIR="${2:-}"; shift ;;
+    --name) NAME="${2:-}"; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
 [ -n "$DIR" ] && [ -d "$DIR" ] || { echo "--dir missing" >&2; exit 2; }
 case "$NAME" in *[!a-z0-9_-]*|"") echo "--name: a-z 0-9 _ -" >&2; exit 2 ;; esac
+DIR=$(cd -P -- "$DIR" && pwd -P) || exit 2
 
 REPO="Anarki-LNX/nuorb"
+ATT_REPO_ID=1470388425                  # numeric id of $REPO (survives a rename, not a re-creation)
+ATT_WORKFLOW="$REPO/.github/workflows/release-files.yml"
+ATT_HOW=""
 DL="${NUORB_DL_BASE:-https://github.com/${REPO}/releases}"
-C="$DIR/control"; REQ="$C/request/request.json"; ST="$C/status"
+C="$DIR/control"
+P="$DIR/.update-helper"
 MIN_GAP="${NUORB_UPDATE_MIN_GAP:-600}"
 HEALTH_WAIT="${NUORB_UPDATE_HEALTH_WAIT:-300}"
+INSTALL_TIMEOUT="${NUORB_UPDATE_TIMEOUT:-3600}"
 DOCKER="${NUORB_DOCKER:-docker}"
-REL="" ID="" VERIFIED=""
+# Default: full check required. Only exactly "0" switches it off (an empty or mistyped value keeps the check).
+if [ "${NUORB_REQUIRE_ATTESTATION:-1}" = 0 ]; then NUORB_REQUIRE_ATTESTATION=0; else NUORB_REQUIRE_ATTESTATION=1; fi
+REL="" ID="" VERIFIED="" cur=""
 
-json_escape() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g' | cut -c1-300; }
-status() {   # status STATE MESSAGE
-  local tmp="$ST/.status.$$"
-  printf '{"state":"%s","release":"%s","id":"%s","time":"%s","verified":"%s","message":"%s"}\n' \
-    "$1" "$REL" "$ID" "$(date -u +%FT%TZ)" "$VERIFIED" "$(json_escape "$2")" > "$tmp" && mv -f "$tmp" "$ST/status.json"
-}
-log() { printf '%s %s\n' "$(date '+%F %T')" "$1" >> "$ST/update.log"; }
-refuse() { log "refused: $1"; status refused "$1"; exit 0; }
-
-mkdir -p "$ST"
-[ -L "$ST" ] && { echo "status is a symlink" >&2; exit 1; }
-exec 9>>"$ST/.lock"
+# control/ is the bind-mount source: created by install.sh on the host, the container cannot replace the entry itself
+[ -d "$C" ] && [ ! -L "$C" ] || { echo "$C missing" >&2; exit 1; }
+[ -e "$P" ] || [ -L "$P" ] || mkdir -m 700 "$P"
+[ -d "$P" ] && [ ! -L "$P" ] && [ -O "$P" ] || { echo "$P is not a private folder" >&2; exit 1; }
+chmod 700 "$P"
+exec 9>>"$P/lock"
 flock -n 9 || exit 0                                     # schon ein Lauf aktiv
 
-[ -e "$REQ" ] || exit 0
-if [ -L "$C" ] || [ -L "$C/request" ] || [ -L "$REQ" ] || [ ! -f "$REQ" ]; then refuse "request is not a plain file"; fi
-[ "$(stat -c %s "$REQ")" -le 512 ] || refuse "request too large"
-body=$(tr -d '\n\r\t ' < "$REQ")
+in_dir() {   # in_dir SUB CMD...: CMD inside control/SUB, only if that really is the folder (no symlink, not moved)
+  local sub="$1"; shift
+  ( cd -P -- "$C/$sub" 2>/dev/null && [ "$(pwd -P)" = "$C/$sub" ] && [ "$(stat -c %d .)" = "$(stat -c %d "$P")" ] && "$@" )
+}
+publish() {   # publish NAME SRC: SRC (in $P) becomes control/status/NAME by rename. Never opens anything in there.
+  chmod 644 "$2" && in_dir status mv -fT -- "$2" "$1" && return 0
+  printf '%s cannot publish %s: control/status is not a plain folder\n' "$(date '+%F %T')" "$1" >> "$P/update.log"
+  rm -f "$2"; return 1
+}
+json_escape() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g' | cut -c1-300; }
+status() {   # status STATE MESSAGE
+  printf '{"state":"%s","release":"%s","id":"%s","time":"%s","verified":"%s","message":"%s"}\n' \
+    "$1" "$REL" "$ID" "$(date -u +%FT%TZ)" "$VERIFIED" "$(json_escape "$2")" > "$P/.status.new" \
+    && publish status.json "$P/.status.new"
+}
+publish_log() {
+  tail -c 65536 "$P/update.log" > "$P/.log.new" 2>/dev/null && publish update.log "$P/.log.new"
+}
+log() {
+  printf '%s %s\n' "$(date '+%F %T')" "$1" >> "$P/update.log"
+  publish_log
+}
+refuse() { log "refused: $1"; status refused "$1"; exit 0; }
+if [ "$(stat -c %s "$P/update.log" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+  tail -c 262144 "$P/update.log" > "$P/.log.cut" && mv -f "$P/.log.cut" "$P/update.log"
+fi
+
+# ------------------------------------------------------------------ request
+read_request() {   # first 513 bytes of the request to $P/req.body; rc 1 = none, 2 = not a plain file
+  rm -f "$P/req" "$P/req.body"
+  [ -e "$C/request/request.json" ] || [ -L "$C/request/request.json" ] || return 1
+  in_dir request ln -P -T -- request.json "$P/req" 2>/dev/null || return 2
+  # The link sits in the private folder: nobody can swap it any more. A symlink or FIFO stays what it is.
+  if [ -L "$P/req" ] || [ ! -f "$P/req" ]; then rm -f "$P/req"; return 2; fi
+  head -c 513 "$P/req" > "$P/req.body"
+  rm -f "$P/req"
+}
+read_request; rc=$?
+[ "$rc" = 1 ] && exit 0
+[ "$rc" = 0 ] || refuse "request is not a plain file"
+[ "$(stat -c %s "$P/req.body")" -le 512 ] || refuse "request too large"
+body=$(tr -d '\n\r\t ' < "$P/req.body"); rm -f "$P/req.body"
 re='^\{"action":"update","release":"(v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})","id":"([a-f0-9]{16,64})"\}$'
 [[ "$body" =~ $re ]] || refuse "invalid request"
 REL="${BASH_REMATCH[1]}"; ID="${BASH_REMATCH[2]}"
-[ "$ID" = "$(cat "$ST/last-id" 2>/dev/null)" ] && exit 0  # schon bearbeitet
-printf '%s\n' "$ID" > "$ST/last-id"
+[ "$ID" = "$(cat "$P/last-id" 2>/dev/null)" ] && exit 0  # schon bearbeitet
+printf '%s\n' "$ID" > "$P/last-id"
 
-now=$(date +%s); last=$(cat "$ST/last-run" 2>/dev/null || echo 0)
+now=$(date +%s); last=$(cat "$P/last-run" 2>/dev/null || echo 0)
 case "$last" in *[!0-9]*|"") last=0 ;; esac
 [ $((now - last)) -ge "$MIN_GAP" ] || refuse "only one update every $((MIN_GAP / 60)) minutes"
 cur=$(sed -n 's/^NUORB_VERSION=//p' "$DIR/.env" 2>/dev/null | tail -1); cur="v${cur#v}"
 if [ "$cur" = "$REL" ] || [ "$(printf '%s\n%s\n' "$cur" "$REL" | sort -V | tail -1)" != "$REL" ]; then
   refuse "$REL is not newer than $cur (going back: install.sh --rollback)"
 fi
-printf '%s\n' "$now" > "$ST/last-run"
+printf '%s\n' "$now" > "$P/last-run"
+
+# ------------------------------------------------------------------ origin
+gh_usable() {   # gh_usable GH: a GitHub CLI that can verify like check_attestation wants (old distro packages cannot)
+  local help
+  command -v "$1" >/dev/null 2>&1 || return 1
+  help=$(GH_PROMPT_DISABLED=1 "$1" attestation verify --help 2>/dev/null) || return 1
+  case "$help" in *--source-ref*) ;; *) return 1 ;; esac
+  case "$help" in *--deny-self-hosted-runners*) ;; *) return 1 ;; esac
+  case "$help" in *--signer-workflow*) return 0 ;; *) return 1 ;; esac
+}
+json_bundles() {   # every "bundle":{...} of an attestations API answer, one per line (JSON lines for gh --bundle)
+  tr -d '\n\r' | awk '
+    function skipws() { while (i <= n && index(" \t", substr(s, i, 1))) i++ }
+    function str_end(k,   d) { k++; while (k <= n) { d = substr(s, k, 1); if (d == "\\") k += 2; else if (d == "\"") return k; else k++ } return n }
+    { s = s $0 }
+    END {
+      n = length(s); i = 1
+      while (i <= n) {
+        if (substr(s, i, 1) != "\"") { i++; continue }
+        e = str_end(i); key = substr(s, i, e - i + 1); i = e + 1
+        if (key != "\"bundle\"") continue
+        skipws(); if (substr(s, i, 1) != ":") continue
+        i++; skipws(); if (substr(s, i, 1) != "{") continue
+        start = i; depth = 0
+        while (i <= n) {
+          c = substr(s, i, 1)
+          if (c == "\"") i = str_end(i)
+          else if (c == "{") depth++
+          else if (c == "}" && --depth == 0) break
+          i++
+        }
+        print substr(s, start, i - start + 1); i++
+      }
+    }'
+}
+check_attestation() {   # check_attestation FILE TAG TMPDIR: 0 ok (ATT_HOW), 1 no valid attestation, 2 not possible, 3 gh required
+  local f="$1" tag="$2" d="$3" h code gh="${NUORB_GH:-gh}" api="${NUORB_API_BASE:-https://api.github.com}"
+  h=$(sha256sum "$f" | cut -d' ' -f1)
+  code=$(curl -sS --retry 2 --max-time 60 -o "$d/att.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' \
+           -H 'User-Agent: NuOrb-Server' "$api/repos/$REPO/attestations/sha256:$h" 2>/dev/null) || return 2
+  case "$code" in 200) ;; 404) return 1 ;; *) return 2 ;; esac
+  grep -Eq "\"repository_id\" *: *${ATT_REPO_ID}([,} ]|$)" "$d/att.json" || return 1
+  json_bundles < "$d/att.json" > "$d/bundles.jsonl"
+  [ -s "$d/bundles.jsonl" ] || return 1
+  if command -v "$gh" >/dev/null 2>&1; then
+    "$gh" attestation verify "$f" --bundle "$d/bundles.jsonl" --repo "$REPO" --signer-workflow "$ATT_WORKFLOW" \
+      --source-ref "refs/tags/$tag" --deny-self-hosted-runners >/dev/null 2>&1 || return 1
+    ATT_HOW=attestation; return 0
+  fi
+  [ "${NUORB_REQUIRE_ATTESTATION:-}" = 1 ] && return 3
+  # Ohne gh: Die Attestierung liegt in diesem Repository und nennt genau diese SHA256SUMS (nicht kryptografisch geprüft)
+  grep -o '"payload" *: *"[A-Za-z0-9+/=]*"' "$d/att.json" | sed 's/.*"\([^"]*\)"$/\1/' | while IFS= read -r p; do
+    printf '%s' "$p" | base64 -d 2>/dev/null; echo
+  done > "$d/payloads"
+  grep -Eq "\"sha256\" *: *\"$h\"" "$d/payloads" || return 1
+  ATT_HOW=listed; return 0
+}
 
 status running "update to $REL started"
 log "update $cur -> $REL (request $ID)"
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/nuorb-update.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
-curl -fsSL --retry 3 "$DL/download/$REL/SHA256SUMS" -o "$tmp/SHA256SUMS" || refuse "download of SHA256SUMS failed"
-curl -fsSL --retry 3 "$DL/download/$REL/install.sh" -o "$tmp/install.sh" || refuse "download of install.sh failed"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/nuorb-update.XXXXXX") || refuse "no temporary folder"
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL --retry 3 --max-time 120 "$DL/download/$REL/SHA256SUMS" -o "$tmp/SHA256SUMS" || refuse "download of SHA256SUMS failed"
+curl -fsSL --retry 3 --max-time 300 "$DL/download/$REL/install.sh" -o "$tmp/install.sh" || refuse "download of install.sh failed"
 want=$(awk '$2 == "install.sh" || $2 == "*install.sh" {print $1; exit}' "$tmp/SHA256SUMS")
 got=$(sha256sum "$tmp/install.sh" | cut -d' ' -f1)
 [ -n "$want" ] && [ "$want" = "$got" ] || refuse "install.sh does not match SHA256SUMS of $REL"
-VERIFIED="checksum"
-if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-  gh attestation verify "$tmp/SHA256SUMS" --repo "$REPO" >/dev/null 2>&1 || refuse "SHA256SUMS of $REL has no valid attestation"
-  log "attestation of $REL ok"
-  VERIFIED="checksum+attestation"
-elif [ "${NUORB_REQUIRE_ATTESTATION:-}" = 1 ]; then
-  refuse "NUORB_REQUIRE_ATTESTATION=1 needs the GitHub CLI, logged in"
+gh="${NUORB_GH:-gh}"
+if ! gh_usable "$gh"; then
+  if command -v "$gh" >/dev/null 2>&1; then log "the GitHub CLI $gh is too old for gh attestation verify --source-ref"; fi
+  export NUORB_GH=/nonexistent/gh   # check_attestation (here and in install.sh) then takes its path without gh
 fi
+check_attestation "$tmp/SHA256SUMS" "$REL" "$tmp"; rc=$?
+# Only the cryptographic check is an approval; "listed" only with the explicit opt-out
+if [ "$rc" = 0 ] && [ "$ATT_HOW" != attestation ] && [ "$NUORB_REQUIRE_ATTESTATION" != 0 ]; then rc=3; fi
+[ "$rc" = 0 ] && VERIFIED="checksum+$ATT_HOW"
+case "$rc" in
+  0) log "origin of $REL ok ($VERIFIED)"
+     [ "$ATT_HOW" = attestation ] || log "WARNING: NUORB_REQUIRE_ATTESTATION=0, the attestation of $REL is only listed, its signature was NOT verified. Running install.sh as root anyway." ;;
+  1) refuse "SHA256SUMS of $REL has no valid attestation of the NuOrb release workflow. Nothing was changed, please report this." ;;
+  3) log "no automatic update: the origin of $REL can only be verified with a current GitHub CLI (gh, https://cli.github.com, no login needed). Install it and press the button again, or update by command (Proxmox: update, Docker: install.sh)."
+     refuse "not installed automatically: verifying $REL needs a current GitHub CLI (gh, cli.github.com, no login). Nothing was changed. Install gh, or update by command (Proxmox: update)." ;;
+  *) refuse "the origin of $REL could not be checked (GitHub API not reachable?). Nothing was changed, try again later or update by command." ;;
+esac
 
-if ! bash "$tmp/install.sh" --dir "$DIR" --name "$NAME" --release "$REL" --yes --no-firewall >> "$ST/update.log" 2>&1; then
+# Review A4: install.sh --rollback nimmt die neueste Sicherung. Der automatische Rückweg nur, wenn dieser Lauf eine
+# neue Sicherung angelegt hat (sonst wäre es eine ältere: Daten und Zustand von damals, alles seitdem verloren).
+newest_backup() { find "$DIR/backups" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -1; }
+before=$(newest_backup)
+if ! timeout "$INSTALL_TIMEOUT" bash "$tmp/install.sh" --dir "$DIR" --name "$NAME" --release "$REL" --yes --no-firewall \
+     >> "$P/update.log" 2>&1; then
   log "install.sh failed"
-  status failed "the installer stopped, see update.log. Going back: install.sh --rollback"
+  if [ "$(newest_backup)" = "$before" ]; then
+    status failed "the installer stopped before the update (no new backup, nothing to roll back), see update.log"
+  else
+    status failed "the installer stopped, see update.log. Going back: install.sh --rollback"
+  fi
   exit 0
 fi
+fresh=$(newest_backup)
+[ -n "$fresh" ] && [ "$fresh" != "$before" ] || fresh=""
 
 state="?"
 for _ in $(seq 1 $((HEALTH_WAIT / 5))); do
@@ -99,15 +229,19 @@ for _ in $(seq 1 $((HEALTH_WAIT / 5))); do
 done
 if [ "$state" = healthy ]; then
   log "update to $REL done, container healthy"
-  status done "updated to $REL"
+  status "done" "updated to $REL"
   exit 0
 fi
 log "container not healthy after the update ($state)"
-if [ "${NUORB_AUTO_ROLLBACK:-1}" = 1 ]; then
-  if bash "$tmp/install.sh" --dir "$DIR" --name "$NAME" --rollback --yes >> "$ST/update.log" 2>&1; then
+if [ "${NUORB_AUTO_ROLLBACK:-1}" = 1 ] && [ -z "$fresh" ]; then
+  log "no automatic rollback: this update made no new backup (the newest one is older)"
+  status failed "$REL did not start cleanly. No automatic rollback: there is no backup from right before this update."
+elif [ "${NUORB_AUTO_ROLLBACK:-1}" = 1 ]; then
+  if timeout "$INSTALL_TIMEOUT" bash "$tmp/install.sh" --dir "$DIR" --name "$NAME" --rollback --yes >> "$P/update.log" 2>&1; then
     log "rolled back to $cur"
     status rolled_back "$REL did not start cleanly, back on $cur with the data from before the update"
   else
+    log "rollback failed"
     status failed "$REL did not start cleanly and the rollback failed, see update.log"
   fi
 else

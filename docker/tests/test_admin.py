@@ -8,7 +8,7 @@ import unittest
 
 from fastapi.testclient import TestClient
 
-from _lade import SRC, lade, temp_ordner
+from _lade import APP, SRC, lade, temp_ordner
 
 T = temp_ordner("admin")
 adm = lade("nuorb_admin_test", SRC / "admin/server.py", {
@@ -410,6 +410,113 @@ class PruefausgabeModell(unittest.TestCase):
     def test_pnpm_ausserhalb_von_docker_bleibt(self):
         raw = "⚠ install out of sync (pnpm: not installed or outdated), run hermes update to fix"
         self.assertEqual(adm.explain_check(raw, "local")[0], raw)
+
+
+class Kontextgrenze(unittest.TestCase):
+    """v0.7.8: „Modell & Fallback“ nimmt dieselbe Untergrenze wie die Einrichtung. Hermes v0.23.4 startet den Agenten
+    unter 64000 Token nicht (agent/model_metadata.py MINIMUM_CONTEXT_LENGTH, agent/agent_init.py)."""
+
+    def test_konstante_entspricht_hermes(self):
+        self.assertEqual(adm.CTX_MIN, 64000)
+        self.assertEqual(adm.CTX_MAX, 1048576)
+        import os
+        from pathlib import Path
+        quelle = os.environ.get("NUORB_HERMES_SRC")   # optional: ausgepacktes /opt/hermes zum Gegenprüfen
+        if quelle and (pfad := Path(quelle) / "agent/model_metadata.py").is_file():
+            self.assertIn(f"MINIMUM_CONTEXT_LENGTH = {adm.CTX_MIN // 1000}_000", pfad.read_text(encoding="utf-8"))
+
+    def test_zu_kleiner_kontext_abgelehnt(self):
+        c = angemeldet("192.168.1.93")
+        for n in (2048, 32768, adm.CTX_MIN - 1, adm.CTX_MAX + 1):
+            r = c.post("/api/models/save", json={"context_length": n})
+            self.assertEqual(r.status_code, 400, n)
+            self.assertIn("64k", r.json()["detail"])
+
+    def test_grenzwerte_erlaubt(self):
+        c = angemeldet("192.168.1.94")
+        for n in (adm.CTX_MIN, 65536, adm.CTX_MAX):
+            r = c.post("/api/models/save", json={"context_length": n})
+            self.assertEqual(r.status_code, 200, f"{n}: {r.text}")
+
+    def test_panel_feld_und_uebersetzung_passen(self):
+        static = SRC / "admin/static"
+        self.assertIn(f'min="{adm.CTX_MIN}"', (static / "admin.js").read_text(encoding="utf-8"))
+        self.assertIn(f"Hermes braucht mindestens 64k Kontext ({adm.CTX_MIN} bis {adm.CTX_MAX}).",
+                      (static / "i18n-en.js").read_text(encoding="utf-8"))
+
+
+class PanelLaufzeit(unittest.TestCase):
+    """Echte Läufe der Panel-Ergänzungen aus admin_main.py (guard_state, /api/mcp). admin_main bekommt ein eigenes
+    server-Modul, damit die Routen von test_admin (adm) unverändert bleiben."""
+
+    @classmethod
+    def setUpClass(cls):
+        import asyncio
+        import os
+        import sys
+        cls.asyncio, cls.os = asyncio, os
+        cls.T = temp_ordner("panel")
+        env = {"NUORB_HOME": str(cls.T), "ADMIN_DATA": str(cls.T / "data"), "HERMES_HOME": str(cls.T / "hermes"),
+               "HERMES_BIN": str(cls.T / "fehlt/hermes"), "NUORB_UI_SETTINGS": str(cls.T / "ui.json"),
+               "ADMIN_CTL_DIR": str(cls.T / "ctl"), "ADMIN_CERTS": str(cls.T / "certs"), "NUORB_UI_STATIC": str(cls.T / "static")}
+        os.environ.pop("NUORB_HFS_SOCKET", None)
+        cls.srv = lade("server", SRC / "admin/server.py", env)   # admin_main macht "import server as adm"
+        cls.am = lade("nuorb_admin_main_test", APP / "admin_main.py", env)
+        sys.modules.pop("server", None)
+
+    def test_guard_state(self):
+        mark = self.T / "blocked"
+        self.os.environ["NUORB_GUARD_MARK"] = str(mark)
+        try:
+            self.assertEqual(self.am.guard_state(), {"blocked": False, "reason": ""})
+            mark.write_text("plugin folder x shadows NuOrb's bundled nuorb-guard plugin\n")
+            g = self.am.guard_state()
+            self.assertTrue(g["blocked"])
+            self.assertIn("shadows", g["reason"])
+            mark.write_text("x" * 5000)
+            self.assertEqual(len(self.am.guard_state()["reason"]), 1000)
+            mark.unlink()
+            ziel = self.T / "fremd"
+            ziel.write_text("geheim")
+            mark.symlink_to(ziel)   # Symlink von hermes: nicht folgen
+            self.assertEqual(self.am.guard_state(), {"blocked": False, "reason": ""})
+            mark.unlink()
+            self.os.mkfifo(mark)    # FIFO: kein Hängen
+            self.assertFalse(self.am.guard_state()["blocked"])
+        finally:
+            self.os.environ.pop("NUORB_GUARD_MARK", None)
+
+    def test_api_mcp_zeigt_freigabe(self):
+        am, jc = self.am, self.am.jc
+        cfg = self.srv.FILES["config"][0]
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text("mcp_servers:\n  fremd:\n    command: /bin/echo\n    args: [a]\n"
+                       "  frei:\n    command: /bin/echo\n    args: [b]\n"
+                       "  entfernt:\n    url: http://192.168.1.50:8123/mcp\n")
+        allow = self.T / "mcp-allow.json"
+        jc.MCP_ALLOW = allow
+        jc.approve_mcp({"frei": {"command": "/bin/echo", "args": ["b"]}}, path=allow)
+        os_chmod = self.os.chmod
+        os_chmod(allow, 0o644)
+        res = self.asyncio.run(am.mcp_get_plus(None))
+        by = {i["name"]: i for i in res["items"]}
+        self.assertEqual(by["frei"]["approval"], "approved")
+        self.assertEqual(by["fremd"]["approval"], "not_approved")
+        self.assertIsNone(by["entfernt"]["approval"])
+        self.assertEqual(res["mode"], "narrow")
+
+    def test_tools_get_enthaelt_guard(self):
+        mark = self.T / "blocked2"
+        self.os.environ["NUORB_GUARD_MARK"] = str(mark)
+        try:
+            mark.write_text("mcp_servers.x starts a local command")
+            class R:
+                method = "GET"
+            d = self.asyncio.run(self.am.tools_api(R()))
+            self.assertTrue(d["guard"]["blocked"])
+            self.assertIn("mcp_servers.x", d["guard"]["reason"])
+        finally:
+            self.os.environ.pop("NUORB_GUARD_MARK", None)
 
 
 if __name__ == "__main__":

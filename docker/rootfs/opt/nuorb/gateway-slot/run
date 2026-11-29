@@ -1,0 +1,9 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+set -e
+export HOME=/opt/data
+cd /opt/data
+export HERMES_S6_SUPERVISED_CHILD=1
+export HERMES_SUPERVISED_CHILD=1
+[ "$(id -u)" = 0 ] || exec hermes gateway run --replace
+exec s6-setuidgid hermes hermes gateway run --replace

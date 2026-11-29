@@ -1,0 +1,16 @@
+# NuOrb Egress-Allowlist für die Coding-Sandbox: ein Name pro Zeile, exakt (ohne führenden Punkt keine Subdomains).
+# Bewusst eng: jede Registry mit Upload-Schnittstelle ist auch ein Abflussweg, wenn ein fremdes Repo dem Modell einen
+# Upload-Schlüssel unterschiebt. Darum nur Lesepfade, wo möglich (pypi.org ohne upload.pypi.org).
+# Änderungen später nur über das Admin-Panel mit Karte (Threat Model 5.3 B4: neue Egress-Ziele = Pflicht-Freigabe).
+
+# Python: Index und Pakete
+pypi.org
+files.pythonhosted.org
+
+# Optional (auskommentiert, weil sie Uploads oder Push erlauben):
+# registry.npmjs.org        npm (npm publish geht über denselben Namen)
+# github.com                git clone/push (Push mit fremdem Token = Abfluss)
+# codeload.github.com
+# objects.githubusercontent.com
+# index.crates.io
+# static.crates.io

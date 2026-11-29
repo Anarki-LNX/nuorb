@@ -8,7 +8,8 @@
       <label class="choice" id="cExtended"><input type="radio" name="mode" value="extended"><span class="c-title" data-t="extended">Extended</span>
         <span class="c-sub muted" data-t="extended_d">Additionally shell commands, Python, reading and writing files, the browser and sub-agents.</span></label>
     </div>
-    <p class="warn" id="warn" hidden data-t="warn">Extended tools are a risk. A web page or a document can contain hidden instructions. With shell and file access the model can then read the passwords and keys of this server or reach devices in your home network. Only switch this on if you need it and know the risk.</p>
+    <p class="warn" id="warn" hidden data-t="warn">Extended tools are a risk. A web page or a document can contain hidden instructions. With shell and file access the model can then read the passwords and keys of this server or reach devices in your home network. In extended mode the shell can read the local API key of this server and use it to approve its own actions, so the confirmation card is not a security boundary there. The network filter for home addresses is only an extra layer and can be bypassed. Only switch this on if you need it and know the risk.</p>
+    <p class="warn" id="guardMsg" hidden></p>
     <p><button class="btn primary" id="save" type="button" data-t="save">Save</button> <span id="msg" class="muted"></span></p>
   </section>
 

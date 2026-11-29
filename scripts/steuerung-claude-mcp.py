@@ -27,7 +27,10 @@ ZEIT = {"fragen": 240, "auftrag": 600}
 WERKZEUGE = {"fragen": ["Read", "Grep", "Glob"], "auftrag": ["Read", "Grep", "Glob", "Edit", "Write"]}
 STIL = ("Du wirst per Sprache ueber den Assistenten NuOrb angesprochen. Antworte auf Deutsch, knapp "
         "(hoechstens 5 Saetze), gut vorlesbar, ohne Tabellen und ohne lange Codebloecke. "
-        "Du arbeitest nur im aktuellen Projektordner. Wenn der Auftrag unklar ist, aendere nichts und sage, was fehlt.")
+        "Du arbeitest nur im aktuellen Projektordner. Wenn der Auftrag unklar ist, aendere nichts und sage, was fehlt. "
+        "Lies zuerst CLAUDE.md und NOTES-ui.md im Projektordner, falls vorhanden. Handy-Dienste (Kiosk, nuorb-shell, "
+        "Geraetedienst, Wake-Dienst 'Hey NuOrb') laufen auf dem Handy und liegen hier nur als Quelle oder Vertrag vor; "
+        "fehlt dir Code dafuer, heisst das nicht, dass es ihn nicht gibt. Sag dann, was du nicht sehen kannst.")
 
 PROJEKTNAME = os.path.basename(PROJEKT.rstrip("/"))
 TEXT = {"type": "string", "minLength": 3, "maxLength": 2000}
@@ -39,7 +42,9 @@ TOOLS = [
                         "Claude darf nur Dateien lesen und durchsuchen, nichts aendern. Nutzen, wenn der Nutzer "
                         "'Frag Claude ...' sagt oder eine Frage zum Code der NuOrb-Oberflaeche stellt. Kostet Geld "
                         "(typisch 1-20 Cent), der Nutzer muss bestaetigen. Gib die Frage moeglichst woertlich weiter. Rufe das Werkzeug ohne vorherigen Text auf und sprich erst nach dem Ergebnis."),
-        "inputSchema": {"type": "object", "properties": {"frage": TEXT}, "required": ["frage"],
+        "inputSchema": {"type": "object", "properties": {"frage": {
+                            **TEXT, "description": "Die Frage des Nutzers, moeglichst woertlich. Der Parameter heisst genau 'frage'."}},
+                        "required": ["frage"],
                         "additionalProperties": False},
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
     },
@@ -51,7 +56,9 @@ TOOLS = [
                         "anlegen, aber keine Befehle ausfuehren. Jede Aenderung wird als Git-Commit gespeichert und "
                         "kann mit 'rueckgaengig' zurueckgenommen werden. Nur auf ausdrueckliche Bitte des Nutzers. "
                         "Kostet Geld (typisch 5-100 Cent), der Nutzer muss bestaetigen. Auftrag woertlich weitergeben. Rufe das Werkzeug ohne vorherigen Text auf und sprich erst nach dem Ergebnis."),
-        "inputSchema": {"type": "object", "properties": {"auftrag": TEXT}, "required": ["auftrag"],
+        "inputSchema": {"type": "object", "properties": {"auftrag": {
+                            **TEXT, "description": "Der Aenderungsauftrag des Nutzers, woertlich. Der Parameter heisst genau 'auftrag' (nicht 'name')."}},
+                        "required": ["auftrag"],
                         "additionalProperties": False},
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
     },

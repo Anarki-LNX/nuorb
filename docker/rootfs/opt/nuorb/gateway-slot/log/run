@@ -1,0 +1,13 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+: "${HERMES_HOME:=/opt/data}"
+log_dir="$HERMES_HOME/logs/gateways/default"
+if [ "$(id -u)" = 0 ]; then
+  s6-setuidgid hermes mkdir -p "$log_dir"
+  s6-setuidgid hermes rm -f "$log_dir/lock"
+else
+  mkdir -p "$log_dir"
+  rm -f "$log_dir/lock"
+fi
+[ "$(id -u)" = 0 ] || exec s6-log 1 n10 s1000000 T "$log_dir"
+exec s6-setuidgid hermes s6-log 1 n10 s1000000 T "$log_dir"

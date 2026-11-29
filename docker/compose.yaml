@@ -6,15 +6,17 @@ services:
   nuorb:
     container_name: nuorb
     # Fertiges Image von GitHub (amd64/arm64). Ist es (noch) nicht abrufbar, baut Compose es aus diesem Ordner.
-    image: ghcr.io/anarki-lnx/nuorb:${NUORB_VERSION:-latest}
+    # NUORB_IMAGE_DIGEST (@sha256:…) legt install.sh nach der Prüfung der Attestierung fest
+    image: ghcr.io/anarki-lnx/nuorb:${NUORB_VERSION:-latest}${NUORB_IMAGE_DIGEST:-}
     build:
       context: .
       args:
         NUORB_BUILD: ${NUORB_BUILD:-dev}
     pull_policy: missing
     restart: unless-stopped
-    # Härtung: keine zusätzlichen Rechte zur Laufzeit, nur die Fähigkeiten, die s6 beim Start braucht (Besitz setzen,
-    # zum Nutzer hermes wechseln, Dienste beenden). Die NuOrb-Dienste selbst laufen als hermes, nicht als root.
+    # Härtung: keine zusätzlichen Rechte zur Laufzeit, nur die Fähigkeiten, die root beim Start braucht (nuorb-init:
+    # Besitz und Rechte im Zustands-Volume setzen, zu nuorb/hermes/nuorbpol wechseln; s6: Dienste beenden). Ab v0.7.8
+    # laufen alle Dienste (Panel, Oberfläche, Hermes, Spracherkennung, Policy) ohne jede dieser Fähigkeiten.
     security_opt:
       - no-new-privileges:true
     cap_drop: [ALL]
@@ -47,8 +49,12 @@ services:
       - "${NUORB_BIND:-0.0.0.0}:${NUORB_UI_PORT_PUBLIC:-8443}:8443"    # Oberfläche + App-API
       - "${NUORB_BIND:-0.0.0.0}:${NUORB_ADMIN_PORT_PUBLIC:-8444}:8444" # Admin-Panel
     volumes:
-      - data:/opt/data        # Konfiguration, Schlüssel, Gedächtnis, Sitzungen, Zertifikate
+      - data:/opt/data        # Hermes: Konfiguration, Schlüssel, Gedächtnis, Sitzungen
       - models:/opt/models    # Stimmen und Spracherkennungs-Modell (beim ersten Start geladen)
+      # Ab v0.7.8: NuOrbs eigener Zustand (Admin-Zugang, Geräte, Zertifikate, Werkzeug-Regeln) in einem eigenen Volume.
+      # Der Einhängepunkt gehört root, nicht hermes: die Werkzeuge des Sprachmodells können dort nichts umbenennen oder
+      # unterschieben. Beim ersten Start übernimmt NuOrb den alten Stand aus /opt/data/nuorb (der bleibt unverändert).
+      - state:/opt/nuorb-state
       # Ab v0.7.3: Austausch mit der Update-Hilfe auf dem Rechner (install.sh). Das Panel schreibt nur eine
       # Anforderung nach control/request/, die Hilfe Status und Protokoll nach control/status/.
       - ./control:/opt/nuorb/control
@@ -83,5 +89,7 @@ volumes:
     name: nuorb_data
   models:
     name: nuorb_models
+  state:
+    name: nuorb_state
   ollama:
     name: nuorb_ollama

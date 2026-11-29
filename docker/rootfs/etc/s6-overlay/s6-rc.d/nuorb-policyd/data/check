@@ -1,0 +1,3 @@
+#!/bin/sh
+# Bereitschaft des Policy-Dienstes: der Socket ist da (s6-notifyoncheck ruft das wiederholt auf)
+test -S "${NUORB_POLICY_SOCKET:-/run/nuorb-policy/policy.sock}"

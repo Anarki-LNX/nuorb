@@ -1,0 +1,148 @@
+# NuOrb Coding-Sandbox (Entwurf v0.7.8, PoC). Overlay, NICHT Teil der normalen Installation.
+# Pfade sind relativ zum Ordner der ERSTEN Compose-Datei (docker/). Testlauf aus docker/:
+#   NUORB_SANDBOX_PREFIX=nuorb-test docker compose -p nuorb-test -f compose.yaml -f compose.test.yaml \
+#     -f sandbox/compose.sandbox.yaml --env-file .env.test up -d --build
+# Prüfen: tools/sandbox-e2e.sh   ·   Stoppen: docker compose -p nuorb-test ... down (ohne -v)
+#
+# Netzaufbau (docs/ngen/p1/coding-sandbox.md, Abschnitt 3):
+#   nuorb    ── kein gemeinsames Netz mit der Sandbox. Nur das Socket-Volume, schreibgeschützt eingehängt.
+#   sandbox  ── nur im Netz sandbox_internal (internal: true, Bridge ohne IPv4 auf dem Rechner, kein IPv6).
+#   egress   ── in sandbox_internal und sandbox_egress (normales Bridge-Netz nach außen), Squid mit Allowlist.
+# Von der Sandbox aus gibt es also weder eine Route ins Heimnetz noch zum NuOrb-Container noch zum Docker-Rechner.
+
+services:
+  nuorb:
+    volumes:
+      # Socket der Sandbox: schreibgeschützt, damit hermes ihn nicht durch einen eigenen ersetzen kann
+      # (verbinden geht trotzdem, Linux prüft bei Sockets kein Schreibrecht des Dateisystems)
+      - sandbox_sock:/opt/nuorb-sandbox/sock:ro
+      - ./sandbox/uds-relay.py:/opt/nuorb-sandbox/uds-relay.py:ro
+      # ssh verlangt eine Konfigurationsdatei, die root gehört (ein Bind-Mount gehört dem Benutzer auf dem Rechner und
+      # wird mit „Bad owner or permissions“ abgelehnt). sshconf-init legt sie root-eigen in ein eigenes Volume.
+      # Phase 1: fest im Image.
+      - sandbox_sshconf:/etc/ssh/ssh_config.d:ro
+    depends_on:
+      sshconf-init:
+        condition: service_completed_successfully
+      # Die Sandbox legt das Socket-Volume an (Besitz coder aus dem Image). Käme NuOrb zuerst, gehörte die Wurzel
+      # des Volumes root und socat könnte ssh.sock nicht anlegen (Review S10).
+      sandbox:
+        condition: service_started
+
+  # Einmaliger Helfer: kopiert ssh_config.nuorb-sandbox.conf root-eigen (0644) in das Volume sandbox_sshconf.
+  # Ohne Netz, ohne Capabilities. Die Sandbox hängt dieses Volume nie ein (sonst könnte sie dem NuOrb-Container einen
+  # ProxyCommand unterschieben, also Ausführung im NuOrb-Container).
+  sshconf-init:
+    image: nuorb-sandbox:${NUORB_SANDBOX_VERSION:-dev}
+    pull_policy: never
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c", "rm -f /out/*.conf && install -m 0644 /in/nuorb-sandbox.conf /out/nuorb-sandbox.conf && ls -ln /out"]
+    volumes:
+      - ./sandbox/ssh_config.nuorb-sandbox.conf:/in/nuorb-sandbox.conf:ro
+      - sandbox_sshconf:/out
+
+  sandbox:
+    container_name: ${NUORB_SANDBOX_PREFIX:-nuorb}-sandbox
+    image: nuorb-sandbox:${NUORB_SANDBOX_VERSION:-dev}
+    build:
+      context: ./sandbox
+      args:
+        SANDBOX_UID: "10100"
+        SANDBOX_GID: "10100"
+    pull_policy: build
+    restart: unless-stopped
+    user: "10100:10100"
+    init: true                      # tini als PID 1: räumt Zombies auf, leitet Signale weiter
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: ${NUORB_SANDBOX_PIDS:-512}
+    mem_limit: ${NUORB_SANDBOX_MEM:-2g}
+    memswap_limit: ${NUORB_SANDBOX_MEM:-2g}
+    cpus: ${NUORB_SANDBOX_CPUS:-2}
+    ulimits:
+      nofile: { soft: 4096, hard: 8192 }
+      core: 0
+    tmpfs:
+      - /run:size=16m,mode=0755,uid=10100,gid=10100
+      - /tmp:size=512m,mode=1777,exec   # venv, Build-Werkzeuge und Tests starten Programme aus /tmp
+      - /home/coder:size=256m,mode=0700,uid=10100,gid=10100,exec
+    volumes:
+      - work:/workspace
+      - sandbox_sock:/opt/nuorb-sandbox/sock
+      # nur der öffentliche Schlüssel von hermes (make-keys.sh), nie ein privater
+      - ${NUORB_SANDBOX_KEYS:-./sandbox/keys}/authorized_keys:/etc/nuorb-sandbox/authorized_keys:ro
+    networks:
+      - sandbox_internal
+    # Kein freies DNS: der eingebaute Docker-DNS beantwortet weiter die Namen im Netz (egress), leitet aber nichts
+    # nach außen weiter, weil in der Sandbox auf 127.0.0.1:53 niemand antwortet. Externe Namen löst nur der Proxy auf.
+    dns: ["127.0.0.1"]
+    dns_search: []
+    hostname: nuorb-sandbox
+    stop_grace_period: 5s
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }
+
+  egress:
+    container_name: ${NUORB_SANDBOX_PREFIX:-nuorb}-egress
+    image: nuorb-egress:${NUORB_SANDBOX_VERSION:-dev}
+    build:
+      context: ./sandbox/egress
+    pull_policy: build
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: 0.5
+    tmpfs:
+      # Alpine: Benutzer squid hat uid/gid 31
+      - /var/cache/squid:size=16m,mode=0750,uid=31,gid=31
+      - /var/log/squid:size=16m,mode=0750,uid=31,gid=31
+      - /run/squid:size=1m,mode=0750,uid=31,gid=31
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - ${NUORB_SANDBOX_ALLOWLIST:-./sandbox/egress/allowlist.txt}:/etc/squid/allowlist.txt:ro
+    networks:
+      sandbox_internal:
+        aliases: [egress]
+      sandbox_egress: {}
+    stop_grace_period: 5s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+networks:
+  sandbox_internal:
+    name: ${NUORB_SANDBOX_PREFIX:-nuorb}_sandbox_internal
+    internal: true
+    enable_ipv6: false
+    driver: bridge
+    driver_opts:
+      # Rechner bekommt auf dieser Bridge keine IPv4-Adresse: die Sandbox erreicht damit auch keine Dienste,
+      # die auf dem Docker-Rechner an 0.0.0.0 lauschen (veröffentlichte NuOrb-Ports, sshd, Proxmox im LXC).
+      # Braucht Docker Engine 28 oder neuer (ältere ignorieren die Option, dann prüft sandbox-e2e.sh das Gateway).
+      com.docker.network.bridge.inhibit_ipv4: "true"
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  sandbox_egress:
+    name: ${NUORB_SANDBOX_PREFIX:-nuorb}_sandbox_egress
+    enable_ipv6: false
+    driver: bridge
+
+volumes:
+  work:
+    name: ${NUORB_SANDBOX_PREFIX:-nuorb}_sandbox_work
+  sandbox_sock:
+    name: ${NUORB_SANDBOX_PREFIX:-nuorb}_sandbox_sock
+  sandbox_sshconf:
+    name: ${NUORB_SANDBOX_PREFIX:-nuorb}_sandbox_sshconf

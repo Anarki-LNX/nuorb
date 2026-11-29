@@ -1,0 +1,23 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# NuOrb (v0.7.8, Review A1-Folge): ersetzt Hermes' profile-gateways/run.
+#
+# Hermes überwacht seine Gateways mit einem s6-svscan ALS hermes über /run/hermes-service. Die Slots dort legt
+# Hermes als hermes an (cont-init.d/02-reconcile-profiles -> hermes_cli.container_boot), also könnte ein Prozess
+# als hermes das run-Skript des Gateways umschreiben und den Guard (/opt/nuorb/guard/hermes) umgehen.
+# Darum legt root hier vor jedem Start des s6-svscan (Boot, Neustart nach Absturz oder nach kill(-1) aus
+# nuorb-hfs narrow_reset) die Slots fest: Scandir, gateway-default und log/ root-eigen, run/finish/type/log/run aus
+# /opt/nuorb/gateway-slot, fremde Slots und Dateien beiseite (nuorb_fsops.py pin_gateway_slots). hermes behält nur
+# supervise/ und event/ (s6-supervise und s6-svc als hermes) und .s6-svscan/control und lock.
+# Scheitert das, startet kein Gateway (fail closed); s6 versucht es nach 10 s erneut.
+
+scandir=/run/hermes-service
+
+if [ "$(id -u)" = 0 ]; then
+  if ! /opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_fsops.py pin-gateway-slots "$scandir"; then
+    sleep 10
+    exit 1
+  fi
+  exec s6-setuidgid hermes s6-svscan "$scandir"
+fi
+exec s6-svscan "$scandir"

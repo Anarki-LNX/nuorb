@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import threading
 import unittest
+import unittest.mock
 
 from _lade import APP, lade, temp_ordner
 
@@ -72,6 +73,21 @@ class Quellen(unittest.TestCase):
 
     def test_parakeet_hat_pruefsumme(self):
         self.assertRegex(fm.SHA256.get(f"{fm.PARAKEET}.tar.bz2", ""), r"^[0-9a-f]{64}$")
+
+
+class FertigOhneAltenFortschritt(unittest.TestCase):
+    def test_bereit_setzt_fortschritt_zurueck(self):
+        # v0.7.7: nach dem Update zeigte der Installer "[455/464 MB]" vom allerersten Download, obwohl nichts geladen wurde
+        jc.set_models_status(state="loading", item="parakeet", done_mb=455, total_mb=464)
+        vorher = (fm.voices, fm.parakeet)
+        fm.voices = fm.parakeet = lambda *a: None   # alles schon da
+        try:
+            with unittest.mock.patch("sys.argv", ["fetch_models"]):
+                self.assertEqual(fm.main(), 0)
+        finally:
+            fm.voices, fm.parakeet = vorher
+        st = jc.models_status()
+        self.assertEqual((st["state"], st["done_mb"], st["total_mb"]), ("ready", 0, 0))
 
 
 if __name__ == "__main__":

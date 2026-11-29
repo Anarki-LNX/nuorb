@@ -1,0 +1,12 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# NuOrb-Server (v0.7.8, Review final F1): läuft als root VOR Hermes' eigenen cont-init-Skripten. s6-overlay führt
+# /etc/cont-init.d/* in Bytefolge aus (s6-ls | s6-sort): 00-nuorb-quarantine, 01-hermes-setup (stage2-hook.sh),
+# 015-supervise-perms, 02-reconcile-profiles. stage2 baut als hermes die in /opt/data/installs/*/facts.json
+# festgehaltenen Extras und Plugins neu (refresh_dependencies), cont-init 02 liest /opt/data/profiles. Beides kommt
+# aus dem Bereich von hermes und liefe bei jedem Boot vor nuorb-init, also vor NuOrbs Quarantäne.
+# Hier legt root (nur über Deskriptoren, kein Symlink verfolgt, nichts gelöscht) Profile und active_profile und im
+# engen Modus installs/ mit facts.json, scripts/ und .local/bin nach /opt/data/nuorb-quarantine (nuorb_fsops.py
+# boot-quarantine). Modus aus tools.json und mode.json im Zustands-Volume; nicht lesbar: eng.
+# Ein Fehler hält den Start nicht an (s6-overlay macht weiter); der Guard blockiert das Gateway dann trotzdem.
+/opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_fsops.py boot-quarantine "${HERMES_HOME:-/opt/data}"

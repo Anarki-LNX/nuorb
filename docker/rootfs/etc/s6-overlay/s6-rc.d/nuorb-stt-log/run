@@ -1,2 +1,6 @@
 #!/bin/sh
-exec s6-setuidgid hermes s6-log -b -- n5 s2000000 T /opt/data/nuorb/logs/stt 1
+# Die Spracherkennung läuft als hermes: Protokoll im Bereich von hermes im Zustands-Volume (ab v0.7.8).
+# umask 022: s6-overlay startet mit umask 0, s6-log legte current/state sonst 0666 an. Den Ordner logs/stt legt
+# nuorb-init an (nuorb_fsops.py hermes-dirs: echter Ordner, hermes 0755, Symlink an der Stelle beiseite).
+umask 022
+exec s6-setuidgid hermes s6-log -b -- n5 s2000000 T /opt/nuorb-state/hermes/logs/stt

@@ -32,10 +32,11 @@ from zoneinfo import ZoneInfo
 
 # ------------------------------------------------------------------ Pfade und Einstellungen
 DATA = Path(os.environ.get("HERMES_HOME", "/opt/data"))
-CONF = Path(os.environ.get("NUORB_CONF", DATA / "nuorb" / "config"))
+# Ab v0.7.8 im Zustands-Volume (nuorb-env setzt beides; die Vorgaben gelten für direkte Aufrufe, z. B. im e2e)
+CONF = Path(os.environ.get("NUORB_CONF", "/opt/nuorb-state/nuorb/config"))
 SETTINGS_FILE = CONF / "weather.json"
 SECRETS_FILE = CONF / "weather.env"
-CACHE_DIR = Path(os.environ.get("NUORB_WEATHER_CACHE", DATA / "nuorb" / "cache" / "weather"))
+CACHE_DIR = Path(os.environ.get("NUORB_WEATHER_CACHE", "/opt/nuorb-state/hermes/cache/weather"))
 
 BRIGHTSKY_URL = "https://api.brightsky.dev"
 OPENMETEO_URL = "https://api.open-meteo.com/v1/forecast"

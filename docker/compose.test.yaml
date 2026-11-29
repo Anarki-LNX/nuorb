@@ -23,5 +23,7 @@ volumes:
     name: nuorb-test_data
   models:
     name: nuorb-test_models
+  state:
+    name: nuorb-test_state
   ollama:
     name: nuorb-test_ollama

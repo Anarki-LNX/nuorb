@@ -1152,7 +1152,25 @@ def llm_headers(key: str) -> dict:
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
-CTX_MIN = 65536
+# Kontextfenster: eine Grenze für Panel, Einrichtung und Warnungen. Hermes v0.23.4 verweigert den Agentenstart unter
+# 64000 Token (agent/model_metadata.py: MINIMUM_CONTEXT_LENGTH = 64_000, geprüft in agent/agent_init.py
+# _enforce_minimum_context; die Ausnahme gilt nur für Anbieter „lmstudio“, NuOrb nutzt custom:<name>).
+# Empfohlen bleibt 65536 (64 Ki, Standard der Einrichtung).
+CTX_MIN = 64000
+CTX_MAX = 1048576
+
+
+def parse_context_length(v):
+    """Kontextlänge aus der Anfrage: None bei leer/0/null (Wert unverändert lassen), sonst int im Bereich CTX_MIN..CTX_MAX,
+    ValueError bei Unsinn oder außerhalb. Nie None zurückgeben, um einen Wert zu löschen: Hermes braucht mindestens 64k."""
+    if v is None or isinstance(v, bool) and not v or v == "" or v == 0 or v == "0":
+        return None
+    if isinstance(v, bool):
+        raise ValueError("context_length")
+    n = int(v)
+    if not CTX_MIN <= n <= CTX_MAX:
+        raise ValueError("context_length")
+    return n
 
 
 def ctx_short_text(name: str, ctx: int) -> str:
@@ -1445,12 +1463,15 @@ async def models_save(request: Request):
             ch[f"providers.{LOCAL_PROVIDER}.name"] = server
     elif server != old_name and (det or not old_name):
         ch[f"providers.{LOCAL_PROVIDER}.name"] = server
+    n_ctx = None
     if "context_length" in d:
-        n = int(d["context_length"]) if d["context_length"] else None
-        if n is not None and not 2048 <= n <= 1048576:
-            raise HTTPException(400, "Kontext zwischen 2048 und 1048576.")
-        ch["model.context_length"] = n
-        ch["model.ollama_num_ctx"] = n if typ == "ollama" else None  # Vertrag §1.3: bei openai nicht setzen
+        try:
+            n_ctx = parse_context_length(d["context_length"])
+        except ValueError:
+            raise HTTPException(400, f"Hermes braucht mindestens 64k Kontext ({CTX_MIN} bis {CTX_MAX}).") from None
+    if n_ctx is not None:   # leer, 0 oder null lässt den Wert unverändert (None würde die Grenze umgehen)
+        ch["model.context_length"] = n_ctx
+        ch["model.ollama_num_ctx"] = n_ctx if typ == "ollama" else None  # Vertrag §1.3: bei openai nicht setzen
     elif typ == "openai" and (cfg.get("model") or {}).get("ollama_num_ctx") is not None:
         ch["model.ollama_num_ctx"] = None
     if "reasoning" in d:
