@@ -262,6 +262,7 @@ p2=$(dx '/command/s6-svstat -o pid /run/service/nuorb-stt-log' 2>/dev/null)
 check "nuorb-stt-log stabil (PID $p1 = $p2)" "test -n '$p1' && test '$p1' != -1 && test '$p1' = '$p2'"
 check "STT-Protokoll current gehört hermes, nicht 0666" \
   "as_hermes 'f=$S/hermes/logs/stt/current; test -f \$f && test ! -L \$f && test \"\$(stat -c %U \$f)\" = hermes && test \$((0\$(stat -c %a \$f) & 022)) = 0'"
+# shellcheck disable=SC1111  # deutsche Anführungszeichen im Text, gewollt
 deny "kein „s6-log: fatal“ seit dem zweiten Neustart" "docker logs --since '$T8' '$C' 2>&1 | grep -q 's6-log: fatal'"
 echo
 [ "$FAIL" = 0 ] && echo "ALLES OK" || echo "FEHLER gefunden"

@@ -56,7 +56,7 @@ inst() {   # inst LOG ARGS...: install.sh der Testinstanz (Name, Ordner, Ports, 
 inst_up() { inst "$1" --source "$SRC" --image "$IMG" --ports "$PORTS" --bind 127.0.0.1 --ip 127.0.0.1 --lang de \
                  --llm none --yes --no-firewall --no-panel-update; }
 health() { docker inspect "$NAME" --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' 2>/dev/null; }
-wait_healthy() { local i; for i in $(seq 1 90); do [ "$(health)" = healthy ] && return 0; sleep 2; done; return 1; }
+wait_healthy() { local _; for _ in $(seq 1 90); do [ "$(health)" = healthy ] && return 0; sleep 2; done; return 1; }
 my_vols() { docker volume ls -q --filter "name=^${NAME}_" | sort; }
 foreign() {   # alles, was nicht zur Testinstanz gehört: Volumes mit Anlegezeit, Container mit Id und Startzeit
   docker volume ls -q | while IFS= read -r v; do mine "$v" || docker volume inspect -f '{{.Name}} {{.CreatedAt}}' "$v"; done
