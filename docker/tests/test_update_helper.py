@@ -14,6 +14,7 @@ from _lade import DOCKER, temp_ordner
 HELPER = DOCKER / "nuorb-update-run"
 FAKE_INSTALL = """#!/usr/bin/env bash
 echo "$*" >> "$CALLS"
+echo "${HOME:-}" > "$CALLS.home"
 case "$*" in *--rollback*) exit "${FAKE_RB_RC:-0}" ;; esac
 exit "${FAKE_INSTALL_RC:-0}"
 """
@@ -147,6 +148,24 @@ class UpdateHilfe(unittest.TestCase):
         self.anfordern({"action": "update", "release": "v0.7.4", "id": "5" * 32})
         st = self.lauf(FAKE_INSTALL_RC="1")
         self.assertEqual(st["state"], "failed")
+
+    def test_ohne_home_wie_unter_systemd(self):
+        # systemd startet den Dienst als root ohne HOME; install.sh läuft mit set -u (v0.7.5: "HOME: unbound variable")
+        self.anfordern({"action": "update", "release": "v0.7.4", "id": "6" * 32})
+        env = {k: v for k, v in self.env.items() if k != "HOME"}
+        subprocess.run(["bash", str(HELPER), "--dir", str(self.d), "--name", "nuorbtest"], env=env,
+                       capture_output=True, text=True, timeout=60)
+        st = json.loads((self.d / "control" / "status" / "status.json").read_text())
+        self.assertEqual(st["state"], "done", st)
+        self.assertTrue(Path(self.calls.with_name("calls.log.home")).read_text().strip())
+
+    def test_install_sh_ohne_home(self):
+        inst = next(p for p in (DOCKER / "install.sh", DOCKER.parent / "install.sh") if p.is_file())
+        env = {k: v for k, v in os.environ.items() if k != "HOME"}
+        r = subprocess.run(["bash", "-c", 'set --; NUORB_LIB_ONLY=1; . "$0"; echo "DIR=$DIR"', str(inst)], env=env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"DIR=/.+/nuorb")
 
 
 if __name__ == "__main__":

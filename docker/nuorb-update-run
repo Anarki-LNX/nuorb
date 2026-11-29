@@ -11,6 +11,9 @@
 # is logged in (NUORB_REQUIRE_ATTESTATION=1 makes that mandatory). NUORB_AUTO_ROLLBACK=0 switches the rollback off.
 set -uo pipefail
 umask 022
+# systemd starts this without HOME; install.sh needs it
+[ -n "${HOME:-}" ] || HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+export HOME="${HOME:-/root}"
 
 DIR="" NAME="nuorb"
 while [ $# -gt 0 ]; do
