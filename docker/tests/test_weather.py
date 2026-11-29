@@ -22,6 +22,9 @@ mcp = lade("nuorb_weather_mcp_test", APP / "nuorb_weather_mcp.py", ENV)
 
 UTC = dt.timezone.utc
 NOW = dt.datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+# Warnung im Test endet noch heute (Berliner Zeit), sonst gilt sie abends ab 21 Uhr auch für morgen
+HEUTE_ENDE = dt.datetime.combine(dt.datetime.now(nw.ZoneInfo("Europe/Berlin")).date(), dt.time(23, 59, 59),
+                                 tzinfo=nw.ZoneInfo("Europe/Berlin")).astimezone(UTC)
 BERLIN = {"name": "Berlin", "lat": 52.5244, "lon": 13.4105, "country_code": "DE", "timezone": "Europe/Berlin"}
 WIEN = {"name": "Wien", "lat": 48.21, "lon": 16.37, "country_code": "AT", "timezone": "Europe/Vienna"}
 
@@ -92,7 +95,7 @@ def neu(routes: dict) -> Fake:
 
 
 DE_ROUTES = lambda: {"/current_weather": bs_current(), "/weather": bs_hours(),  # noqa: E731
-                     "/alerts": bs_alerts(NOW - dt.timedelta(hours=1), NOW + dt.timedelta(hours=3))}
+                     "/alerts": bs_alerts(NOW - dt.timedelta(hours=1), HEUTE_ENDE)}
 
 
 def sprechbar(test: unittest.TestCase, text: str) -> None:
