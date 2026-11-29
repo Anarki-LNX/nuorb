@@ -402,7 +402,7 @@ class Remote(unittest.TestCase):
             reg.create("S2", "sandbox", "../x")
 
 
-def mit_sandbox() -> tuple[pj.Registry, Path, Path]:
+def mit_sandbox() -> tuple[Any, Path, Path]:
     """Wie umgebung(), dazu eine Sandbox-Wurzel (im Image nur lesend eingehängt: hier 0555)."""
     reg, ws, d = umgebung()
     sb = d / "sandbox-work"

@@ -859,7 +859,7 @@ def _provider_refs(data: dict, pr: "_Pruner") -> None:
             if isinstance(fb[i], dict) and not valid(fb[i].get("provider")):
                 pr.removed[f"fallback_providers[{i}]"] = _plain(fb.pop(i))
     for path in (("model",), ("delegation",), ("auxiliary", "compression")):
-        cur = data
+        cur: Any = data
         for k in path:
             cur = cur.get(k) if isinstance(cur, dict) else None
         if isinstance(cur, dict) and "provider" in cur and not valid(cur["provider"]):

@@ -25,7 +25,7 @@ jc.POLICY_MODE = T / "policy" / "mode.json"
 
 try:
     from ruamel.yaml import YAML
-    import yaml
+    import yaml  # type: ignore[import-untyped]  # types-PyYAML nicht in der CI
 except ImportError:   # lokal ohne ruamel (CI und Image haben es)
     YAML = None
 

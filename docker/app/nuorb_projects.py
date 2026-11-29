@@ -569,15 +569,15 @@ class Registry:
         return {"id": rid, "name": check_name(name), "host": check_host(host), "port": port, "user": user,
                 "root": check_abs_remote(root), "host_key": f"{typ} {b64}", "created": created}
 
-    def preview_remote(self, name: str, host: str, user: str, root: str, host_key: str, port: int = 22) -> dict:
+    def preview_remote(self, name: Any, host: Any, user: Any, root: Any, host_key: Any, port: int = 22) -> dict:
         """Stufe 1: prüfen und den Fingerabdruck zeigen, nichts speichern."""
         e = self._remote_entry(name, host, user, root, host_key, port, "r_" + "0" * 16, 0)
         return {"name": e["name"], "host": e["host"], "port": e["port"], "user": e["user"], "root": e["root"],
                 "host_key": e["host_key"], "fingerprint": host_key_fingerprint(e["host_key"]),
                 "known_hosts": known_hosts_line(e)}
 
-    def add_remote(self, name: str, host: str, user: str, root: str, host_key: str, port: int = 22, *,
-                   confirm_fingerprint: str) -> dict:
+    def add_remote(self, name: Any, host: Any, user: Any, root: Any, host_key: Any, port: int = 22, *,
+                   confirm_fingerprint: Any) -> dict:
         """Stufe 2: speichern, nur wenn confirm_fingerprint gleich dem Fingerabdruck des Schlüssels ist. Schreibt
         known_hosts/<id> (0600) für die spätere Verbindung."""
         entry = self._remote_entry(name, host, user, root, host_key, port, "r_" + secrets.token_hex(8),
@@ -671,7 +671,7 @@ class Registry:
             out[kind] = {"available": ok}
         return out
 
-    def create(self, name: str, kind: str, path: str, *, workspace: str | None = None, existing: bool = False,
+    def create(self, name: Any, kind: str, path: Any, *, workspace: str | None = None, existing: bool = False,
                git_remote: str | None = None, model: str | None = None, profile: str | None = None,
                description: str = "") -> dict:
         """Projekt anlegen. existing=False: Ordner neu (leer) anlegen, der Elternordner muss es geben.
@@ -728,7 +728,7 @@ class Registry:
             raise ProjectError("Projekt unbekannt")
         return data["projects"][pid]
 
-    def rename(self, pid: str, new_name: str) -> dict:
+    def rename(self, pid: str, new_name: Any) -> dict:
         """Nur der Name im Register. Der Ordner bleibt, wo er ist."""
         n = check_name(new_name)
         with self._txn() as data:

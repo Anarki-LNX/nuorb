@@ -30,6 +30,7 @@ import os
 import socket
 import sys
 from pathlib import Path
+from typing import Any
 
 # python -I nimmt den Ordner des Skripts nicht in sys.path auf; der Dienst liegt daneben (im Image, nur root schreibt)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -89,7 +90,7 @@ def grant(*, session: str, task: str, tool: str, args: dict, by_kind: str, by_id
     "expires"}. Fehler: OSError (Dienst nicht erreichbar) oder ValueError (abgelehnt, Grund im Text).
     rule_key: Karten-Freigabe für genau den ausstehenden Aufruf dieser NuOrb-Karte (siehe pending): pre verbraucht sie
     nie, der post-Aufruf nach Hermes' „once“ entwertet sie."""
-    req = {"op": "grant", "session": session, "task": task, "tool": tool, "args": args,
+    req: dict[str, Any] = {"op": "grant", "session": session, "task": task, "tool": tool, "args": args,
            "by": {"kind": by_kind, "id": by_id}}
     if ttl is not None:
         req["ttl"] = ttl

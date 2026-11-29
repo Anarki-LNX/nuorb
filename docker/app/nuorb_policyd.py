@@ -748,6 +748,10 @@ def normalize_args(args) -> str:
     return json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+def _str_or_empty(v) -> str:
+    return v if isinstance(v, str) else ""
+
+
 def args_hash(args) -> str:
     """SHA-256 (hex) der normalisierten Argumente; "" wenn sie sich nicht normalisieren lassen (dann keine Freigabe)."""
     if not isinstance(args, dict):
@@ -774,9 +778,10 @@ def grant_request(req: dict, now: float) -> dict:
         if not ah:
             raise ValueError("args must be a JSON object")
     else:
-        ah = req.get("args_sha256")
-        if not isinstance(ah, str) or not HEX64.fullmatch(ah):
+        ah_raw = req.get("args_sha256")
+        if not isinstance(ah_raw, str) or not HEX64.fullmatch(ah_raw):
             raise ValueError("args or args_sha256 (64 lowercase hex) is required")
+        ah = ah_raw
     by = req.get("by")
     if not (isinstance(by, dict) and by.get("kind") in BY_KINDS and _short_text(by.get("id"))):
         raise ValueError('by must be {"kind": "device"|"admin", "id": "..."}')
@@ -1117,7 +1122,7 @@ class Store:
             os.close(dfd)
         return None, notes
 
-    def revoke_grant(self, gid: str) -> bool:
+    def revoke_grant(self, gid: Any) -> bool:
         if not isinstance(gid, str) or not GRANT_ID_RE.fullmatch(gid):
             return False
         try:
@@ -1353,7 +1358,7 @@ def handle(req, store: Store, peer: dict | None = None, *, rules_path: Path = RU
         d = decide(op, payload, rules=rules, mode=mode, mark=mark, targets=targets, now_ns=time.time_ns())
         grant_note = None
         if op == "pre" and d.get("needs_grant"):   # nur wo sonst eine Bestätigung nötig wäre, nie bei einer Sperre
-            sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
+            sid = _str_or_empty(payload.get("session_id"))
             g, notes = store.consume_grant(sid, str(payload.get("tool_name") or ""),
                                            args_hash(payload.get("tool_input")), now)
             for n in notes:
@@ -1370,7 +1375,7 @@ def handle(req, store: Store, peer: dict | None = None, *, rules_path: Path = RU
                               f"{str(g['by'].get('id'))[:60]})")
                 d = {**d, "reason": f"{d['reason']}; {grant_note}"}
         if op == "post":   # ausgeführter Aufruf nach „once“ auf eine NuOrb-Karte: Karten-Freigabe entwerten
-            sid = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
+            sid = _str_or_empty(payload.get("session_id"))
             g, _notes = store.consume_grant(sid, str(payload.get("tool_name") or ""),
                                             args_hash(payload.get("tool_input")), now, card=True)
             if g:
@@ -1593,7 +1598,8 @@ def serve(sock_path: Path = SOCKET_PATH, store: Store | None = None, ready: thre
             gsrv.shutdown()
             gsrv.server_close()
             try:
-                grant_path.unlink()
+                if grant_path is not None:   # gsrv gibt es nur mit grant_path
+                    grant_path.unlink()
             except OSError:
                 pass
         srv.server_close()

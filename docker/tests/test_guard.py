@@ -684,8 +684,8 @@ class ProfileUndStartaufruf(unittest.TestCase):
 class AnbieterPK4(unittest.TestCase):
     """PK4: Was das Panel für OpenAI, OpenRouter, DeepSeek, Gemini, Mistral und eigene Endpunkte schreibt, lässt den
     Guard starten; key_cmd und andere Befehls- oder Umleitungswege nicht. Schlüssel sind Platzhalter."""
-    setUpClass = classmethod(Gateway.setUpClass.__func__)
-    tearDownClass = classmethod(Gateway.tearDownClass.__func__)
+    setUpClass = classmethod(Gateway.setUpClass.__func__)  # type: ignore[attr-defined,var-annotated]  # Klassenmethode der Gateway-Tests wiederverwendet
+    tearDownClass = classmethod(Gateway.tearDownClass.__func__)  # type: ignore[attr-defined,var-annotated]  # Klassenmethode der Gateway-Tests wiederverwendet
     setUp = Gateway.setUp
     schreibe = Gateway.schreibe
     geaendert = Gateway.geaendert
