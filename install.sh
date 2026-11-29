@@ -15,6 +15,10 @@ NUORB_RELEASE=""
 RELEASE="$NUORB_RELEASE"
 DL="${NUORB_DL_BASE:-https://github.com/${REPO}/releases}"
 
+# systemd-Dienste (z. B. die Update-Hilfe als root) haben kein HOME: aus passwd nehmen, sonst bricht set -u ab
+[ -n "${HOME:-}" ] || HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)"
+[ -n "${HOME:-}" ] || HOME=/root
+export HOME
 DIR="${HOME}/nuorb"
 NAME="nuorb"                 # compose project / container name
 UI_PORT=8443
@@ -426,7 +430,7 @@ setup_update_helper() {
     "[Install]" "WantedBy=$target" > "$unitdir/$NAME-update.path"
   printf '%s\n' "# NuOrb: führt ein angefordertes Update aus (written by install.sh)" \
     "[Unit]" "Description=NuOrb update helper ($NAME)" "[Service]" "Type=oneshot" \
-    "ExecStart=\"$bin\" --dir \"$DIR\" --name $NAME" "Nice=10" > "$unitdir/$NAME-update.service"
+    "Environment=\"HOME=$HOME\"" "ExecStart=\"$bin\" --dir \"$DIR\" --name $NAME" "Nice=10" > "$unitdir/$NAME-update.service"
   # shellcheck disable=SC2086
   if systemctl $scope daemon-reload 2>/dev/null && systemctl $scope enable --now "$NAME-update.path" >/dev/null 2>&1; then
     printf '{"variant":"%s","version":1,"auto_rollback":%s}\n' "$kind" \
