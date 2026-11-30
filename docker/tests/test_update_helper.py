@@ -19,6 +19,7 @@ import time
 import unittest
 from pathlib import Path
 
+import _ersatz
 from _attest import FAKE_GH, Api, antwort, sha
 from _lade import DOCKER, temp_ordner
 
@@ -61,20 +62,20 @@ class Basis(unittest.TestCase):
         self.bin = self.t / "bin"
         self.bin.mkdir()
         (self.bin / "gh").write_text(FAKE_GH)
-        (self.bin / "docker").write_text(FAKE_DOCKER)
-        for f in self.bin.iterdir():
-            f.chmod(0o755)
+        (self.bin / "gh").chmod(0o755)
+        _ersatz.schreibe(self.bin / "docker", FAKE_DOCKER)
         self.victim = self.t / "opfer"      # steht für eine Datei/einen Ordner auf dem Rechner außerhalb von control/
         self.victim.mkdir()
         (self.victim / "datei").write_text("ORIGINAL\n")
         self.api = Api()
         self.addCleanup(self.api.stop)
         self.release("v0.7.4")
-        self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "NUORB_DL_BASE": f"file://{self.t}/rel",
-                    "NUORB_API_BASE": self.api.url, "NUORB_GH": str(self.bin / "gh"),
-                    "NUORB_DOCKER": str(self.bin / "docker"), "NUORB_UPDATE_HEALTH_WAIT": "5", "CALLS": str(self.calls),
-                    "GH_CALLS": str(self.gh_calls), "TMPDIR": str(self.t)}
+        self.env = _ersatz.umgebung(
+            self.bin, _ersatz.werkzeuge(), NUORB_DL_BASE=f"file://{self.t}/rel", NUORB_API_BASE=self.api.url,
+            NUORB_GH=str(self.bin / "gh"), NUORB_DOCKER=str(self.bin / "docker"), NUORB_UPDATE_HEALTH_WAIT="5",
+            CALLS=str(self.calls), GH_CALLS=str(self.gh_calls), TMPDIR=str(self.t))
         self.env.pop("NUORB_REQUIRE_ATTESTATION", None)
+        _ersatz.pruefe(self.env, self.bin / "docker")      # auch für Tests, die nicht über lauf() starten
 
     def release(self, tag, kaputt=False, attestiert=True):
         r = self.t / "rel" / "download" / tag
@@ -91,7 +92,8 @@ class Basis(unittest.TestCase):
         (self.req / "request.json").write_text(body if isinstance(body, str) else json.dumps(body, separators=(",", ":")))
 
     def lauf(self, **env):
-        self.r = subprocess.run(["bash", str(HELPER), "--dir", str(self.d), "--name", "nuorbtest"], env={**self.env, **env},
+        _ersatz.pruefe({**self.env, **env}, self.bin / "docker")
+        self.r =subprocess.run(["bash", str(HELPER), "--dir", str(self.d), "--name", "nuorbtest"], env={**self.env, **env},
                                 capture_output=True, text=True, timeout=60)
         return self.status()
 
@@ -184,6 +186,15 @@ class UpdateHilfe(Basis):
         self.assertEqual(st["state"], "rolled_back", st)
         self.assertIn("--rollback --yes", self.aufrufe()[-1])
         self.assertIn("rolled back", (self.st / "update.log").read_text())
+
+    def test_abgelehnter_rueckweg_meldet_nie_erfolg(self):
+        # Review C1: install.sh --rollback bricht bei gesetzter Sperre ab (Exit 1, nichts geändert)
+        self.anfordern(gueltig(id_="9" * 32))
+        st = self.lauf(FAKE_HEALTH="unhealthy", FAKE_RB_RC="1")
+        self.assertEqual(st["state"], "failed", st)
+        self.assertIn("lock", st["message"])
+        self.assertNotIn("back on", st["message"])
+        self.assertIn("rollback failed", (self.st / "update.log").read_text())
 
     def test_ohne_automatischen_rueckweg_nur_hinweis(self):
         self.anfordern(gueltig(id_="4" * 32))
@@ -508,8 +519,8 @@ class Einrichtung(unittest.TestCase):
         (self.victim / "helper.json").write_text("ORIGINAL\n")
         (b / "gh").write_text(FAKE_GH)
         (b / "gh").chmod(0o755)
-        self.env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}", "XDG_CONFIG_HOME": str(self.t / "cfg"),
-                    "LANG": "C.UTF-8", "TMPDIR": str(self.t), "NUORB_GH": str(b / "gh"), "GH_CALLS": str(self.t / "gh.log")}
+        self.env = _ersatz.umgebung(b, _ersatz.werkzeuge(), XDG_CONFIG_HOME=str(self.t / "cfg"), LANG="C.UTF-8",
+                                    TMPDIR=str(self.t), NUORB_GH=str(b / "gh"), GH_CALLS=str(self.t / "gh.log"))
         self.env.pop("NUORB_REQUIRE_ATTESTATION", None)
         self.unit = unit_ordner(self) / "nuorbtest-update.service"
 

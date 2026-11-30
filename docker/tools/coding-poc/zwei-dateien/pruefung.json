@@ -1,0 +1,58 @@
+[
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = brutto(100)",
+  "erwartet": 119.0
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = brutto(10)",
+  "erwartet": 11.9
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = positionspreis(10, 9)",
+  "erwartet": 107.1
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = positionspreis(10, 10)",
+  "erwartet": 113.05
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = positionspreis(10, 20)",
+  "erwartet": 226.1
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = summe([(10, 9), (10, 10)])",
+  "erwartet": 220.15
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = brutto(0)",
+  "erwartet": 0
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = brutto(50)",
+  "erwartet": 59.5
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = positionspreis(20, 1)",
+  "erwartet": 23.8
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = positionspreis(100, 11)",
+  "erwartet": 1243.55
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = positionspreis(100, 9)",
+  "erwartet": 1071
+ },
+ {
+  "code": "from lager import brutto, positionspreis, summe\nergebnis = summe([])",
+  "erwartet": 0
+ },
+ {
+  "code": "from lager.konstanten import *\nergebnis = [MWST_SATZ, MENGENRABATT_AB, MENGENRABATT]",
+  "erwartet": [
+   0.19,
+   10,
+   0.05
+  ]
+ }
+]

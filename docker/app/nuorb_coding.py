@@ -78,6 +78,7 @@ SET_ASIDE = ("cache", "document_cache", "image_cache", "audio_cache", "video_cac
              "web_cache", "delegation_cache", "profiles", "active_profile", "plugins", "hooks", ".ssh", "scripts",
              "installs", ".local", "skills", "cron")
 MAX_YAML = 1 << 20
+MAX_TURNS = 200
 # Umgebungsnamen, die nach Zugangsdaten aussehen: im Coding-Gateway nicht erlaubt (das run-Skript nimmt sie heraus),
 # sonst fände Hermes' Anbieter-Erkennung Schlüssel an den Proxy vorbei. Nur PROXY_KEY_ENV bleibt.
 SECRET_ENV = ("API_KEY", "_TOKEN", "SECRET", "PASSWORD", "_AUTH", "APIKEY", "ACCESS_KEY")
@@ -134,6 +135,130 @@ def _model_part(old) -> dict:
             "providers": {PROXY_PROVIDER: {"name": "NuOrb", "api": PROXY_URL, "key_env": PROXY_KEY_ENV}}}
 
 
+# ------------------------------------------------------------------ Gate E: Unteragenten (delegate_task), Standard aus
+# Eingeschaltet nur über die Container-Umgebung NUORB_CODING_DELEGATION=<1..4> (Compose, root), nie aus Hermes heraus.
+# Dann bekommt das Coding-Profil das Toolset delegation mit festen Werten; Unteragenten erben von Hermes die Toolsets
+# der Eltern ohne delegation (H:tools/delegate_tool_toolsets.py:76-123), dasselbe ssh-Backend (eigene task_id,
+# H:tools/delegate_tool_child_run.py:884-900), denselben Policy-Hook (prozessweit, conversation_id der Eltern,
+# H:tools/delegate_tool.py:365). Freigaben: Im Gateway landet eine Rückfrage des Kindes als Karte im Lauf der Eltern
+# (H:tools/delegate_tool_config.py:36-37), subagent_auto_approve wirkt dort nicht. Kinder und Eltern teilen dabei den
+# Freigabeschlüssel (H:tools/delegate_tool_child_run.py:1021, Review P1): „session“ oder „always“ gälte auch für
+# Geschwister. NuOrb antwortet nur once oder deny (nuorb_tasks.APPROVAL_CHOICES), und der Guard verlangt eine leere
+# command_allowlist (dort speichert Hermes „always“). Die Zahl der Kinder begrenzt zusätzlich der Policy-Dienst (Regel
+# delegate_task mit budget). max_iterations gilt je Kind, child_timeout_seconds nur ohne Fortschritt: Beides ist keine
+# Grenze für Gesamtlaufzeit, Token oder Kosten (Review E6).
+DELEGATION_ENV = "NUORB_CODING_DELEGATION"
+DELEGATION_MAX = 4
+
+
+def delegation_children(env=os.environ) -> int:
+    """Gleichzeitige Unteragenten laut Umgebung (0 = aus). Alles Ungültige: aus."""
+    raw = str(env.get(DELEGATION_ENV) or "").strip()   # feste Liste: isdigit() und int() nehmen mehr an als 1 bis 4 (E4)
+    return int(raw) if raw in tuple(str(i) for i in range(1, DELEGATION_MAX + 1)) else 0
+
+
+def same(a, b) -> bool:
+    """Gleich samt Typ: In Python gilt True == 1 und 2.0 == 2, in JSON nicht (Review E5)."""
+    try:
+        return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+    except (TypeError, ValueError, RecursionError):   # z. B. Datum aus YAML
+        return False
+
+
+def delegation_env_problems(env=os.environ) -> list[str]:
+    """Umgebungswerte, mit denen Hermes die geprüfte config.yaml oder den Abschnitt delegation umginge (Review P2).
+    HERMES_IGNORE_USER_CONFIG=1 lässt die ganze Datei weg (H:hermes_cli/config.py:446), DELEGATION_* ersetzt fehlende
+    Werte, HERMES_DISABLE_FILE_STATE_GUARD schaltet die Schreibprüfung ab. HERMES_MANAGED_DIR legt den Ordner mit der
+    verwalteten Konfiguration fest, HERMES_CONFIG_BACKEND eine andere Quelle (N6, siehe managed_problems). Schon
+    gesetzt reicht, egal mit welchem Wert."""
+    names = sorted(k for k in env if k in BYPASS_ENV or k.startswith("DELEGATION_"))
+    return [f"{k} is set in the environment (would bypass the checked coding profile)" for k in names]
+
+
+BYPASS_ENV = ("HERMES_IGNORE_USER_CONFIG", "HERMES_DISABLE_FILE_STATE_GUARD", "HERMES_MANAGED_DIR", "HERMES_CONFIG_BACKEND")
+BYPASS_LINE = re.compile(r"[\s'\"\ufeff]*(?:export\s+)?[\s'\"]*(" + "|".join(BYPASS_ENV) + r"|DELEGATION_\w+)[\s'\"]*=", re.I)
+MANAGED_DIR = Path("/etc/hermes")
+
+
+def managed_problems(root: str | Path = ROOT, etc: Path = MANAGED_DIR) -> list[str]:
+    """Andere Quellen, die die geprüfte config.yaml überlagern oder ersetzen (Nachreview N6):
+      - /etc/hermes/config.yaml und .env überlagern die eigenen Werte (H:hermes_cli/managed_scope.py:45-60, 105-132,
+        H:hermes_cli/config.py:2066-2070). Den Ordner selbst braucht das normale Hermes-Image (Pfad zu Chromium,
+        Herkunft des Images, H:Dockerfile:224-225, 455-456), darum sind nur diese beiden Namen gesperrt, in jeder Form.
+      - home/.env kann HERMES_CONFIG_BACKEND setzen, bevor Hermes die config.yaml liest
+        (H:hermes_cli/config_backend.py:321-327). NuOrb schreibt die Datei nur beim Start des Containers neu."""
+    out = []
+    try:
+        st = os.lstat(etc)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) & 0o022:
+            out.append(f"{etc} must be a real directory that only its owner can change")
+        else:
+            names = sorted({"config.yaml", ".env"} & set(os.listdir(etc)))
+            if names:
+                out.append(f"{etc} contains {', '.join(names)} (managed settings would override the checked coding profile)")
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        out.append(f"{etc} not checkable ({exc.__class__.__name__})")
+    try:
+        fd = os.open(Path(root) / "home/.env", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(MAX_YAML + 1) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
+        if raw is None or len(raw) > MAX_YAML:
+            raise ValueError("not a small regular file")
+        found = sorted({m[1].upper() for line in raw.decode("utf-8").splitlines() if (m := BYPASS_LINE.match(line))})
+        if found:
+            out.append(f"home/.env sets {', '.join(found)} (would bypass the checked coding profile)")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        out.append(f"home/.env not checkable ({exc.__class__.__name__})")
+    return out
+
+
+def delegation_block(n: int) -> dict:
+    """Fester delegation-Abschnitt. Kein eigener Anbieter, kein Modell, keine Routen oder Profile (Kinder erben den
+    NuOrb-Proxy der Eltern), flach (Kinder delegieren nicht), keine Selbstfreigabe, kein Wiederanlauf ohne Hook."""
+    if not n:
+        return {"worktree_isolation": False}
+    return {"worktree_isolation": False, "max_spawn_depth": 1, "orchestrator_enabled": False,
+            "subagent_auto_approve": False, "max_concurrent_children": n, "oneshot_max_children": n,
+            "max_iterations": 40, "inherit_mcp_toolsets": False, "auto_resume": False, "gateway_mode": "inline",
+            "child_timeout_seconds": 900}
+
+
+def apply_delegation(cfg: dict, n: int) -> dict:
+    """delegation in die aktiven Plattformen, aus disabled_toolsets heraus, fester Abschnitt (n = 0: unverändert aus)."""
+    cfg["delegation"] = delegation_block(n)
+    if n:
+        for p in ACTIVE_PLATFORMS:
+            cfg["platform_toolsets"][p] = sorted(set(cfg["platform_toolsets"][p]) | {"delegation"})
+        cfg["agent"]["disabled_toolsets"] = [t for t in cfg["agent"]["disabled_toolsets"] if t != "delegation"]
+    return cfg
+
+
+def delegation_problems(cfg: dict, n: int) -> list[str]:
+    """Guard: delegation nur wie in delegation_block(n), sonst nichts (auch keine unbekannten Schlüssel)."""
+    d = cfg.get("delegation")
+    raw_pt = cfg.get("platform_toolsets")
+    pt: dict = raw_pt if isinstance(raw_pt, dict) else {}
+    uses = any(isinstance(v, list) and "delegation" in map(str, v) for v in pt.values())
+    ag = cfg.get("agent")
+    dis = ag.get("disabled_toolsets") if isinstance(ag, dict) else None
+    out = []
+    if not n:
+        if uses:
+            out.append(f"platform_toolsets: delegation only with {DELEGATION_ENV} (subagents are off)")
+        if not isinstance(dis, list) or "delegation" not in map(str, dis):
+            out.append("agent.disabled_toolsets must contain delegation (subagents are off)")
+    if not same(d, delegation_block(n)):
+        out.append(f"delegation must be exactly NuOrb's block (worktree_isolation off, {DELEGATION_ENV}={n})")
+    for p, v in pt.items():
+        if isinstance(v, list) and "delegation" in map(str, v) and p not in ACTIVE_PLATFORMS:
+            out.append(f"platform_toolsets.{p}: delegation only on {', '.join(ACTIVE_PLATFORMS)}")
+    return out
+
+
 def render_config(old=None) -> dict:
     """Coding-config.yaml: feste Vorlage, LLM nur über den Proxy (aus old bleibt nur die Rolle)."""
     cfg = {
@@ -143,7 +268,10 @@ def render_config(old=None) -> dict:
                      "degraded_mode": "warn", "env_passthrough": [], "credential_files": [],
                      "sync_back_max_bytes": 1048576},
         "platform_toolsets": {p: (sorted(ALLOWED_TOOLSETS) if p in ACTIVE_PLATFORMS else []) for p in PLATFORMS},
-        "agent": {"disabled_toolsets": list(DISABLED_TOOLSETS)},
+        # image_input_mode text: Das Gateway liest nie selbst Bilddateien oder Bildadressen für das Modell (Review E2)
+        # max_turns: Modellrunden je Lauf, nicht je Aufgabe. Ohne Wert hätte Hermes keine Grenze (Review Bündel B7)
+        "agent": {"disabled_toolsets": list(DISABLED_TOOLSETS), "image_input_mode": "text", "max_turns": MAX_TURNS},
+        "command_allowlist": [],   # keine dauerhaften Freigaben (Review P1)
         "mcp_servers": {},
         "plugins": {"enabled": []},
         "skills": {"inline_shell": False, "external_dirs": []},
@@ -158,14 +286,17 @@ def render_config(old=None) -> dict:
                                      "fail_closed": True}],
                   "post_tool_call": [{"matcher": ".*", "command": f"{POLICY_CMD} post", "timeout": 10}]},
     }
-    return cfg
+    return apply_delegation(cfg, delegation_children())
 
 
-def config_problems(cfg) -> list[str]:
+def config_problems(cfg, delegation: int | None = None) -> list[str]:
     """Erlaubnisliste für die Coding-config.yaml (Guard). Leer = darf starten."""
     if not isinstance(cfg, dict):
         return ["config.yaml is empty or not a mapping"]
     out: list[str] = []
+    n_deleg = delegation_children() if delegation is None else delegation   # Gate E
+    allowed_sets = ALLOWED_TOOLSETS | ({"delegation"} if n_deleg else set())
+    must_disable = set(DISABLED_TOOLSETS) - ({"delegation"} if n_deleg else set())
 
     def d(k) -> dict:
         v = cfg.get(k)
@@ -207,15 +338,15 @@ def config_problems(cfg) -> list[str]:
             sets = v if isinstance(v, list) else None
             if sets is None:
                 out.append(f"platform_toolsets.{p} must be a list")
-            elif not set(map(str, sets)) <= ALLOWED_TOOLSETS:
-                out.append(f"platform_toolsets.{p}: only {sorted(ALLOWED_TOOLSETS)} ({sorted(set(map(str, sets)) - ALLOWED_TOOLSETS)})")
+            elif not set(map(str, sets)) <= allowed_sets:
+                out.append(f"platform_toolsets.{p}: only {sorted(allowed_sets)} ({sorted(set(map(str, sets)) - allowed_sets)})")
             elif sets and p not in ACTIVE_PLATFORMS:
                 out.append(f"platform_toolsets.{p} must be empty (only {', '.join(ACTIVE_PLATFORMS)})")
         missing = [p for p in PLATFORMS if p not in pt]
         if missing:
             out.append(f"platform_toolsets without {', '.join(missing[:5])} (every platform explicitly)")
     dis = d("agent").get("disabled_toolsets")
-    if not isinstance(dis, list) or not set(DISABLED_TOOLSETS) <= set(map(str, dis)):
+    if not isinstance(dis, list) or not must_disable <= set(map(str, dis)):
         out.append("agent.disabled_toolsets is missing NuOrb's coding blocks")
     if cfg.get("mcp_servers") not in ({}, None):
         out.append("mcp_servers must be empty (no MCP in the coding profile)")
@@ -232,8 +363,14 @@ def config_problems(cfg) -> list[str]:
     gw = d("gateway")
     if gw.get("multiplex_profiles") is not False or gw.get("auto_multiplex_migration") is not False:
         out.append("gateway.multiplex_profiles and auto_multiplex_migration must be false")
-    if d("delegation").get("worktree_isolation"):
-        out.append("delegation.worktree_isolation must be off")
+    out += delegation_problems(cfg, n_deleg)
+    if d("agent").get("image_input_mode") != "text":
+        out.append("agent.image_input_mode must be text (the gateway must not read image files or addresses)")
+    turns = d("agent").get("max_turns")
+    if type(turns) is not int or not 1 <= turns <= MAX_TURNS:      # 0 und negative Werte heißen bei Hermes unbegrenzt
+        out.append(f"agent.max_turns must be a whole number from 1 to {MAX_TURNS} (model rounds per run)")
+    if cfg.get("command_allowlist", []) != [] or not isinstance(cfg.get("command_allowlist", []), list):
+        out.append("command_allowlist must be empty (no permanent approvals)")
     if d("security").get("allow_lazy_installs"):
         out.append("security.allow_lazy_installs must be off")
     if cfg.get("hooks_auto_accept"):
@@ -677,9 +814,10 @@ def guard(root: str = ROOT, env=os.environ, check_service: bool = True) -> list[
         import yaml  # type: ignore[import-untyped]
         cfg = yaml.safe_load(raw.decode("utf-8"))
     except Exception as exc:   # noqa: BLE001
-        return out + [f"config.yaml not readable ({exc.__class__.__name__})"]
+        return out + delegation_env_problems(env) + [f"config.yaml not readable ({exc.__class__.__name__})"]
     out += config_problems(cfg)
     out += state_problems(root)
+    out += managed_problems(root)
     try:
         read_token()
     except ValueError as exc:
@@ -692,6 +830,7 @@ def guard(root: str = ROOT, env=os.environ, check_service: bool = True) -> list[
                    "proxy server")
     import hermes_guard
     out += hermes_guard.env_problems(env)
+    out += delegation_env_problems(env)
     if check_service and (svc := hermes_guard.service_problem(POLICY_SOCKET)):
         out.append(svc)
     # Gewartet wird nur, wenn sonst alles stimmt (ein anderer Grund lehnt ohnehin sofort ab)

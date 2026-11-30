@@ -65,6 +65,8 @@ Elazar Gershuni, MIT; `piper/tashkeel/model.onnx`, libtashkeel, MIT). NuOrb does
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) by Nous Research, v0.23.4: **MIT** (`/opt/hermes/LICENSE`).
   **Modified in this image (since NuOrb 0.7.4):**
   - `agent/tool_executor.py`, function `_pre_tool_block`: an error in the `pre_tool_call` hook dispatch blocks the tool call instead of letting it run. Patch with explanation: `/usr/share/doc/nuorb/patches/hermes_hook_fail_closed.py`, in the repository `docker/patches/`.
+  - `agent/context_references.py`, function `preprocess_context_references_async` (since NuOrb 0.7.8): @-references in user text (`@file:`, `@folder:`, `@git:`, `@diff`, `@staged`, `@url:` and plugin references) are never expanded, the text stays unchanged. Patch with explanation: `/usr/share/doc/nuorb/patches/hermes_no_context_references.py`, in the repository `docker/patches/`.
+  - `gateway/session_pending_controls.py`, method `PendingControls.register` (since NuOrb 0.7.8): an approval prompt also carries its `pattern_key`, but only if it is the key of a NuOrb card (exact format). All other prompts are unchanged, and Hermes never decides by this field. Patch with explanation: `/usr/share/doc/nuorb/patches/hermes_approval_pattern_key.py`, in the repository `docker/patches/`.
   - Added `/opt/hermes/plugins/nuorb_guard` (NuOrb, MIT): blocks tool calls while NuOrb's policy hook is not registered.
   - `/etc/cont-init.d/015-supervise-perms` (since NuOrb 0.7.8): replaced by NuOrb's version of the Hermes script (MIT). It skips the `nuorb-*` services, so the group `hermes` never gets control of them.
   Everything else in `/opt/hermes` is unchanged. The image label `org.nuorb.hermes.modified` says the same.

@@ -464,6 +464,37 @@ class SandboxLesend(unittest.TestCase):
             reg.create("S2", "sandbox", "y", existing=True)
 
 
+class RemoteEingaben(unittest.TestCase):
+    """Fund aus M24: $ passt auch vor einem Zeilenumbruch am Ende, so kam er bis in die known_hosts-Zeile."""
+
+    def test_host_umbruch_zone_und_zahlen_abgelehnt(self):
+        for h in ("nas\n", "192.168.1.50\n", "fe80::1%eth0", "fe80::1%x\nboese ssh-ed25519 AAAA", "fe80::1% ", "2130706433",
+                  "0x7f000001", "0X7F.1", "127.1", "nas.0x1"):
+            with self.subTest(host=h), self.assertRaises(pj.ProjectError):
+                pj.check_host(h)
+        for h, soll in (("NAS.lan", "nas.lan"), ("192.168.1.50", "192.168.1.50"), ("fd00::1", "fd00::1"), ("host1", "host1"), ("nas.4u", "nas.4u")):
+            self.assertEqual(pj.check_host(h), soll)
+
+    def test_muster_passen_nur_auf_den_ganzen_text(self):
+        src = (APP / "nuorb_projects.py").read_text(encoding="utf-8")
+        self.assertNotRegex(src, r"_(TOKEN|USER|HOST|ID_R|ID_P|SCP)\.match\(")
+        self.assertIsNone(pj._USER.fullmatch("diag\n"))
+
+    def test_ecdsa_ohne_oder_mit_falschen_schluesseldaten(self):
+        def s(b):
+            return len(b).to_bytes(4, "big") + b
+
+        def zeile(typ, *teile):
+            return f"{typ} {base64.b64encode(s(typ.encode()) + b''.join(teile)).decode()}"
+        for kurve, n in (("nistp256", 65), ("nistp384", 97), ("nistp521", 133)):
+            typ, k = f"ecdsa-sha2-{kurve}", kurve.encode()
+            self.assertEqual(pj.parse_host_key(zeile(typ, s(k), s(b"\x04" + b"x" * (n - 1))))[0], typ)
+            for teile in ((), (s(k),), (s(k), s(b"")), (s(b"nistp999"), s(b"\x04" + b"x" * (n - 1))),
+                          (s(k), s(b"\x02" + b"x" * (n - 1))), (s(k), s(b"\x04" + b"x" * n)), (s(k), s(b"\x04" + b"x" * (n - 1)), b"!")):
+                with self.subTest(kurve=kurve, teile=[len(t) for t in teile]), self.assertRaises(pj.ProjectError):
+                    pj.parse_host_key(zeile(typ, *teile))
+
+
 class RemoteZweistufig(unittest.TestCase):
     def test_vorschau_dann_bestaetigen(self):
         reg, _, d = umgebung()

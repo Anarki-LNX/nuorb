@@ -23,6 +23,7 @@
     <div id="cdApproval" class="note" hidden>
       <p><strong data-t="appr_title">Approval needed</strong></p>
       <table><tbody id="cdApprFacts"></tbody></table>
+      <div id="cdApprPreview" role="status"></div>
       <p class="muted" data-t="appr_note">Allow runs exactly this one action. Deny stops it; the task continues without it.</p>
       <p>
         <button class="btn primary" id="cdOnce" type="button" data-t="appr_once">Allow once</button>
@@ -71,10 +72,9 @@
     <div class="row"><label for="cdNTitle" data-t="f_title">Title</label><input id="cdNTitle" maxlength="200" autocomplete="off"></div>
     <div class="row"><label for="cdNPrompt" data-t="f_prompt">Instruction</label><textarea id="cdNPrompt" rows="5" maxlength="32768"></textarea></div>
     <details><summary data-t="budget">Budget (suggestion)</summary>
-      <p class="muted" data-t="budget_note">Suggested limits. When one is reached the task pauses and waits for you. Local models cost nothing.</p>
+      <p class="muted" data-t="budget_note">Suggested limits. When one is reached the task pauses and waits for you. Local models cost nothing. Model rounds cannot be limited per task, only per run (agent.max_turns, 200 in coding). Every resume starts a new run.</p>
       <div class="row"><label for="cdBTokens" data-t="b_tokens">Tokens</label><input id="cdBTokens" class="mono" inputmode="numeric" maxlength="9"></div>
       <div class="row"><label for="cdBMinutes" data-t="b_minutes">Run time (minutes)</label><input id="cdBMinutes" class="mono" inputmode="numeric" maxlength="6"></div>
-      <div class="row"><label for="cdBSteps" data-t="b_steps">Model steps</label><input id="cdBSteps" class="mono" inputmode="numeric" maxlength="6"></div>
       <div class="row"><label for="cdBTools" data-t="b_tools">Tool calls</label><input id="cdBTools" class="mono" inputmode="numeric" maxlength="6"></div>
     </details>
     <p><button class="btn primary" id="cdCreate" type="button" data-t="create">Start task</button> <span id="cdNMsg" class="muted"></span></p>

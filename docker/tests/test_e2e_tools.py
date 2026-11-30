@@ -1,8 +1,10 @@
 """Review Welle 3 W14: die Prüfskripte selbst prüfen. Kein falsches OK bei gescheitertem docker exec, fehlendem Pfad
-oder anderem Fehler; Testregeln werden auch bei Abbruch zurückgesetzt. Ohne Docker: ein Ersatz-„docker“ im PATH bzw.
-die Funktionen direkt. Die Skripte selbst laufen nur gegen Testcontainer (nicht hier)."""
+oder anderem Fehler. Ohne Docker: ein Ersatz-„docker“ im PATH bzw. die Funktionen direkt. Ganze Skriptläufe mit Abbruch
+in jedem Abschnitt stehen in test_e2e_abbruch.py, Sicherung und Rücknahme in test_e2e_guard.py (X9)."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -14,6 +16,7 @@ import sys
 import time
 import unittest
 
+import _ersatz
 from _lade import DOCKER, lade, temp_ordner
 
 T = temp_ordner("e2e-tools")
@@ -26,8 +29,9 @@ YAML_DIR = os.path.dirname(os.path.dirname(YAML.origin)) if YAML and YAML.origin
 
 
 def bash(skript: str, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    """Immer abgeschottet (_ersatz.py): ohne Ersatzprogramm gibt es hier gar kein docker."""
     return subprocess.run(["bash", "-c", skript, "bash", *args], capture_output=True, text=True, timeout=30,
-                          env={**os.environ, **(env or {})})
+                          env={**_ersatz.umgebung(_ersatz.werkzeuge()), **(env or {})})
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash fehlt")
@@ -38,19 +42,21 @@ class StrengePruefungen(unittest.TestCase):
     def setUpClass(cls):
         cls.bin = T / "bin"
         cls.bin.mkdir(exist_ok=True)
-        (cls.bin / "docker").write_text(
-            "#!/bin/bash\n"
+        _ersatz.schreibe(
+            cls.bin / "docker", "#!/bin/bash\n"
             'printf "%s\\n" "$*" | tail -n 1 >> "$FAKE_LOG"\n'
-            'art="${@: -2:1}"\n'
+            'if [[ " $* " == *" - vermerk 0123456789ab probe "* ]]; then cat > /dev/null; echo "${FAKE_VERMERK-OK}"; exit; fi\n'
+            'art="${@: -3:1}"\n'
             'if [ "$art" = exists ]; then a="$FAKE_EXISTS"; else a="$FAKE_PROBE"; fi\n'
             '[ -n "$a" ] || exit 1\n'
             'printf "%b\\n" "$a"\n')
-        (cls.bin / "docker").chmod(0o755)
 
     def lauf(self, befehl, exists="DA", antwort="", **env):
-        r = bash(f'C=test; ok() {{ echo "OK $1"; }}; fail() {{ echo "FAIL $1"; }}; . "$1"; {befehl}', str(LIB),
-                 env={"PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_EXISTS": exists, "FAKE_PROBE": antwort,
-                      "FAKE_LOG": str(T / "docker.log"), **env})
+        umgebung = _ersatz.umgebung(self.bin, _ersatz.werkzeuge(), FAKE_EXISTS=exists, FAKE_PROBE=antwort,
+                                    FAKE_LOG=str(T / "docker.log"), **env)
+        _ersatz.pruefe(umgebung, self.bin / "docker")
+        r = bash(f'C=test; ok() {{ echo "OK $1"; }}; fail() {{ echo "FAIL $1"; }}; . "$1"; E2E_RUN=0123456789ab; {befehl}', str(LIB),
+                 env=umgebung)
         return r.stdout.strip()
 
     def test_denied_nur_bei_ablehnung_und_vorhandenem_pfad(self):
@@ -60,6 +66,18 @@ class StrengePruefungen(unittest.TestCase):
         for exists, antwort in (("", "DENIED"), ("FEHLT", "DENIED"), ("ERR:EACCES", "DENIED"),   # Pfad nicht nachgewiesen
                                 ("DA", ""), ("DA", "ERR:ENOENT"), ("DA", "ERR:ENXIO"), ("DA", "Traceback")):
             self.assertTrue(self.lauf(f, exists, antwort).startswith("FAIL X"), (exists, antwort))
+
+    def test_anlegen_nur_mit_vermerk_im_protokoll(self):
+        f = "denied X hermes create /d"
+        self.assertEqual(self.lauf(f, antwort="DENIED"), "OK X")
+        for v in ("", "FEHLER gibt es schon"):
+            self.assertTrue(self.lauf(f, antwort="DENIED", FAKE_VERMERK=v).startswith("FAIL X"), v)
+            self.assertIn("nicht anlegbar", self.lauf("denied_in X hermes /d/a nuorb", "FEHLT", "DENIED", FAKE_VERMERK=v))
+
+    def test_falle_ohne_angabe_bekommt_leeres_json(self):
+        aus = self.lauf('e2e_g() { printf "%s|" "$@" >&2; echo OK; }; e2e_trap_link a /p /z 2>&1; '
+                        'e2e_trap_link b /p /z \'{"datei": "weg"}\' 2>&1')
+        self.assertEqual(aus, 'falle|a|/p|/z|hermes|{}|falle|b|/p|/z|hermes|{"datei": "weg"}|')
 
     def test_denied_in_mit_ersatzdatei(self):
         f = "denied_in X hermes /d/auth.json nuorb"
@@ -84,8 +102,8 @@ class StrengePruefungen(unittest.TestCase):
             self.assertTrue(self.lauf(f, antwort=a).startswith("FAIL X"), a)
 
     def test_schalter_overlay_pflicht(self):
-        self.assertEqual(self.lauf("skip_coding X", NUORB_E2E_REQUIRE_CODING="0"), "SKIP X")
-        self.assertTrue(self.lauf("skip_coding X", NUORB_E2E_REQUIRE_CODING="1").startswith("FAIL X"))
+        self.assertEqual(self.lauf("skip_coding 13 X", NUORB_E2E_REQUIRE_CODING="0"), "SKIP [13] X")
+        self.assertTrue(self.lauf("skip_coding 13 X", NUORB_E2E_REQUIRE_CODING="1").startswith("FAIL [13] X"))
         for name in ("sec-e2e-files.sh", "sec-e2e-policy.sh", "sandbox-e2e.sh"):
             t = (TOOLS / name).read_text()
             self.assertIn("skip_coding ", t, name)
@@ -100,8 +118,8 @@ class StrengePruefungen(unittest.TestCase):
         os.mkfifo(d / "fifo")
 
         def p(art, pfad):
-            return subprocess.run([sys.executable, "-I", "-c", probe, art, str(pfad)], capture_output=True, text=True,
-                                  timeout=10).stdout.strip()
+            return subprocess.run([sys.executable, "-I", "-c", probe, art, str(pfad), "0123456789ab"], capture_output=True,
+                                  text=True, timeout=10).stdout.strip()
         self.assertEqual((p("exists", d / "auf"), p("exists", d / "weg")), ("DA", "FEHLT"))
         for art in ("read", "write"):
             self.assertEqual((p(art, d / "auf"), p(art, d / "weg")), ("OPEN", "ERR:ENOENT"))
@@ -152,58 +170,51 @@ class Skripte(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash fehlt")
-class TestregelZurueck(unittest.TestCase):
-    """change_rules, restore_rules und der trap aus sec-e2e-policy.sh, ohne Container (as_root läuft lokal)."""
+class HermesGateways(unittest.TestCase):
+    """Abschnitt 5 von sec-e2e-files.sh: Gegenproben zu den Hermes-Gateways (Benutzer und Fähigkeiten)."""
 
-    def setUp(self):
-        self.d = T / self._testMethodName
-        self.d.mkdir()
-        self.rules, self.bak = self.d / "rules.json", self.d / ".bak"
-        self.rules.write_text("ORIGINAL\n")
-        self.rules.chmod(0o640)
+    GW = "HERMES-GATEWAY gateway run"
+    NULL, VOLL = "0" * 16, "0" * 15 + "1"
+    DIENSTE = [(10010, "admin_main.py"), (10010, "ui_main.py"), (10010, "nuorb_llmproxy.py"), (10011, "nuorb_policyd.py"),
+               (10000, "nuorb_hfs.py"), (10000, "stt_router.py")]
 
-    def lauf(self, befehl):
-        t = (TOOLS / "sec-e2e-policy.sh").read_text()
-        fn = t[t.index("RULES=/opt/nuorb-policy/rules.json"):t.index("trap 'exit 129' HUP") + len("trap 'exit 129' HUP")]
-        fn = fn.replace("RULES=/opt/nuorb-policy/rules.json", f"RULES={self.rules}", 1) \
-            .replace("RULES_BAK=/opt/nuorb-policy/.rules.e2e-original", f"RULES_BAK={self.bak}", 1)
-        self.assertNotIn("/opt/nuorb-policy/", fn)
-        return bash(f'set -uo pipefail; C=x; as_root() {{ "$@"; }}; {fn}\n{befehl}')
+    @classmethod
+    def setUpClass(cls):
+        cls.t = (TOOLS / "sec-e2e-files.sh").read_text()
 
-    AENDERN = """change_rules 'printf "TEST\\n" > "$0"' || exit 9; [ "$(cat "$RULES")" = TEST ] || exit 8; """
+    def lauf(self, overlay, *gateways):
+        fn = self.t[self.t.index("while read -r u e pr a c; do"):self.t.index('rm -f "$PROCS"\n')]
+        f = T / "prozesse"
+        zeilen = [(u, self.NULL, n) for u, n in self.DIENSTE] + [(u, caps, self.GW) for u, caps in gateways]
+        f.write_text("".join(f"{u} {caps} {caps} {self.NULL} {n}\n" for u, caps, n in zeilen))
+        r = bash('PROCS=$1; C=x; docker() { echo "$OVERLAY"; }; ok() { :; }; bad() { echo "BAD $1"; }; ' + fn, str(f),
+                 env={"OVERLAY": overlay})
+        self.assertEqual(r.stderr, "")
+        return r.stdout
 
-    def pruefe(self):
-        self.assertEqual(self.rules.read_text(), "ORIGINAL\n")
-        self.assertEqual(self.rules.stat().st_mode & 0o777, 0o640)
-        self.assertEqual(os.listdir(self.d), ["rules.json"])
+    def test_gegenproben(self):
+        n, v = self.NULL, self.VOLL
+        self.assertEqual(self.lauf("", (10000, n)), "")
+        self.assertEqual(self.lauf("1", (10000, n), (10020, n)), "")
+        self.assertIn("Sprach-Gateway (uid 10000) nicht gefunden", self.lauf(""))
+        self.assertIn("Sprach-Gateway (uid 10000) nicht gefunden", self.lauf("1", (10020, n)))
+        self.assertIn("Coding-Gateway (uid 10020) nicht gefunden", self.lauf("1", (10000, n)))
+        for overlay in ("", "1"):
+            gut = [(10000, n)] + ([(10020, n)] if overlay else [])
+            for uid in (10010, 0):                        # falscher Benutzer, root (ohne und mit Fähigkeiten)
+                self.assertIn(f"uid {uid} statt 10000", self.lauf(overlay, *gut, (uid, n)))
+                self.assertIn(f"uid {uid} statt 10000", self.lauf(overlay, *gut, (uid, v)))
+            self.assertIn("Fähigkeiten bei uid 10000", self.lauf(overlay, *gut, (10000, v)))
+        self.assertIn("Fähigkeiten bei uid 10020", self.lauf("1", (10000, n), (10020, v)))
+        self.assertIn("uid 10020 statt 10000", self.lauf("", (10000, n), (10020, n)))
 
-    def test_normal_und_zweimal(self):
-        r = self.lauf(self.AENDERN + "restore_rules || exit 7; " + self.AENDERN + "restore_rules; exit 0")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.pruefe()
-
-    def test_abbruch_und_signale(self):
-        for ende, rc in (("exit 3", 3), ("kill -TERM $$; sleep 5", 143), ("kill -INT $$; sleep 5", 130),
-                         ("kill -HUP $$; sleep 5", 129), ('echo "$GIBT_ES_NICHT"', None)):
-            with self.subTest(ende):
-                r = self.lauf(self.AENDERN + ende)
-                self.assertNotEqual(r.returncode, 0)
-                if rc:
-                    self.assertEqual(r.returncode, rc, r.stderr)
-                self.pruefe()
-
-    def test_aenderung_scheitert(self):
-        r = self.lauf("change_rules 'printf HALB > \"$0\"; false' && exit 9; exit 0")
-        self.assertEqual(r.returncode, 0)
-        self.pruefe()
-
-    def test_rest_eines_harten_abbruchs_wird_nie_ueberschrieben(self):
-        self.bak.write_text("ORIGINAL\n")            # kill -9 in einem früheren Lauf: Testregel noch aktiv
-        self.bak.chmod(0o640)
-        self.rules.write_text("ALTE TESTREGEL\n")
-        r = self.lauf("change_rules 'printf NEU > \"$0\"' && exit 9; exit 0")
-        self.assertEqual(r.returncode, 0)
-        self.pruefe()                                # der trap stellt das Original wieder her
+    def test_erkennung_vor_dem_kuerzen(self):
+        zeile = next(z for z in self.t.splitlines() if 'c="HERMES-GATEWAY gateway run"' in z)
+        for befehl, gilt in (("/opt/hermes/.venv/bin/python -c " + "x" * 200 + " gateway run --no-supervise", True),
+                             ("/bin/sh /run/s6/basedir/scripts/rc.init top hermes gateway run", False),
+                             ("/opt/hermes/.venv/bin/python -c pass", False)):
+            r = bash(f'f=$1; c=rest; {zeile}; echo "$c"', befehl)
+            self.assertEqual(r.stdout.strip(), self.GW if gilt else "rest", befehl)
 
 
 @unittest.skipUnless(YAML_DIR, "PyYAML fehlt")
@@ -234,6 +245,7 @@ class W1Bausteine(unittest.TestCase):
         self.d = T / self._testMethodName
         for n in ("data", "state", "admin"):
             (self.d / n).mkdir(parents=True, mode=0o700)
+        (self.d / "state/send.gate").touch(0o600)      # wie nuorb-init beim ersten Start (Bündel B3)
         self.url = f"http://127.0.0.1:{self.port}/v1"
         self.cfg, self.tg = self.d / "data/config.yaml", self.d / "state/targets.json"
         self.cfg.write_text(f"# Kommentar bleibt\nproviders:\n  pc-ollama:\n    api: {self.url}\nmodel: {{}}\n")
@@ -255,64 +267,91 @@ class W1Bausteine(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         return r.stdout.strip()
 
-    def test_ablauf_und_zuruecksetzen(self):
-        vorher = self.cfg.read_bytes()
+    def test_bestaetigen_umlenken_entfernen(self):
         self.assertEqual(self.w1("state"), f"BEREIT {self.url}")
-        self.assertEqual(self.w1("confirm"), "OK")          # schon vor dem Test bestätigt: muss genau so zurückkommen
-        ziele = self.tg.read_bytes()
-        self.assertEqual((self.w1("cfg-begin"), self.w1("begin")), ("OK", "OK"))
-        self.assertNotIn("local", json.loads(self.tg.read_text())["targets"])
-        cid, token = self.w1("issue").split()
-        self.assertTrue(cid.startswith("c_") and token.startswith("nuorbp_"))
-        self.assertEqual(self.w1("confirm"), "OK")
-        self.assertEqual(self.w1("cfg-set", "http://127.0.0.1:9/v1"), "OK")
-        self.assertIn("http://127.0.0.1:9/v1", self.cfg.read_text())
-        self.assertIn("ABGELEHNT", self.w1("confirm"))      # dort lauscht niemand
-        self.assertEqual((self.w1("cfg-end"), self.w1("end"), self.w1("revoke")), ("OK", "OK", "OK"))
-        self.assertEqual((self.cfg.read_bytes(), self.cfg.stat().st_mode & 0o777), (vorher, 0o640))
-        self.assertEqual((self.tg.read_bytes(), self.tg.stat().st_mode & 0o777), (ziele, 0o600))
-        self.assertEqual(sorted(os.listdir(self.d / "data")), ["config.yaml"])
-        self.assertNotIn(".targets.e2e-original", os.listdir(self.d / "state"))
-        self.assertEqual(self.w1("state"), f"BEREIT {self.url}")
-        self.assertEqual((self.w1("cfg-end"), self.w1("end")), ("OK nichts gesichert",) * 2)
-
-    def test_fehlende_targets_json_fehlt_danach_wieder(self):
-        self.assertEqual((self.w1("begin"), self.w1("confirm")), ("OK", "OK"))
-        self.assertTrue(self.tg.exists())
-        self.assertEqual(self.w1("end"), "OK")
+        self.assertEqual(self.w1("remove-plan"), "NICHTS")  # nichts bestätigt: legt auch nichts an
         self.assertFalse(self.tg.exists())
+        self.assertEqual(self.w1("confirm"), "OK")
+        self.assertIn("local", json.loads(self.tg.read_text())["targets"])
+        sha = self.w1("cfg-sha", "http://127.0.0.1:9/v1")
+        self.assertEqual(self.w1("cfg-set", "http://127.0.0.1:9/v1", sha), "OK")
+        self.assertEqual((hashlib.sha256(self.cfg.read_bytes()).hexdigest(), self.cfg.stat().st_mode & 0o777), (sha, 0o640))
+        self.assertIn("ABGELEHNT", self.w1("confirm"))      # dort lauscht niemand
+        self.assertIn("weicht schon vor dem Test ab", self.w1("state"))
+        vorher = self.tg.read_bytes()
+        plan = self.w1("remove-plan")
+        self.assertEqual(self.tg.read_bytes(), vorher, "der Plan ändert nichts")
+        self.tg.write_bytes(base64.b64decode(plan, validate=True))       # so schreibt ihn e2e_guard.py setzen
+        self.assertNotIn("local", json.loads(self.tg.read_text())["targets"])
+        self.assertEqual((self.w1("remove-plan"), len(json.loads(self.tg.read_text())["rev"])), ("NICHTS", 32))
 
-    def test_unbekannter_ausgangszustand_aendert_nichts(self):
-        self.assertEqual((self.w1("begin"), self.w1("cfg-begin")), ("OK", "OK"))
-        for c in ("begin", "cfg-begin"):
-            self.assertIn("Ausgangszustand unbekannt", self.w1(c))
-        self.assertIn("NICHT", self.w1("state"))
-        # jemand anders ändert config.yaml: weder cfg-set noch cfg-end überschreiben sie, die Sicherung bleibt
-        self.cfg.write_text("providers: {}\n")
-        for a in (("cfg-set", "http://127.0.0.1:9/v1"), ("cfg-end",)):
-            self.assertTrue(self.w1(*a).startswith("FEHLER"), a)
-        self.assertEqual(self.cfg.read_text(), "providers: {}\n")
-        self.assertIn(".config.yaml.e2e-w1", os.listdir(self.d / "data"))
-        # ebenso targets.json mit einem weiteren Ziel
-        fremd = {"schema": 1, "targets": {"ep:neu": {"url": "http://127.0.0.1:1/v1", "cloud": False, "owner": [0],
-                                                     "confirmed": 1}}}
-        self.tg.write_text(json.dumps(fremd))
-        self.tg.chmod(0o600)
-        self.assertTrue(self.w1("end").startswith("FEHLER"))
-        self.assertEqual(json.loads(self.tg.read_text()), fremd)
+    def test_fremde_aenderung_an_config_yaml_bleibt(self):
+        sha = self.w1("cfg-sha", "http://127.0.0.1:9/v1")
+        fremd = f"providers:\n  pc-ollama:\n    api: {self.url}\nneu: 1\n"
+        self.cfg.write_text(fremd)
+        self.assertIn("nebenbei geändert", self.w1("cfg-set", "http://127.0.0.1:9/v1", sha))
+        self.assertEqual(self.cfg.read_text(), fremd)
+
+    def test_zugaenge_nur_nach_eigenem_namen(self):
+        a, b = "e2e-w1-0123456789ab", "e2e-sec-ba9876543210"
+        self.assertEqual(self.w1("zugaenge"), "KEINE")
+        cid, token = self.w1("issue", a).split()
+        self.assertTrue(cid.startswith("c_") and token.startswith("nuorbp_"))
+        self.w1("issue", b)
+        self.assertIn("schon aktiv", self.w1("issue", a))
+        self.assertEqual(self.w1("zugaenge"), f"{b} {a}")
+        self.assertEqual((self.w1("revoke", a), self.w1("revoke", a)), ("OK", "OK"))
+        self.assertEqual(self.w1("zugaenge"), b)
+        for c in ("issue", "revoke"):
+            self.assertTrue(self.w1(c, "mein-echter-zugang").startswith("FEHLER"))
+        self.assertEqual(self.w1("revoke", b), "OK")
+        self.assertEqual(self.w1("zugaenge"), "KEINE")
+
+    def test_rolle_nur_wenn_routing_json_fehlt(self):
+        (self.d / "state/routes.json").unlink()             # wie nach einer Ersteinrichtung
+        self.assertEqual(self.w1("state"), f"ROLLE {self.url} mock-nuorb")
+        self.assertEqual(self.w1("role-set", "mock-nuorb"), "OK")
+        r = self.d / "admin/routing.json"
+        self.assertEqual((json.loads(r.read_text())["roles"]["coding"]["target"], r.stat().st_mode & 0o777), ("local", 0o600))
+        self.assertEqual(self.w1("state"), f"BEREIT {self.url}")
+        vorher = r.read_bytes()
+        self.assertIn("gibt es schon", self.w1("role-set", "anderes"))
+        self.assertEqual(r.read_bytes(), vorher)
+        r.write_text(json.dumps({"schema": 1, "roles": {}, "fallback": []}))     # vorhanden, aber ohne coding
+        self.assertTrue(self.w1("state").startswith("NICHT Rolle coding hat kein Ziel, und routing.json gibt es schon"))
 
     def test_ohne_voraussetzungen_nicht_bereit(self):
         self.routing("openai")
-        self.assertIn("zeigt nicht nur auf das lokale Gehirn", self.w1("state"))
+        self.assertIn("schon anders zugewiesen", self.w1("state"))
         self.routing("local")
         self.cfg.write_text("providers:\n  pc-ollama:\n    api: http://127.0.0.1:9/v1\n")
         self.assertIn("nicht der Mock", self.w1("state"))
-        self.w1("issue")
-        self.cfg.write_text(f"providers:\n  pc-ollama:\n    api: {self.url}\n")
-        self.assertIn("aktiver Zugang e2e-w1", self.w1("state"))
-        self.assertEqual(self.w1("revoke"), "OK")
-        self.assertTrue(self.w1("state").startswith("BEREIT"))
         self.assertFalse(self.tg.exists())
+        self.assertEqual(os.listdir(self.d / "admin"), [])
+
+    def test_lauscher_schreibt_in_neue_datei(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        f = self.d / "anfragen"
+        p = subprocess.Popen([sys.executable, "-I", "-c", (TOOLS / "w1_e2e.py").read_text(), "lausche", str(port), str(f), "x"],
+                             env={**os.environ, "NUORB_E2E_APP": str(DOCKER / "app")}, stdout=subprocess.DEVNULL)
+        try:
+            import urllib.request
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            for _ in range(100):
+                try:
+                    opener.open(f"http://127.0.0.1:{port}/a", data=b"marke", timeout=5).close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            self.assertEqual([json.loads(z)[2] for z in f.read_text().splitlines()], ["marke"])
+        finally:
+            p.kill()
+            p.wait(5)
+        f.write_text("fremd")                               # vorhandene Datei: nie überschreiben
+        self.assertTrue(self.w1("lausche", str(port), str(f), "x").startswith("FEHLER"))
+        self.assertEqual(f.read_text(), "fremd")
 
     def test_mock_zaehlt_marken(self):
         import urllib.request
@@ -347,12 +386,33 @@ class W1Bausteine(unittest.TestCase):
 
     def test_verdrahtet(self):
         t = (TOOLS / "sec-e2e-files.sh").read_text()
-        self.assertIn("trap w1_trap EXIT", t)
-        self.assertLess(t.index("W1_ACTIVE=1\n"), t.index("w1 nuorb begin"))
-        self.assertLess(t.index("w1 hermes cfg-begin"), t.index("W1_ACTIVE=1\n"))
-        for teil in ("503 unconfirmed", "503 address_changed", "Benutzer von NuOrb oder Hermes", "targets.json nuorb 0600",
-                     "Audit-Eintrag der Panel-Route sind hier NICHT geprüft"):
+        for teil in ("503 unconfirmed", "503 address_changed", "503 listener", "Benutzer von NuOrb oder Hermes",
+                     "check_confirm_file targets.json da", "check_confirm_file fingerprint.key da",
+                     "check_confirm_file .lock da", "VORAUSSETZUNG: Während des Laufs bestätigt niemand", "der Audit-Eintrag der Panel-Route sind hier NICHT geprüft"):
             self.assertIn(teil, t)
+        # gesichert wird vor der ersten Änderung
+        fn = t[t.index("w1_check() {"):]
+        for davor, danach in (("sichern fingerabdruck ", "sichern targets "), ("sichern targets ", "w1_remove targets"), ("sichern config ", "w1_remove targets"),
+                              ("vermerk zugang", "nuorb issue"), ("sichern rolle ", "nuorb role-set")):
+            self.assertLess(fn.index(davor), fn.index(danach), davor)
+
+    def test_gemeinsamer_rahmen_ohne_eigenes_aufraeumen(self):
+        for name in ("sec-e2e-files.sh", "sec-e2e-policy.sh", "sandbox-e2e.sh"):
+            t = (TOOLS / name).read_text()
+            self.assertRegex(t, rf'(?m)^e2e_begin "\$[^"]*" {re.escape(name)}')
+            self.assertTrue(t.endswith("\ne2e_finish\n"), name)
+            self.assertNotRegex(t, r"(?m)^\s*trap [^#\n]*EXIT$", name)        # nur der trap der Bibliothek
+            self.assertNotRegex(t, r"rm -rf? [^\n]*(nuorb-quarantine|\"?\$Q\b)", name)
+        # Kein Test verlässt sich auf die Sperrmeldung der Sandbox (2-s-Takt, oft zu kurz sichtbar)
+        self.assertNotIn("docker logs", (TOOLS / "sandbox-e2e.sh").read_text())
+        for name in ("weather-e2e.py", "smarthome-e2e.py"):
+            t = (TOOLS / name).read_text()
+            self.assertLess(t.index("e2e_host.check_urls("), t.index("with lauf:"), name)
+            self.assertLess(t.index("e2e_host.check_urls("), t.index("/api/auth/login"), name)
+            self.assertLess(t.index("lauf.oeffnen("), t.index("/api/setup/apply"), name)
+        self.assertLess(t.index("lauf.oeffnen("), t.index("cat > /opt/data/smarthome.env"))
+        t = (TOOLS / "weather-e2e.py").read_text()
+        self.assertLess(t.index('"falle", lauf.run, "cache"'), t.index("rm -f {CONF}/weather.json"))
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash fehlt")

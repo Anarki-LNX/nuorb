@@ -1,0 +1,1 @@
+# Absichtlich leer: gatee.sh gibt Compose diese Datei mit --env-file, damit eine lokale docker/.env nie mitwirkt.

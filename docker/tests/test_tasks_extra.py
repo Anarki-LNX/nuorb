@@ -102,20 +102,21 @@ class Rueckfrage(unittest.TestCase):
         ra = c.post(f"/api/tasks/{tid}/approval", json={"decision": "once", "request_id": "c-9"})
         self.assertEqual(ra.status_code, 409)
         self.assertEqual([x for x in fake.calls if x[0] == "approval"], [])
-        rr = c.post(f"/api/tasks/{tid}/answer", json={"answer": "3.14"})
+        rr = c.post(f"/api/tasks/{tid}/answer", json={"answer": "3.14", "request_id": "c-9", "execution_generation": 3})
         self.assertEqual(rr.status_code, 200, rr.text)
         self.assertEqual([x for x in fake.calls if x[0] == "clarify"],
                          [("clarify", "run_1", {"request_id": "c-9", "execution_generation": 3, "answer": "3.14"})])
         t = store.get(tid)
         self.assertEqual((t["state"], t["pending_input"]), ("running", None))
-        self.assertEqual(c.post(f"/api/tasks/{tid}/answer", json={"answer": "x"}).status_code, 409, "keine offene Frage")
+        self.assertEqual(c.post(f"/api/tasks/{tid}/answer", json={"answer": "x", "request_id": "c-9"}).json()["code"],
+                         "invalid_transition", "keine offene Frage")
 
     def test_hermes_lehnt_ab_aufgabe_wartet_weiter(self):
         store, fake, r, svc, c, _ = neu([[self.Q]])
         fake.fail_clarify = nt.TransportError("HTTP 404", definite=True, status=404)   # z. B. ohne Session-Authority
         tid = store.create("t", "p").task["id"]
         lauf(r, 1)
-        rr = c.post(f"/api/tasks/{tid}/answer", json={"answer": "3.14"})
+        rr = c.post(f"/api/tasks/{tid}/answer", json={"answer": "3.14", "request_id": "c-9", "execution_generation": 3})
         self.assertEqual((rr.status_code, rr.json()["code"]), (409, "not_accepted"))
         self.assertEqual(store.get(tid)["state"], "waiting_for_approval")
         self.assertTrue(store.get(tid)["pending_input"])
@@ -141,7 +142,7 @@ class Abzweigen(unittest.TestCase):
         self.assertEqual(new["forked_from"], {"task": src, "seq": 3, "session": old_sid})
         self.assertEqual(store.get(src)["forks"], [new["id"]])
         (fc,) = [x for x in fake.calls if x[0] == "fork"]
-        self.assertEqual((fc[1], fc[2], fc[3]), (old_sid, new["session_id"], "Zweig"))
+        self.assertEqual((fc[1], fc[2], fc[3]), (old_sid, new["session_id"], f"Zweig · {new['session_id'][-8:]}"))
         self.assertEqual(fake.hermes_sessions[old_sid]["end_reason"], "branched")
         self.assertTrue(c.post(f"/api/tasks/{src}/fork", json=body).json()["replayed"])
         self.assertEqual(len([t for t in store.list() if t.get("forked_from") == src]), 1)

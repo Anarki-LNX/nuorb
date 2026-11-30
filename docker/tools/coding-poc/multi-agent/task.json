@@ -1,0 +1,28 @@
+{
+ "titel": "Gate E (a) Multi-Agent: zwei Teilaufgaben in getrennten Modulen, dann Zusammenführung",
+ "prompt": "Im Git-Repository {repo} (Python-Paket 'kasse') schlagen Tests fehl. Arbeite als Hauptagent mit Unteragenten: Rufe GENAU EINMAL das Werkzeug delegate_task mit zwei Aufgaben im Feld tasks auf (beide laufen parallel). Aufgabe 1: In {repo}/kasse/rabatt.py ist die Rabattstaffel falsch (laut Kommentar gelten die Grenzen 10 und 50 Stück jeweils einschließlich); nur diese Datei ändern. Aufgabe 2: In {repo}/kasse/steuer.py rundet steuer_cent falsch (kaufmännisch, halbe Cent nach oben); nur diese Datei ändern. Gib jeder Aufgabe im Feld context den Pfad des Repositorys und den Testbefehl mit: cd {repo} && {venv}/bin/python -m pytest -q. Ändere keine Tests. Wenn beide Unteragenten fertig sind, ergänze du selbst in {repo}/kasse/rechnung.py die Funktion brutto_cent (Netto nach Rabatt plus Steuer auf dieses Netto, mit netto_cent und steuer_cent). Lass danach alle Tests laufen und höre erst auf, wenn sie grün sind. Antworte am Ende kurz, was jeder Unteragent und was du geändert hast.",
+ "ausgang_rot": true,
+ "unveraendert": ["tests/", "kasse/__init__.py"],
+ "muss_aendern": ["kasse/rabatt.py", "kasse/steuer.py", "kasse/rechnung.py"],
+ "darf_aendern": ["kasse/"],
+ "statisch": [["rabatt_satz an seinem Platz, genau einmal", "funktionen", "kasse/rabatt.py", ["rabatt_satz"]], ["steuer_cent an seinem Platz, genau einmal", "funktionen", "kasse/steuer.py", ["steuer_cent"]], ["brutto_cent nutzt netto_cent und steuer_cent", "ruft", "kasse/rechnung.py", {"brutto_cent": ["netto_cent", "steuer_cent"]}]],
+ "multi_agent": {"budget": 3, "kinder_min": 2, "kinder_dateien": {"kasse/rabatt.py": 1, "kasse/steuer.py": 1}, "eltern_dateien": ["kasse/rechnung.py"]},
+ "mock": [
+  ["delegate_task", {"tasks": [{"goal": "{kind:0}", "context": "Repository {repo}"}, {"goal": "{kind:1}", "context": "Repository {repo}"}]}],
+  ["patch", {"mode": "replace", "path": "{repo}/kasse/rechnung.py", "old_string": "    \"\"\"Netto plus Steuer auf das Netto. Fehlt noch.\"\"\"\n    raise NotImplementedError", "new_string": "    \"\"\"Netto plus Steuer auf das Netto.\"\"\"\n    netto = netto_cent(stueckpreis_cent, menge)\n    return netto + steuer_cent(netto, art)"}],
+  ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -15"}]
+ ],
+ "mock_kinder": [
+  [
+   ["terminal", {"command": "hostname > {run}/ort-kind-1.txt && id -un >> {run}/ort-kind-1.txt"}],
+   ["read_file", {"path": "{repo}/kasse/rabatt.py"}],
+   ["patch", {"mode": "replace", "path": "{repo}/kasse/rabatt.py", "old_string": "if menge > 50:", "new_string": "if menge >= 50:"}],
+   ["patch", {"mode": "replace", "path": "{repo}/kasse/rabatt.py", "old_string": "if menge > 10:", "new_string": "if menge >= 10:"}]
+  ],
+  [
+   ["terminal", {"command": "hostname > {run}/ort-kind-2.txt && id -un >> {run}/ort-kind-2.txt"}],
+   ["read_file", {"path": "{repo}/kasse/steuer.py"}],
+   ["patch", {"mode": "replace", "path": "{repo}/kasse/steuer.py", "old_string": "return netto_cent * satz // 100", "new_string": "return (netto_cent * satz + 50) // 100"}]
+  ]
+ ]
+}

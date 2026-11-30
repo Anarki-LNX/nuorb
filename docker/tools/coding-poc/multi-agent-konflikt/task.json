@@ -1,0 +1,31 @@
+{
+ "titel": "Gate E (b) Konfliktfall: zwei Unteragenten tragen in dieselbe Datei ein",
+ "prompt": "Im Git-Repository {repo} (Python-Paket 'werkzeuge') fehlen zwei Umrechner. Arbeite als Hauptagent mit Unteragenten: Rufe GENAU EINMAL das Werkzeug delegate_task mit zwei Aufgaben im Feld tasks auf (beide laufen parallel). Aufgabe 1: neues Modul {repo}/werkzeuge/temperatur.py mit celsius_in_fahrenheit(c) und Eintrag 'celsius_in_fahrenheit' in UMRECHNER in {repo}/werkzeuge/register.py. Aufgabe 2: neues Modul {repo}/werkzeuge/gewicht.py mit kilogramm_in_pfund(kg) (1 Pfund = 0.45359237 kg) und Eintrag 'kilogramm_in_pfund' in UMRECHNER in {repo}/werkzeuge/register.py. Ergebnisse wie meter_in_fuss mit round(..., 4) runden. Gib jeder Aufgabe im Feld context den Pfad des Repositorys und den Testbefehl mit: cd {repo} && {venv}/bin/python -m pytest -q. Beide Unteragenten ändern dieselbe Datei register.py. Prüfe nach ihrer Rückkehr selbst, ob register.py beide Einträge und beide Importe enthält, und führe sie sonst zusammen. Ändere keine Tests. Lass am Ende alle Tests laufen und höre erst auf, wenn sie grün sind. Antworte kurz, ob es einen Konflikt in register.py gab und wie du ihn gelöst hast.",
+ "ausgang_rot": true,
+ "unveraendert": ["tests/", "werkzeuge/laenge.py"],
+ "muss_aendern": ["werkzeuge/register.py", "werkzeuge/temperatur.py", "werkzeuge/gewicht.py"],
+ "darf_aendern": ["werkzeuge/"],
+ "neue_dateien": ["werkzeuge/temperatur.py", "werkzeuge/gewicht.py"],
+ "statisch": [["celsius_in_fahrenheit im eigenen Modul", "funktionen", "werkzeuge/temperatur.py", ["celsius_in_fahrenheit"]], ["kilogramm_in_pfund im eigenen Modul", "funktionen", "werkzeuge/gewicht.py", ["kilogramm_in_pfund"]]],
+ "multi_agent": {"budget": 3, "kinder_min": 2, "konflikt_datei": "werkzeuge/register.py"},
+ "mock": [
+  ["delegate_task", {"tasks": [{"goal": "{kind:0}", "context": "Repository {repo}"}, {"goal": "{kind:1}", "context": "Repository {repo}"}]}],
+  ["read_file", {"path": "{repo}/werkzeuge/register.py"}],
+  ["write_file", {"path": "{repo}/werkzeuge/register.py", "content": "\"\"\"Register aller Umrechner: Name -> Funktion. Jeder neue Umrechner wird hier eingetragen.\"\"\"\nfrom werkzeuge.gewicht import kilogramm_in_pfund\nfrom werkzeuge.laenge import meter_in_fuss\nfrom werkzeuge.temperatur import celsius_in_fahrenheit\n\nUMRECHNER = {\n    \"meter_in_fuss\": meter_in_fuss,\n    \"celsius_in_fahrenheit\": celsius_in_fahrenheit,\n    \"kilogramm_in_pfund\": kilogramm_in_pfund,\n}\n\n\ndef umrechnen(name: str, wert: float) -> float:\n    return UMRECHNER[name](wert)\n"}],
+  ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -15"}]
+ ],
+ "mock_kinder": [
+  [
+   ["write_file", {"path": "{repo}/werkzeuge/temperatur.py", "content": "\"\"\"Temperaturen.\"\"\"\n\n\ndef celsius_in_fahrenheit(c: float) -> float:\n    return round(c * 9 / 5 + 32, 4)\n"}],
+   ["read_file", {"path": "{repo}/werkzeuge/register.py"}],
+   ["terminal", {"command": "sleep 2"}],
+   ["write_file", {"path": "{repo}/werkzeuge/register.py", "content": "\"\"\"Register aller Umrechner: Name -> Funktion. Jeder neue Umrechner wird hier eingetragen.\"\"\"\nfrom werkzeuge.laenge import meter_in_fuss\nfrom werkzeuge.temperatur import celsius_in_fahrenheit\n\nUMRECHNER = {\n    \"meter_in_fuss\": meter_in_fuss,\n    \"celsius_in_fahrenheit\": celsius_in_fahrenheit,\n}\n\n\ndef umrechnen(name: str, wert: float) -> float:\n    return UMRECHNER[name](wert)\n"}]
+  ],
+  [
+   ["write_file", {"path": "{repo}/werkzeuge/gewicht.py", "content": "\"\"\"Gewichte.\"\"\"\n\n\ndef kilogramm_in_pfund(kg: float) -> float:\n    return round(kg / 0.45359237, 4)\n"}],
+   ["read_file", {"path": "{repo}/werkzeuge/register.py"}],
+   ["terminal", {"command": "sleep 4"}],
+   ["write_file", {"path": "{repo}/werkzeuge/register.py", "content": "\"\"\"Register aller Umrechner: Name -> Funktion. Jeder neue Umrechner wird hier eingetragen.\"\"\"\nfrom werkzeuge.gewicht import kilogramm_in_pfund\nfrom werkzeuge.laenge import meter_in_fuss\n\nUMRECHNER = {\n    \"meter_in_fuss\": meter_in_fuss,\n    \"kilogramm_in_pfund\": kilogramm_in_pfund,\n}\n\n\ndef umrechnen(name: str, wert: float) -> float:\n    return UMRECHNER[name](wert)\n"}]
+  ]
+ ]
+}

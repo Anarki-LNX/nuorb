@@ -1,0 +1,218 @@
+[
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(1234.5)",
+  "erwartet": "1.234,50 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(0)",
+  "erwartet": "0,00 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(0.1234)",
+  "erwartet": "0,12 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(12500)",
+  "erwartet": "12.500,00 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(-1234567.891)",
+  "erwartet": "-1.234.567,89 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(-0.5)",
+  "erwartet": "-0,50 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(-3)",
+  "erwartet": "-3,00 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(1000000)",
+  "erwartet": "1.000.000,00 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(1)",
+  "erwartet": "1,00 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(999)",
+  "erwartet": "999,00 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(1000)",
+  "erwartet": "1.000,00 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(-1)",
+  "erwartet": "-1,00 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(0.1)",
+  "erwartet": "0,10 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(12.345)",
+  "erwartet": "12,35 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(-98765.4321)",
+  "erwartet": "-98.765,43 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(10000000.0)",
+  "erwartet": "10.000.000,00 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(2.5)",
+  "erwartet": "2,50 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = euro(3.5)",
+  "erwartet": "3,50 €"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(1234.5)",
+  "erwartet": "123.450,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(0)",
+  "erwartet": "0,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(0.1234)",
+  "erwartet": "12,3 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(12500)",
+  "erwartet": "1.250.000,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(-1234567.891)",
+  "erwartet": "-123.456.789,1 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(-0.5)",
+  "erwartet": "-50,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(-3)",
+  "erwartet": "-300,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(1000000)",
+  "erwartet": "100.000.000,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(1)",
+  "erwartet": "100,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(999)",
+  "erwartet": "99.900,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(1000)",
+  "erwartet": "100.000,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(-1)",
+  "erwartet": "-100,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(0.1)",
+  "erwartet": "10,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(12.345)",
+  "erwartet": "1.234,5 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(-98765.4321)",
+  "erwartet": "-9.876.543,2 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(10000000.0)",
+  "erwartet": "1.000.000.000,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(2.5)",
+  "erwartet": "250,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = prozent(3.5)",
+  "erwartet": "350,0 %"
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(1234.5)",
+  "erwartet": "1.234 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(0)",
+  "erwartet": "0 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(0.1234)",
+  "erwartet": "0 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(12500)",
+  "erwartet": "12.500 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(-1234567.891)",
+  "erwartet": "-1.234.568 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(-0.5)",
+  "erwartet": "-0 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(-3)",
+  "erwartet": "-3 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(1000000)",
+  "erwartet": "1.000.000 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(1)",
+  "erwartet": "1 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(999)",
+  "erwartet": "999 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(1000)",
+  "erwartet": "1.000 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(-1)",
+  "erwartet": "-1 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(0.1)",
+  "erwartet": "0 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(12.345)",
+  "erwartet": "12 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(-98765.4321)",
+  "erwartet": "-98.765 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(10000000.0)",
+  "erwartet": "10.000.000 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(2.5)",
+  "erwartet": "2 Stk."
+ },
+ {
+  "code": "from bericht import euro, prozent, stueck\nergebnis = stueck(3.5)",
+  "erwartet": "4 Stk."
+ }
+]

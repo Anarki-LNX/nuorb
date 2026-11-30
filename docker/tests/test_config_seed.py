@@ -27,7 +27,7 @@ try:
     from ruamel.yaml import YAML
     import yaml  # type: ignore[import-untyped]  # types-PyYAML nicht in der CI
 except ImportError:   # lokal ohne ruamel (CI und Image haben es)
-    YAML = None
+    YAML = None  # type: ignore[misc,assignment]  # nur mit installiertem ruamel ein Typ
 
 # Auszug in der Form des Seeds: Abschnitt nur mit Schlüsseln außerhalb der Liste, lange Kommentare, danach weiter
 AUSZUG = """\
@@ -110,6 +110,30 @@ class SeedDurchFirstRun(unittest.TestCase):
                                                                      "  model: deepseek-chat\n"))
         self.pruefe(texte)
         self.assertEqual(yaml.safe_load(texte[0])["delegation"], {"provider": "deepseek", "model": "deepseek-chat"})
+
+
+class Rundengrenze(unittest.TestCase):
+    """Security-Review Bündel B7: agent.max_turns im Sprachprofil nur als Vorgabe. Werte aus v0.7.7 bleiben beim Update,
+    in beiden Modi und auch nach mehreren Starts."""
+
+    def nach_update(self, cfg: dict, mode: str) -> dict:
+        for _ in range(3):
+            jc.apply_tools_policy(cfg, mode, [])
+            self.assertEqual(jc.config_exec_problems(cfg, mode == "narrow"), [], "Guard startet")
+        return cfg
+
+    def test_vorgabe_nur_ohne_wert(self):
+        for mode in ("narrow", "extended"):
+            for cfg in ({"model": {"default": "x"}}, {"agent": {"reasoning_effort": "low"}}):
+                self.assertEqual(self.nach_update(cfg, mode)["agent"].get("max_turns"), 200)
+
+    def test_vorhandener_wert_bleibt(self):
+        for mode in ("narrow", "extended"):
+            for wert in (500, 1, 90, 1000, 0, -1, 12.0, "unlimited", "90", None):
+                cfg = self.nach_update({"agent": {"max_turns": wert, "reasoning_effort": "low"}}, mode)
+                self.assertEqual((cfg["agent"].get("max_turns", "fehlt"), cfg["agent"]["reasoning_effort"]), (wert, "low"), mode)
+                cfg = self.nach_update({"max_turns": wert}, mode)      # alte Schreibweise, Hermes liest sie genauso
+                self.assertEqual(cfg["agent"].get("max_turns", "fehlt"), wert, mode)
 
 
 class LeereAbschnitte(unittest.TestCase):

@@ -94,6 +94,21 @@ Ab v0.7.8 liegt NuOrbs eigener Zustand (Admin-Zugang, gekoppelte Geräte, Zertif
 `nuorb_state`. Die compose.yaml ab v0.7.8 bindet es ein; mit einer älteren compose.yaml startet v0.7.8 nicht
 (der Healthcheck meldet es). `install.sh` holt die passende compose.yaml und sichert beide Volumes vor jedem Update.
 
+### Sperren aufheben (ab v0.7.8)
+
+Scheitert ein Widerruf (etwa bei voller Platte), sperrt NuOrb zur Sicherheit, auch über einen Neustart hinweg. Zuerst die
+Ursache beheben, dann die Sperre aufheben. Dabei werden die betroffenen Zugänge widerrufen, danach alles neu ausgeben.
+
+* **KI-Zugänge (Sendesperre des LLM-Proxys):** im Admin-Panel unter „KI-Zugänge“ alle Zugänge widerrufen und das Senden
+  wieder erlauben.
+* **Geräte (Kopplung der Smartphones):** auf dem Server, Containername bei Bedarf anpassen:
+  `docker exec -u nuorb nuorb /opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_devices.py unlock --confirm`.
+  Das widerruft alle Geräte, danach neu koppeln. Ohne gesetzte Sperre meldet der Befehl einen Fehler und ändert nichts.
+
+`install.sh --rollback` prüft beide Sperren vor jeder Änderung und bricht ab, wenn eine gesetzt, verloren oder unklar ist
+(mit `--yes` oder ohne Terminal immer, sonst nur nach einer eigenen Rückfrage mit Standard Nein). Der Grund: Die Sicherung
+stammt von vor dem Update, ihre Sperren sind offen, und alte Zugänge und Geräte wären wieder gültig.
+
 ### Umstieg von einer älteren Installation (bis v0.6.x)
 
 Ab v0.7.0 tragen Volumes, Pfade, Umgebungsvariablen und Dienste durchgehend den Namen NuOrb. Bestehende Installationen
@@ -132,6 +147,12 @@ einmal neu koppeln.
   Werkzeugaufruf. Ein Fehler beim Prüfen blockiert den Aufruf, statt ihn durchzulassen (schmaler Patch an Hermes,
   offengelegt in `patches/` und im Image-Label `org.nuorb.hermes.modified`). Kann der Hook seine Regeln nicht lesen,
   brauchen Aktionen mit Wirkung eine Bestätigung.
+* **Keine @-Verweise im Text (ab v0.7.8):** Verweise wie `@file:`, `@folder:` oder `@url:` im Text bleiben normaler Text.
+  Hermes würde sie sonst ohne Werkzeugaufruf durch Inhalte ersetzen, an NuOrbs Regeln vorbei (zweiter schmaler Patch an
+  Hermes, ebenso offengelegt).
+* **Einmal erlauben in Aufgaben (ab v0.7.8):** Eine Freigabe gilt nur für genau den angezeigten Aufruf. Damit NuOrb ihn
+  zuordnen kann, gibt Hermes den Schlüssel von NuOrbs Karten intern weiter (dritter schmaler Patch an Hermes, ebenso
+  offengelegt). Geräte und Panel sehen ihn nicht.
 * **Getrennte Benutzer (ab v0.7.4):** Hermes und damit alle Werkzeuge des Sprachmodells laufen als `hermes`, ohne
   Fähigkeiten. Admin-Panel und Oberfläche laufen als eigener Benutzer `nuorb`. Die Geheimnisse von NuOrb (Admin-Passwort,
   Sitzungen, interne Schlüssel, CA- und Server-Schlüssel, gekoppelte Geräte) gehören nur `nuorb`. Eine eingeschleuste
@@ -338,6 +359,14 @@ If the hook is not active in a running Hermes, the `nuorb_guard` plugin blocks e
 check blocks the call instead of letting it through (a small patch to Hermes, disclosed in `patches/` and in the image
 label `org.nuorb.hermes.modified`). If the hook cannot read its rules, actions with an effect need a confirmation.
 
+**No @-references in text (from v0.7.8):** references such as `@file:`, `@folder:` or `@url:` in a message stay plain
+text. Hermes would otherwise replace them with content without a tool call, bypassing NuOrb's rules (a second small
+patch to Hermes, disclosed in the same places).
+
+**Allow once in tasks (from v0.7.8):** an approval only covers the exact call that is shown. So that NuOrb can match it,
+Hermes passes on the key of NuOrb's cards internally (a third small patch to Hermes, disclosed in the same places).
+Devices and the panel do not see it.
+
 **Separate users (from v0.7.4):** Hermes and all tools of the language model run as `hermes` without capabilities, the
 admin panel and the UI as their own user `nuorb`. NuOrb's secrets (admin password, sessions, internal keys, CA and
 server keys, paired devices) belong to `nuorb` only, so an injected instruction cannot read them even with the shell
@@ -356,6 +385,15 @@ automatic check off under “About”, or completely with `NUORB_UPDATE_CHECK=0`
 **Smart home (optional):** off by default. Enter Home Assistant / ioBroker access under “Smart Home” in the admin panel (or put
 `/opt/data/smarthome.env` in place and set `NUORB_SMARTHOME=1`). Reading needs no confirmation, switching always shows a
 confirmation card. Reliable with Claude; with a local model it is limited (turn off `tools.tool_search`).
+
+**Releasing locks (from v0.7.8):** if revoking fails (for example on a full disk), NuOrb locks for safety, also across
+restarts. Fix the cause first, then release the lock. This revokes the affected access, then issue everything again.
+LLM access: in the admin panel under "AI access", revoke all access and allow sending again. Devices: on the server
+(adjust the container name if needed) `docker exec -u nuorb nuorb /opt/nuorb/venv/bin/python -I
+/opt/nuorb/app/nuorb_devices.py unlock --confirm`, then pair the devices again. Without a lock the command reports an
+error and changes nothing. `install.sh --rollback` checks both locks before changing anything and stops if one is set,
+lost or unclear (always with `--yes` or without a terminal, otherwise only after its own question that defaults to no),
+because the backup holds the state from before the update, with open locks and old access valid again.
 
 **Troubleshooting:** enter the IP of the computer running Ollama, even if it is the same PC (start Ollama with `OLLAMA_HOST=0.0.0.0`); `.local` names often don't resolve inside the container.
 No network inside the container (setup says “no internet connection”, often ufw with `DEFAULT_FORWARD_POLICY="DROP"`):

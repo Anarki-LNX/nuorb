@@ -99,6 +99,15 @@ def name_text(n) -> str:
     return str(n or "")
 
 
+class _KeineWeiterleitung(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):   # urllib naehme den Schluessel mit
+        return None
+
+
+# Review 3b X1: der Zugangsschluessel geht nur an die eingetragene Adresse, nie ueber HTTP_PROXY und Verwandte
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _KeineWeiterleitung)
+
+
 def http(methode, url, daten=None, kopf=None, timeout=8):
     h = {"Accept": "application/json"}
     h.update(kopf or {})
@@ -107,7 +116,7 @@ def http(methode, url, daten=None, kopf=None, timeout=8):
         body = json.dumps(daten).encode()
         h["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=h, method=methode)
-    with urllib.request.urlopen(req, timeout=timeout) as a:
+    with _OPENER.open(req, timeout=timeout) as a:
         roh = a.read()
     try:
         return json.loads(roh or b"null")

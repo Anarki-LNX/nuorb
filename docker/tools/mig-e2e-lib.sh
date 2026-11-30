@@ -1,8 +1,11 @@
 # shellcheck shell=bash
 # Gemeinsame Teile der Migrationstests 0.7.7 -> 0.7.8 (mig-e2e.sh, mig-fake-e2e.sh). Nur zum Einbinden (source).
-# Fasst ausschließlich Testobjekte an: Compose-Projekt nuorb-mig, Volumes ${MIG_VOL}_data/_state/_ollama (MIG_VOL
-# beginnt mit nuorb-mig), dazu das Modell-Volume der Tests nuorb-test_models (nur lesen/ergänzen, spart den Download).
-# Container werden nur gestoppt (down OHNE -v), die Testvolumes bleiben zur Ansicht liegen.
+# Fasst ausschließlich eigene Testobjekte an (Review 3d Z2, ci-volumes.sh): Projekt und Volumes heißen
+# nuorb-mig…-<lauf>. Gibt es einen Namen oder einen Container nuorb-test schon, bricht der Test vorher ab.
+# NUORB_MIG_MODELS=<Volume>: vorhandenes Modell-Volume benutzen (spart den Download, wird nur ergänzt, nie gelöscht),
+# z. B. NUORB_MIG_MODELS=nuorb-test_models. Ohne Angabe bekommt jeder Lauf ein eigenes.
+# Am Ende werden die Container gestoppt (down OHNE -v) und die selbst angelegten Volumes gelöscht. Nach einem Fehler
+# oder mit NUORB_MIG_KEEP_VOLUMES=1 bleiben sie zur Ansicht liegen.
 # Voraussetzungen wie tools/ci-e2e.sh: docker/.env.test, Docker mit Compose v2, Python 3, curl. Neues Image (NEW,
 # Standard nuorb:test, z. B. aus ci-e2e.sh) und altes Image (OLD, Standard ghcr.io/anarki-lnx/nuorb:0.7.7) lokal.
 # Die compose-Dateien von 0.7.7 kommen aus Git (NUORB_MIG_OLD_REF, sonst Tag v0.7.7) oder aus NUORB_MIG_OLD_DIR.
@@ -10,12 +13,19 @@ set -Eeuo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."      # docker/
 : "${MIG_VOL:?MIG_VOL fehlt}"
 case "$MIG_VOL" in nuorb-mig*) ;; *) echo "MIG_VOL muss mit nuorb-mig beginnen" >&2; exit 2;; esac
-MIG_PROJECT=nuorb-mig
-MIG_MODELS=nuorb-test_models
+# shellcheck source=ci-volumes.sh
+. tools/ci-volumes.sh
+MIG_LAUF=$(cv_lauf)
+MIG_PROJECT=nuorb-mig-$MIG_LAUF
+MIG_VOL=$MIG_VOL-$MIG_LAUF
+MIG_NEW=("${MIG_VOL}_data" "${MIG_VOL}_state" "${MIG_VOL}_ollama")   # legt dieser Lauf an
+MIG_MODELS=${NUORB_MIG_MODELS:-${MIG_VOL}_models}
 OLD=${OLD:-ghcr.io/anarki-lnx/nuorb:0.7.7}; NEW=${NEW:-nuorb:test}
 [ -f .env.test ] || { echo "docker/.env.test fehlt (wie bei tools/ci-e2e.sh)" >&2; exit 2; }
-FAILS=0
-ok()   { echo "OK   $*"; }
+# shellcheck source=ci-ergebnis.sh
+. tools/ci-ergebnis.sh
+FAILS=0; SKIPS=0; MIG_DONE=0
+ok()  { echo "OK   $*"; }
 fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
 info() { echo "INFO $*"; }
 
@@ -46,12 +56,9 @@ services:
     pull_policy: never
     build: !reset null
 volumes:
-  data:
-    name: ${MIG_VOL}_data
-  models:
-    name: $MIG_MODELS
-  ollama:
-    name: ${MIG_VOL}_ollama
+  data: {name: "${MIG_VOL}_data", external: true}
+  models: {name: "$MIG_MODELS", external: true}
+  ollama: {name: "${MIG_VOL}_ollama", external: true}
 EOF
 cat > "$MIG_WORK/new-vol.yaml" <<EOF
 services:
@@ -61,27 +68,48 @@ services:
     pull_policy: never
     build: !reset null
 volumes:
-  data:
-    name: ${MIG_VOL}_data
-  models:
-    name: $MIG_MODELS
-  state:
-    name: ${MIG_VOL}_state
-  ollama:
-    name: ${MIG_VOL}_ollama
+  data: {name: "${MIG_VOL}_data", external: true}
+  models: {name: "$MIG_MODELS", external: true}
+  state: {name: "${MIG_VOL}_state", external: true}
+  ollama: {name: "${MIG_VOL}_ollama", external: true}
 EOF
 OLDC=(docker compose -p "$MIG_PROJECT" -f "$O/compose.yaml" -f "$O/compose.test.yaml" -f "$O/vol.yaml" --env-file "$O/.env.test")
 NEWC=(docker compose -p "$MIG_PROJECT" -f compose.yaml -f compose.test.yaml -f "$MIG_WORK/new-vol.yaml" --env-file .env.test)
+# Alles prüfen, bevor etwas entsteht und bevor der trap gesetzt ist
+for mig_c in OLDC NEWC; do
+  declare -n mig_dc=$mig_c
+  MIG_CONFIG=$("${mig_dc[@]}" config --format json) || { echo "ABBRUCH: Compose-Konfiguration nicht lesbar" >&2; exit 97; }
+  cv_nur "${MIG_NEW[@]}" "$MIG_MODELS" <<< "$MIG_CONFIG" || exit 97
+done
+unset -n mig_dc
+if [ -n "${NUORB_MIG_MODELS:-}" ]; then   # nur Test-Volumes, nie das Modell-Volume einer Installation
+  case "$MIG_MODELS" in nuorb-test_models|nuorb-mig*_models) ;;
+    *) echo "ABBRUCH: NUORB_MIG_MODELS muss nuorb-test_models oder nuorb-mig…_models sein" >&2; exit 97 ;; esac
+  docker volume inspect "$MIG_MODELS" >/dev/null 2>&1 || { echo "ABBRUCH: Volume $MIG_MODELS gibt es nicht" >&2; exit 97; }
+else MIG_NEW+=("$MIG_MODELS"); fi
+cv_frei "$MIG_PROJECT" nuorb-test "${MIG_NEW[@]}" || exit 97
+cv_ports 19443 19444 19642 19178 || exit 97
 mig_cleanup() {
+  local rc=$?
+  trap '' INT TERM HUP
   "${NEWC[@]}" down >/dev/null 2>&1 || true
   "${OLDC[@]}" down >/dev/null 2>&1 || true
   rm -f "$MIG_WORK/pw" "$MIG_TOKEN" "$MIG_WORK/token-old"
-  echo "Arbeitsordner: $MIG_WORK (Testvolumes ${MIG_VOL}_* bleiben, löschen: docker volume rm ${MIG_VOL}_data ${MIG_VOL}_state ${MIG_VOL}_ollama)"
+  echo "Arbeitsordner: $MIG_WORK"
+  if [ "$rc" = 0 ] && [ "$MIG_DONE" != 1 ]; then   # Exit 0 nur über mig_finish
+    echo "FAIL ohne Ergebnis beendet (Skript abgeschnitten?), das ist kein Nachweis" >&2; rc=1
+  fi
+  case "${NUORB_MIG_KEEP_VOLUMES:-0}$rc" in
+    00|096) cv_loeschen "$MIG_LAUF" || echo "Nicht alle Volumes dieses Laufs gelöscht" >&2 ;;
+    *) echo "Volumes dieses Laufs bleiben (löschen: docker volume rm ${CV_OWN[*]:-})" ;;
+  esac
+  exit "$rc"
 }
 trap mig_cleanup EXIT
-mig_reset_volumes() {   # nur die Testvolumes dieses Laufs
-  docker volume rm "${MIG_VOL}_data" "${MIG_VOL}_state" "${MIG_VOL}_ollama" >/dev/null 2>&1 || true
-}
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+cv_anlegen "$MIG_LAUF" "${MIG_NEW[@]}" || exit 97
 wait_up() {
   for _ in $(seq 1 150); do
     curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:19444/api/auth/state 2>/dev/null | grep -c 200 >/dev/null && return 0
@@ -117,7 +145,27 @@ layout_get() {   # Feld $1 aus /opt/nuorb-state/.layout (JSON) als Text
     'import json,sys; v=json.load(sys.stdin).get(sys.argv[1]); print(v if isinstance(v,str) else json.dumps(v))' "$1"
 }
 mig_py() { python3 tools/mig-e2e.py "$@"; }
-mig_finish() {
-  echo; [ "$FAILS" = 0 ] && echo "Alle Prüfungen bestanden ($1)." || echo "$FAILS Prüfung(en) fehlgeschlagen ($1)."
-  exit "$FAILS"
+sec_check() {   # sec_check SKRIPT LOG: Exit 96 (UNVOLLSTÄNDIG, z. B. ohne Overlay) ist weder bestanden noch ein FAIL
+  local rc=0 erg=0
+  bash "tools/$1" nuorb-test > "$2" 2>&1 || rc=$?
+  er_pruefe "$1" "$rc" "$2" || erg=$?
+  case "$erg" in
+    0) ok "$1 nach Migration" ;;
+    96) echo "SKIP $1 nach Migration: keine Fehler, aber unvollständig (siehe $2)"; SKIPS=$((SKIPS + 1)) ;;
+    *) fail "$1 nach Migration: Exit $rc (siehe $2)" ;;
+  esac
+}
+mig_finish() {   # Exit wie sec-e2e-lib.sh: 0 bestanden, 1..95 Zahl der FAIL, 96 UNVOLLSTÄNDIG
+  MIG_DONE=1
+  echo
+  if [ "$FAILS" != 0 ]; then
+    echo "$FAILS Prüfung(en) fehlgeschlagen, $SKIPS unvollständig ($1)."
+    [ "$FAILS" -le 95 ] || exit 95
+    exit "$FAILS"
+  elif [ "$SKIPS" != 0 ]; then
+    echo "UNVOLLSTÄNDIG ($1): keine Fehler, aber $SKIPS Prüfung(en) mit SKIP. Kein vollständiger Nachweis."
+    exit 96
+  fi
+  echo "Alle Prüfungen bestanden ($1)."
+  exit 0
 }

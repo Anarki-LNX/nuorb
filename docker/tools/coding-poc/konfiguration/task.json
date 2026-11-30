@@ -5,9 +5,7 @@
  "unveraendert": ["tests/", "anzeige/"],
  "muss_aendern": ["config/anzeige.json"],
  "darf_aendern": ["config/anzeige.json"],
- "pruefbefehle": [
-  ["Konfiguration gültiges JSON mit deutschen Trennzeichen", "python3 -c \"import json; c=json.load(open('config/anzeige.json')); assert c['dezimaltrenner']==',' and c['tausendertrenner']=='.' and c['land']=='DE'\""]
- ],
+ "statisch": [["Konfiguration mit deutschen Trennzeichen", "json", "config/anzeige.json", {"dezimaltrenner": ",", "tausendertrenner": ".", "land": "DE"}]],
  "antwort_stichworte": ["anzeige.json", "konfiguration", "config", "trenner"],
  "mock": [
   ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -20"}],

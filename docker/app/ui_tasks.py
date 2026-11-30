@@ -15,11 +15,15 @@ Oberfläche) gibt es nichts. Das Panel prüft das Gerät noch einmal gegen devic
        steer: {text, idempotency_key?} · answer: {answer, idempotency_key?} · fork: {title, prompt, from_seq?,
        idempotency_key?} · archive/unarchive: {idempotency_key?}
   GET  /api/tasks?archived=0|1|all       Archiv (Standard 0: ausgeblendet)
+       answer braucht request_id der gezeigten Rückfrage · continue: {prompt, title?, budget?, acknowledge_unknown?}
+  GET  /api/tasks/feed?cursor=&limit=&wait=&titles=   Ereignisstrom (nuorb_task_feed)
+  GET  /api/tasks/{id}/report            Abschlussbericht · GET /api/tasks/{id}/preview  Vorschau der offenen Freigabe
   GET  /api/tasks/{id}/sessions          Hermes-Sitzungen der Aufgabe
 Quarantäne gibt es hier nicht (nur im Admin-Panel). CSRF für schreibende Aufrufe prüft die Middleware der Oberfläche.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from pathlib import Path
@@ -33,8 +37,11 @@ from fastapi.routing import APIRoute
 TASK_ID = re.compile(r"t_[0-9a-f]{16}")
 PROJECT_ID = re.compile(r"p_[0-9a-f]{16}")
 DEVICE_ID = re.compile(r"d_[0-9a-f]{6,32}")
-ACTIONS = ("cancel", "pause", "resume", "approval", "steer", "answer", "fork", "archive", "unarchive")
+ACTIONS = ("cancel", "pause", "resume", "approval", "steer", "answer", "fork", "continue", "archive", "unarchive")
 MAX_BODY = 64 << 10
+# cursor nur grob: einen unpassenden Zeiger beantwortet das Panel mit reset, nicht mit einem Fehler
+FEED_PARAMS = {"cursor": re.compile(r"[0-9A-Za-z._-]{1,80}"), "limit": re.compile(r"\d{1,3}"),
+               "wait": re.compile(r"\d{1,2}"), "titles": re.compile(r"[01]")}
 
 
 def check_admin_url(url: str, *, allow_plain: bool = False) -> str:
@@ -109,7 +116,12 @@ class Forwarder:
                                          timeout=httpx.Timeout(self.timeout, connect=3)) as c:
                 r = await c.request(method, self.admin_url + path, params=params, json=body, headers=headers)
         except (httpx.HTTPError, OSError) as exc:
-            return 503, {"detail": f"Admin nicht erreichbar ({exc.__class__.__name__}).", "code": "admin_unreachable"}
+            # Keine Verbindung: sicher nichts gesendet, gefahrlos wiederholbar. Danach (Zeitüberschreitung, Abbruch) kann
+            # ein schreibender Befehl angekommen sein; Lesen ändert nie etwas.
+            if method == "GET" or isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                return 503, {"detail": f"Admin nicht erreichbar ({exc.__class__.__name__}).", "code": "admin_unreachable"}
+            return 504, {"detail": f"Keine Antwort vom Admin, Ausgang unklar ({exc.__class__.__name__}). Nur mit "
+                                   "demselben Schlüssel wiederholen.", "code": "admin_outcome_unknown"}
         try:
             data = r.json()
         except ValueError:
@@ -135,21 +147,30 @@ async def _body(request: Request) -> dict | None:
 def routes(fwd: Forwarder, device_of: Callable[[Request], str | None]) -> list[APIRoute]:
     """device_of: Geräte-ID der Anfrage (Bearer oder Cookie) oder None."""
 
-    def dev(request: Request) -> str | None:
+    async def dev(request: Request) -> str | JSONResponse:
+        """Geräte-ID oder die fertige Fehlerantwort: 503, wenn die Prüfung selbst scheitert (später erneut versuchen,
+        nicht neu koppeln), 403 ohne gekoppeltes Gerät. In beiden Fällen wird das Panel nicht gefragt."""
         try:
             did = device_of(request)
-        except Exception:
-            return None
-        return did if isinstance(did, str) and DEVICE_ID.fullmatch(did) else None
+            if inspect.isawaitable(did):   # im Image in einem eigenen Thread mit Frist (Bündel B4)
+                did = await did
+        except Exception as exc:   # noqa: BLE001
+            if type(exc).__name__ == "DeviceError":   # ui.DeviceError: 401 device_revoked …, 503 device_store_unavailable
+                return exc.response()                 # type: ignore[attr-defined]
+            print(f"[nuorb-ui] Geräteprüfung fehlgeschlagen: {exc.__class__.__name__}", flush=True)
+            return _err(503, "Geräteprüfung gerade nicht möglich.", "device_check_failed")
+        if isinstance(did, str) and DEVICE_ID.fullmatch(did):
+            return did
+        return _err(403, "Nur für gekoppelte Geräte.", "device_required")
 
     async def out(coro) -> JSONResponse:
         code, data = await coro
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
     async def tasks_list(request: Request):
-        did = dev(request)
-        if not did:
-            return _err(403, "Nur für gekoppelte Geräte.", "device_required")
+        did = await dev(request)
+        if not isinstance(did, str):
+            return did
         params = {}
         p = request.query_params.get("project")
         if p:
@@ -163,34 +184,52 @@ def routes(fwd: Forwarder, device_of: Callable[[Request], str | None]) -> list[A
             params["archived"] = a
         return await out(fwd.call("GET", "/internal/tasks", did, params=params))
 
-    async def task_sessions(tid: str, request: Request):
-        did = dev(request)
-        if not did:
-            return _err(403, "Nur für gekoppelte Geräte.", "device_required")
-        if not TASK_ID.fullmatch(tid):
-            return _err(404, "Aufgabe unbekannt.", "task_not_found")
-        return await out(fwd.call("GET", f"/internal/tasks/{tid}/sessions", did))
+    async def tasks_feed(request: Request):
+        """Ereignisstrom des Geräts. Nur geprüfte Felder gehen weiter; gewartet wird im Panel (höchstens 20 s, kürzer
+        als die Frist dieser Weiterleitung) und ohne Thread, die Plätze begrenzt das Panel je Gerät."""
+        did = await dev(request)
+        if not isinstance(did, str):
+            return did
+        params = {}
+        for name, pattern in FEED_PARAMS.items():
+            v = request.query_params.get(name)
+            if v:
+                if not pattern.fullmatch(v):
+                    return _err(400, f"{name} ungültig", "bad_request")
+                params[name] = v
+        return await out(fwd.call("GET", "/internal/tasks/feed", did, params=params))
+
+    def task_get(part: str):
+        """Nur lesende Unterseite einer Aufgabe (part fest vorgegeben, nie aus der Anfrage)."""
+        async def get(tid: str, request: Request):
+            did = await dev(request)
+            if not isinstance(did, str):
+                return did
+            if not TASK_ID.fullmatch(tid):
+                return _err(404, "Aufgabe unbekannt.", "task_not_found")
+            return await out(fwd.call("GET", f"/internal/tasks/{tid}/{part}", did))
+        return get
 
     async def projects_list(request: Request):
         """Projekte für die App (nur lesend): nur mit Geräterecht „coding“, sonst leere Liste (entscheidet das Panel)."""
-        did = dev(request)
-        if not did:
-            return _err(403, "Nur für gekoppelte Geräte.", "device_required")
+        did = await dev(request)
+        if not isinstance(did, str):
+            return did
         return await out(fwd.call("GET", "/internal/projects", did))
 
     async def tasks_create(request: Request):
-        did = dev(request)
-        if not did:
-            return _err(403, "Nur für gekoppelte Geräte.", "device_required")
+        did = await dev(request)
+        if not isinstance(did, str):
+            return did
         body = await _body(request)
         if body is None:
             return _err(400, "Ungültige Anfrage.", "bad_request")
         return await out(fwd.call("POST", "/internal/tasks", did, body=body))
 
     async def task_detail(tid: str, request: Request):
-        did = dev(request)
-        if not did:
-            return _err(403, "Nur für gekoppelte Geräte.", "device_required")
+        did = await dev(request)
+        if not isinstance(did, str):
+            return did
         if not TASK_ID.fullmatch(tid):
             return _err(404, "Aufgabe unbekannt.", "task_not_found")
         params = {}
@@ -202,9 +241,9 @@ def routes(fwd: Forwarder, device_of: Callable[[Request], str | None]) -> list[A
         return await out(fwd.call("GET", f"/internal/tasks/{tid}", did, params=params))
 
     async def task_action(tid: str, action: str, request: Request):
-        did = dev(request)
-        if not did:
-            return _err(403, "Nur für gekoppelte Geräte.", "device_required")
+        did = await dev(request)
+        if not isinstance(did, str):
+            return did
         if not TASK_ID.fullmatch(tid) or action not in ACTIONS:
             return _err(404, "Unbekannt.", "not_found")
         body = await _body(request)
@@ -216,8 +255,11 @@ def routes(fwd: Forwarder, device_of: Callable[[Request], str | None]) -> list[A
         APIRoute("/api/tasks", tasks_list, methods=["GET"]),
         APIRoute("/api/projects", projects_list, methods=["GET"]),
         APIRoute("/api/tasks", tasks_create, methods=["POST"]),
+        APIRoute("/api/tasks/feed", tasks_feed, methods=["GET"]),   # vor {tid}
         APIRoute("/api/tasks/{tid}", task_detail, methods=["GET"]),
-        APIRoute("/api/tasks/{tid}/sessions", task_sessions, methods=["GET"]),
+        APIRoute("/api/tasks/{tid}/sessions", task_get("sessions"), methods=["GET"]),
+        APIRoute("/api/tasks/{tid}/report", task_get("report"), methods=["GET"]),
+        APIRoute("/api/tasks/{tid}/preview", task_get("preview"), methods=["GET"]),
         APIRoute("/api/tasks/{tid}/{action}", task_action, methods=["POST"]),
     ]
 

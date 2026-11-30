@@ -10,6 +10,8 @@ Die neuen Seiten sind eigenständige HTML-Dateien unter /static/docker/, ihre AP
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import datetime as dt
 import base64
 import io
@@ -36,6 +38,7 @@ import update_check as uc  # noqa: E402
 import server as adm  # noqa: E402  (nuorb-admin/server.py)
 import weather_admin  # noqa: E402  (Verwaltungsseite „Wetter“)
 import tasks_api  # noqa: E402  (PK5: persistente Aufgaben, Runner und /api/tasks)
+import panel_chat  # noqa: E402  (M21: Orb im Panel, feste Weiterleitung an die Oberfläche)
 
 weather_admin.TR, weather_admin.LANG = jc.tr, jc.lang
 
@@ -181,7 +184,7 @@ async def tts_test(request: Request):
     d = await adm.body(request)
     text = str(d.get("text") or ("Guten Tag. Alle Systeme sind bereit." if jc.lang() == "de" else "Hello. All systems are ready."))[:300]
     try:
-        async with httpx.AsyncClient(timeout=20, verify=adm.ui_ssl_ctx() if jc.tls_mode() == "selfsigned" else False) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=20, verify=adm.ui_ssl_ctx() if jc.tls_mode() == "selfsigned" else False) as c:
             r = await c.post(f"{adm.UI_URL}/api/tts", json={"text": text}, headers=_internal_headers())
         if r.status_code >= 400:
             raise HTTPException(502, jc.tr("Sprachausgabe nicht erreichbar.", "Speech output not reachable."))
@@ -346,7 +349,7 @@ async def setup_ollama_probe(request: Request):
                 "models": res.get("models") or [], "ctx": res.get("ctx"), "ctx_short": res.get("ctx_short") or [],
                 "warn": res.get("warn") or warn}
     try:   # ältere Verwaltung ohne llm_detect: nur Ollama
-        async with httpx.AsyncClient(timeout=5) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=5) as c:
             v = (await c.get(f"{url}/api/version")).json()
             tags = (await c.get(f"{url}/api/tags")).json()
     except Exception as exc:
@@ -468,7 +471,8 @@ async def setup_apply(request: Request):
     adm.atomic_write(path, ch["text"])
     code, out = await adm.run_hermes("config", "check", timeout=90)
     if code != 0:
-        adm.atomic_write(path, old)
+        with adm.rollback_time():
+            adm.atomic_write(path, old)
         raise HTTPException(500, jc.tr("Hermes lehnt die Konfiguration ab, alte Einstellung wiederhergestellt: ", "Hermes rejected the configuration, previous settings restored: ") + out[-400:])
     saved = ch["saved"]
     if url and isinstance(saved.get("local"), dict):
@@ -500,8 +504,57 @@ def qr_svg_data(text: str) -> str:
     return "data:image/svg+xml;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
+def device_store_error(full: bool = False, exc: Exception | None = None) -> JSONResponse:
+    """Geräteliste nicht verwendbar (503) bzw. voll (507): nie „keine Geräte“ oder „nicht gefunden“. Bei einer belegten
+    Sperre, gesperrten Geräten oder einem gescheiterten Widerruf (B4) sagt der Text, was jetzt gilt."""
+    nd = jc.nuorb_devices
+    text = None
+    if isinstance(exc, nd.RevokeFailed) and not exc.closed:
+        text = jc.tr(f"NICHT WIDERRUFEN ({exc.why}): Das Gerät hat vielleicht noch Zugriff, und die Geräte ließen sich nicht "
+                     f"sicher sperren. Sofort auf dem Server die Oberfläche stoppen (Containername bei Bedarf anpassen): "
+                     f"{nd.STOP_COMMAND} Den Container erst neu starten, wenn der Widerruf gelungen ist.",
+                     f"NOT REVOKED ({exc.why}): the device may still have access, and the devices could not be locked "
+                     f"safely. Stop the interface on the server immediately (adjust the container name if needed): "
+                     f"{nd.STOP_COMMAND} Do not restart the container until the device is revoked.")
+    elif isinstance(exc, nd.RevokeFailed):
+        text = jc.tr(f"Nicht sicher widerrufen ({exc.why}). Alle Geräte sind deshalb gesperrt, auch nach einem Neustart. "
+                     f"Ursache beheben (zum Beispiel volle Platte), danach auf dem Server ausführen (Containername bei Bedarf "
+                     f"anpassen): {nd.UNLOCK_COMMAND} Das widerruft alle Geräte, danach neu koppeln.",
+                     f"Not safely revoked ({exc.why}). All devices are locked because of this, even after a restart. Fix "
+                     f"the cause (for example a full disk), then run on the server (adjust the container name if needed): "
+                     f"{nd.UNLOCK_COMMAND} This revokes all devices. Pair them again afterwards.")
+    elif isinstance(exc, nd.StoreError) and exc.reason == "locked":
+        text = jc.tr(f"Alle Geräte sind gesperrt, weil ein Widerruf gescheitert ist. Ursache beheben, danach auf dem Server "
+                     f"ausführen (Containername bei Bedarf anpassen): {nd.UNLOCK_COMMAND} Das widerruft alle Geräte, "
+                     f"danach neu koppeln.",
+                     f"All devices are locked because revoking a device failed. Fix the cause, then run on the server "
+                     f"(adjust the container name if needed): {nd.UNLOCK_COMMAND} This revokes all devices. Pair them "
+                     f"again afterwards.")
+    elif isinstance(exc, nd.StoreError) and exc.reason == "busy":
+        text = jc.tr("Die Geräteliste ist gerade belegt, nichts sicher geändert. Bitte neu laden und den Stand prüfen.",
+                     "The device list is busy, nothing was safely changed. Please reload and check.")
+    if text:
+        return JSONResponse({"detail": text, "code": "device_store_unavailable"}, status_code=503)
+    if full:
+        return JSONResponse({"detail": jc.tr("Kein Platz für weitere Kopplungen. Alte Widerrufe aufräumen: nuorb_devices.py prune.",
+                                             "No room for more pairings. Remove old revocations: nuorb_devices.py prune."),
+                             "code": "device_store_full"}, status_code=507)
+    return JSONResponse({"detail": jc.tr(
+        "Die Geräteliste (config/devices.json) ist nicht lesbar. Es wurde nichts entkoppelt, alle Geräte warten. Bitte aus "
+        "einer Sicherung zurückholen und die Geräte prüfen, oder mit nuorb_devices.py reset neu beginnen.",
+        "The device list (config/devices.json) cannot be read. Nothing was unpaired, all devices are on hold. Restore it from "
+        "a backup and check the devices, or start over with nuorb_devices.py reset."),
+        "code": "device_store_unavailable"}, status_code=503)
+
+
 async def pairing_new(request: Request):
-    code = jc.new_pairing_code(adm.who(request))
+    try:   # sonst gäbe es einen Code, den niemand einlösen kann
+        await jc.nuorb_devices.in_thread(jc.nuorb_devices.check_room, jc.DEVICES)
+        code = await jc.nuorb_devices.in_thread(jc.new_pairing_code, adm.who(request))
+    except jc.nuorb_devices.StoreError as exc:
+        return device_store_error(exc=exc)
+    except jc.nuorb_devices.StoreFull:
+        return device_store_error(full=True)
     url = public_url(request)
     fp = jc.ca_fingerprint()
     q = {"v": "1", "url": url, "code": code["code"], "name": jc.server_name()}
@@ -517,8 +570,13 @@ async def pairing_new(request: Request):
 
 
 async def pairing_devices(request: Request):
+    try:
+        devs = await jc.nuorb_devices.in_thread(jc.devices)
+    except jc.nuorb_devices.StoreError as exc:
+        return device_store_error(exc=exc)
     out = [{"id": k, **{x: v.get(x) for x in ("name", "platform", "created", "last_seen", "ip")},
-            "coding": v.get("coding") is True} for k, v in jc.devices().items()]
+            **jc.nuorb_devices.rotation_view(v),   # rotated_at, rotation_started: nur Zeiten
+            "coding": v.get("coding") is True} for k, v in devs.items()]
     out.sort(key=lambda x: x.get("last_seen") or "", reverse=True)
     return {"devices": out, "pairing_required": jc.pairing_required(), "fingerprint": jc.ca_fingerprint(),
             "tls": jc.tls_mode()}
@@ -532,7 +590,11 @@ async def pairing_coding(request: Request):
         raise HTTPException(400, jc.tr("coding muss true oder false sein.", "coding must be true or false."))
     if on and d.get("confirm") is not True:
         raise HTTPException(409, jc.tr("Bitte bestätigen (confirm).", "Please confirm (confirm)."))
-    if not jc.set_device_coding(did, on):
+    try:
+        found = await jc.nuorb_devices.in_thread(jc.set_device_coding, did, on)
+    except jc.nuorb_devices.StoreError as exc:
+        return device_store_error(exc=exc)
+    if not found:
         raise HTTPException(404, jc.tr("Gerät nicht gefunden.", "Device not found."))
     adm.audit(adm.who(request), f"Device {did}: coding {'on' if on else 'off'}")
     return {"ok": True, "id": did, "coding": on}
@@ -541,7 +603,15 @@ async def pairing_coding(request: Request):
 async def pairing_revoke(request: Request):
     d = await adm.body(request)
     did = str(d.get("id", ""))
-    if not jc.revoke_device(did):
+    try:
+        found = await jc.nuorb_devices.revoke_in_thread(jc.revoke_device, did)
+    except jc.nuorb_devices.StoreError as exc:
+        if isinstance(exc, jc.nuorb_devices.RevokeFailed):
+            print(f"[nuorb-admin] {exc}", flush=True)
+            with contextlib.suppress(OSError):   # bei voller Platte kann auch das Protokoll scheitern
+                adm.audit(adm.who(request), f"Device unpairing FAILED: {did[:40]}, all devices locked: {exc.closed}")
+        return device_store_error(exc=exc)
+    if not found:
         raise HTTPException(404, jc.tr("Gerät nicht gefunden.", "Device not found."))
     adm.audit(adm.who(request), f"Device unpaired: {did}")
     return {"ok": True}
@@ -620,7 +690,7 @@ async def internal_ui_context(request: Request):
     Anbieter des lokalen Gehirns aus config.yaml, ob Smart Home an ist, die nötigen Schlüssel aus .env und die
     Gedächtnis-Notizen. Nur mit dem vollen internen Token (Middleware des Panels: /internal/)."""
     try:
-        cfg = adm.to_plain(adm.yaml_rt.load(adm.read_text(adm.FILES["config"][0])) or {})
+        cfg = await adm.config_plain()
     except Exception:   # Oberfläche behält dann ihren letzten Stand
         raise HTTPException(503, "config.yaml nicht lesbar") from None
     # Ab v0.7.8 nur der Anbieter des lokalen Gehirns (die Oberfläche fragt nur dessen Status ab) und genau seine Schlüssel,
@@ -790,7 +860,7 @@ async def update_api(request: Request):
 # Bis v0.7.4 eigene Seiten, seit v0.7.5 Bereiche im Admin-Panel: alte Adressen (Lesezeichen, Doku) leiten dorthin um.
 OLD_PAGES = {"einrichtung.html": "einrichtung", "koppeln.html": "koppeln", "wetter.html": "wetter",
              "werkzeuge.html": "werkzeuge", "ueber.html": "ueber"}
-PARTS = set(OLD_PAGES.values()) | {"projekte", "coding", "ki-zugaenge"}   # Fragmente unter parts/ (PK6: projekte, Coding-Bereich: coding, LLM-Proxy: ki-zugaenge; ohne alte Einzelseite)
+PARTS = set(OLD_PAGES.values()) | {"projekte", "coding", "ki-zugaenge", "orb-panel"}   # Fragmente unter parts/ (PK6: projekte, Coding-Bereich: coding, LLM-Proxy: ki-zugaenge, Orb: orb-panel; ohne alte Einzelseite)
 
 
 async def docker_page(request: Request):
@@ -838,8 +908,8 @@ async def change_apply(pid: str, request: Request):
     neu = {}
     if p and p.get("key") == "config" and isinstance(p.get("new"), str):
         try:
-            old_cfg = adm.to_plain(adm.yaml_rt.load(adm.read_text(adm.file_path("config")[0])) or {})
-            new_cfg = adm.to_plain(adm.yaml_rt.load(p["new"]) or {})
+            old_cfg = adm.to_plain(adm.load_yaml(adm.read_text(adm.file_path("config")[0])) or {})
+            new_cfg = adm.to_plain(adm.load_yaml(p["new"]) or {})
             neu = jc.changed_stdio_servers(old_cfg, new_cfg)
         except Exception as exc:   # noqa: BLE001 (Freigabe ist Zusatz, die Änderung selbst geht vor)
             print(f"[nuorb-admin] MCP approval not computed: {exc.__class__.__name__}", flush=True)
@@ -863,7 +933,7 @@ async def mcp_get_plus(request: Request):
     oder freigegeben ist, alles andere schaltet der Guard beim nächsten Start ab. Nur lesend (jc.mcp_allowed)."""
     res = await _ORIG_MCP_GET()
     try:
-        cfg = adm.to_plain(adm.load_config_rt()).get("mcp_servers") or {}
+        cfg = (await adm.config_plain()).get("mcp_servers") or {}
     except Exception:   # noqa: BLE001 (Anzeige: dann ohne Freigabestatus)
         cfg = {}
     own = jc.nuorb_mcp_specs()
@@ -960,6 +1030,18 @@ PROJECT_ROUTES = [   # Reihenfolge: feste Pfade vor {pid}
 ]
 
 
+# ------------------------------------------------------------------ Code-Ansicht (M20-03, M20-05, rein lesend)
+# /api/code/* nur im Panel, keine Route für Geräte. Regeln und Grenzen stehen in nuorb_code_view.py.
+import nuorb_code_view  # noqa: E402
+
+PARTS.add("coding-code")
+CODE_ROUTES = nuorb_code_view.routes(
+    adm, projects_registry,
+    lambda tid, limit: tasks_api.service(adm, project_get=lambda pid: projects_registry().get(pid),
+                                         project_list=lambda: projects_registry().list(include_archived=False)
+                                         ).detail_raw(tid, limit), jc.tr)   # Original nur hier: je Klick und mit Audit
+
+
 # ------------------------------------------------------------------ KI-Zugänge (LLM-Proxy, nuorb-llmproxy)
 # Nur neue Routen unter /api/llm-clients. Panel und Proxy laufen als nuorb und teilen sich den Zustand
 # /opt/nuorb-state/nuorb/llmproxy (clients.json mit Token-Hashes, usage.jsonl, routes.json mit dem Routing je
@@ -967,10 +1049,43 @@ PROJECT_ROUTES = [   # Reihenfolge: feste Pfade vor {pid}
 import nuorb_llmproxy  # noqa: E402
 
 
-async def _llm_clients_call(request: Request, op: str, ref: str | None = None, targets: dict | None = None) -> dict:
-    body = await adm.body(request) if request.method == "POST" else {}
+def _prov_confirmed() -> dict | None:
+    """Review 3b X2: Das Panel stuft Ziele mit denselben bestätigten Adressen ein wie der Proxy. Nicht lesbar: None,
+    dann gilt jedes Ziel als Cloud."""
     try:
-        res = await asyncio.to_thread(nuorb_llmproxy.panel_api, op, body, ref, None, targets)
+        return nuorb_llmproxy.load_targets(nuorb_llmproxy.STATE)
+    except (nuorb_llmproxy.ProxyError, OSError):
+        return None
+
+
+adm.prov_confirmed = _prov_confirmed
+_REVOKE_POOL = concurrent.futures.ThreadPoolExecutor(4, "llm-revoke")
+
+
+async def _llm_clients_call(request: Request, op: str, ref: str | None = None,
+                            targets: dict | None = None) -> dict | JSONResponse:
+    body = await adm.body(request) if request.method == "POST" else {}
+    if op == "target_confirm" and "check" not in body:   # Review 3c Y3: nur bestätigen, was die Seite gezeigt hat
+        raise HTTPException(400, jc.tr("Bitte die Seite neu laden und die Zieladresse prüfen.",
+                                       "Please reload the page and check the target address."))
+    try:
+        if op in ("revoke", "gate_open"):      # B3: eigene Threads mit Frist, nie im gemeinsamen Pool hinter anderem warten.
+            # Ein angenommener Widerruf läuft auch nach einem Abbruch der Anfrage zu Ende (Review C4), auch wartend.
+            res = await jc.nuorb_devices.run_to_completion(
+                _REVOKE_POOL, nuorb_llmproxy.panel_api, op, body, ref, None, targets)
+        else:
+            res = await asyncio.to_thread(nuorb_llmproxy.panel_api, op, body, ref, None, targets)
+    except nuorb_llmproxy.Unsafe as exc:       # B3: sagt, was jetzt gilt. Das Protokoll kann bei voller Platte auch scheitern
+        print(f"[nuorb-admin] KI-Zugänge: {op} nicht sicher ausgeführt: {exc.en}", flush=True)
+        with contextlib.suppress(OSError):
+            adm.audit(adm.who(request), f"LLM proxy {op} FAILED" + (f": {ref}" if ref else ""))
+        return JSONResponse({"detail": jc.tr(exc.de, exc.en)}, status_code=503)
+    except nuorb_llmproxy.NeedsCloud as exc:   # die Seite fragt ausdrücklich nach und sendet dann confirm_cloud: true
+        return JSONResponse({"detail": str(exc)[:300], "confirm_cloud": True}, status_code=409)
+    except nuorb_llmproxy.NeedsLoosen as exc:  # der Dialog nennt genau diese Lockerungen, erst dann wird gespeichert
+        return JSONResponse({"detail": str(exc)[:300], "loosens": exc.loosens}, status_code=409)
+    except nuorb_llmproxy.Conflict as exc:     # inzwischen geändert oder gerade gesperrt: nichts geschrieben (Y1)
+        raise HTTPException(409, str(exc)[:300]) from None
     except nuorb_llmproxy.PanelError as exc:
         raise HTTPException(400, str(exc)[:300]) from None
     except nuorb_llmproxy.ProxyError as exc:
@@ -986,14 +1101,24 @@ async def _llm_clients_call(request: Request, op: str, ref: str | None = None, t
                                     f"handoff={bool(res.get('handoff'))})")
     elif op == "revoke":
         adm.audit(adm.who(request), f"LLM client revoked: {ref}")
+    elif op == "gate_open":
+        adm.audit(adm.who(request), f"LLM proxy sending allowed again, revoked: {', '.join(res['revoked']) or '-'}")
     elif op == "routing_set":
         adm.audit(adm.who(request), f"LLM proxy routing saved: roles={','.join(sorted(res['routes']['roles']))}, "
-                                    f"cloud={','.join(res['cloud_roles']) or '-'}")
+                                    f"cloud={','.join(res['cloud_roles']) or '-'}, "
+                                    f"loosened: {', '.join(res['loosened']) or '-'}")
+    elif op == "lock_repair":
+        adm.audit(adm.who(request), f"LLM proxy lock file repaired: {res['mode']} -> 0600")
+    elif op == "role_flags":
+        done = ", ".join(f"{r}.{k}={v}" for r, c in sorted(res["changes"].items()) for k, v in sorted(c.items()))
+        adm.audit(adm.who(request), f"LLM proxy roles changed: {done} (loosened: {', '.join(res['loosened']) or '-'})")
     elif op == "target_confirm":
         adm.audit(adm.who(request), f"LLM proxy target confirmed: {res['target']} {res['url']} (cloud={res['cloud']}, "
-                                    f"listener uids={res['owner']})")
+                                    f"listener uids={res['owner']}, peer uids={res['peer']}, key bound)")
     elif op == "target_remove":
         adm.audit(adm.who(request), f"LLM proxy target confirmation removed: {res['removed']}")
+    elif op == "targets_reset":
+        adm.audit(adm.who(request), f"LLM proxy target confirmations reset, kept as: {', '.join(res['moved'])}")
     return res
 
 
@@ -1020,6 +1145,21 @@ async def llm_routing_set(request: Request):
     return await _llm_clients_call(request, "routing_set", targets=tg)
 
 
+async def llm_roles_set(request: Request):
+    """Nur die geänderten Schalter je Rolle (Review 3c Y5), siehe nuorb_llmproxy._panel_role_flags."""
+    return await _llm_clients_call(request, "role_flags")
+
+
+async def llm_lock_repair(request: Request):
+    """Rechte der Sperrdatei korrigieren (Review 3d Z8), immer an derselben Datei."""
+    return await _llm_clients_call(request, "lock_repair")
+
+
+async def llm_gate_open(request: Request):
+    """Alle Zugänge widerrufen und die Sendesperre aufheben (Review B3), nur mit confirm: true."""
+    return await _llm_clients_call(request, "gate_open")
+
+
 async def llm_targets_get(request: Request):
     """Zieladressen des LLM-Proxys (Review W1): eingestellte und bestätigte Adresse je Ziel."""
     tg = await asyncio.to_thread(adm.prov_targets)
@@ -1032,8 +1172,23 @@ async def llm_targets_set(request: Request):
     return await _llm_clients_call(request, "target_confirm", targets=tg)
 
 
+async def llm_targets_reset(request: Request):
+    """Nur bei beschädigter targets.json oder fingerprint.key: beiseitelegen, danach neu bestätigen."""
+    return await _llm_clients_call(request, "targets_reset")
+
+
 async def llm_targets_remove(request: Request):
     return await _llm_clients_call(request, "target_remove", request.path_params["tid"])
+
+
+# Review 3d Z9: Wege mit Dateizugriff bei Hermes nicht in der Schleife (siehe offload in server.py). Anmeldung,
+# Healthcheck und alles, was Rechte entzieht, bleiben draußen.
+setup_get, internal_ui_context, mcp_get_plus = map(adm.offload("read"), (setup_get, internal_ui_context, mcp_get_plus))
+setup_ollama_probe, llm_routing_set, llm_targets_get, llm_targets_set = map(
+    adm.offload("slow"), (setup_ollama_probe, llm_routing_set, llm_targets_get, llm_targets_set))
+setup_apply, setup_language, internal_assistant, api_assistant, tools_api, tools_rules, change_apply = map(
+    adm.offload("write", timeout=150),
+    (setup_apply, setup_language, internal_assistant, api_assistant, tools_api, tools_rules, change_apply))
 
 
 LLM_CLIENT_ROUTES = [
@@ -1041,8 +1196,12 @@ LLM_CLIENT_ROUTES = [
     APIRoute("/api/llm-clients/create", llm_clients_create, methods=["POST"]),
     APIRoute("/api/llm-clients/routing", llm_routing_get, methods=["GET"]),
     APIRoute("/api/llm-clients/routing", llm_routing_set, methods=["POST"]),
+    APIRoute("/api/llm-clients/lock-repair", llm_lock_repair, methods=["POST"]),
+    APIRoute("/api/llm-clients/gate-open", llm_gate_open, methods=["POST"]),
+    APIRoute("/api/llm-clients/roles", llm_roles_set, methods=["POST"]),
     APIRoute("/api/llm-clients/targets", llm_targets_get, methods=["GET"]),
     APIRoute("/api/llm-clients/targets", llm_targets_set, methods=["POST"]),
+    APIRoute("/api/llm-clients/targets/reset", llm_targets_reset, methods=["POST"]),
     APIRoute("/api/llm-clients/targets/{tid}/remove", llm_targets_remove, methods=["POST"]),
     APIRoute("/api/llm-clients/{cid}/revoke", llm_clients_revoke, methods=["POST"]),
 ]
@@ -1050,6 +1209,7 @@ LLM_CLIENT_ROUTES = [
 
 NEW = [
     *PROJECT_ROUTES,
+    *CODE_ROUTES,
     *LLM_CLIENT_ROUTES,
     APIRoute("/api/mcp", mcp_get_plus, methods=["GET"]),
     APIRoute("/api/change/{pid}/apply", change_apply, methods=["POST"]),
@@ -1070,6 +1230,7 @@ NEW = [
     APIRoute("/api/pairing/revoke", pairing_revoke, methods=["POST"]),
     APIRoute("/api/pairing/coding", pairing_coding, methods=["POST"]),
     *weather_admin.routes(),
+    *panel_chat.install(adm, jc),   # M21: /api/orb/*
     *tasks_api.routes(adm, start_runner=__name__ == "__main__", project_get=lambda pid: projects_registry().get(pid),
                       project_list=lambda: projects_registry().list(include_archived=False)),   # PK5: /api/tasks, /internal/tasks
     APIRoute("/api/update", update_api, methods=["GET", "POST"]),

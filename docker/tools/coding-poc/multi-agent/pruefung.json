@@ -1,0 +1,94 @@
+[
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = rabatt_satz(0)",
+  "erwartet": 0.0
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = rabatt_satz(1)",
+  "erwartet": 0.0
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = rabatt_satz(9)",
+  "erwartet": 0.0
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = rabatt_satz(10)",
+  "erwartet": 0.05
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = rabatt_satz(11)",
+  "erwartet": 0.05
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = rabatt_satz(49)",
+  "erwartet": 0.05
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = rabatt_satz(50)",
+  "erwartet": 0.1
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = rabatt_satz(51)",
+  "erwartet": 0.1
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = rabatt_satz(1000)",
+  "erwartet": 0.1
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = steuer_cent(1000)",
+  "erwartet": 190
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = steuer_cent(1050)",
+  "erwartet": 200
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = steuer_cent(0)",
+  "erwartet": 0
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = steuer_cent(1)",
+  "erwartet": 0
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = steuer_cent(3)",
+  "erwartet": 1
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = steuer_cent(250, 'ermaessigt')",
+  "erwartet": 18
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = steuer_cent(50, 'ermaessigt')",
+  "erwartet": 4
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = steuer_cent(150, 'ermaessigt')",
+  "erwartet": 11
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = netto_cent(100, 10)",
+  "erwartet": 950
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = brutto_cent(100, 1)",
+  "erwartet": 119
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = brutto_cent(100, 10)",
+  "erwartet": 1131
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = brutto_cent(333, 50, 'ermaessigt')",
+  "erwartet": 16034
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = brutto_cent(7, 12, 'normal')",
+  "erwartet": 95
+ },
+ {
+  "code": "from kasse.rabatt import rabatt_satz\nfrom kasse.steuer import steuer_cent\nfrom kasse.rechnung import brutto_cent, netto_cent\nergebnis = steuer_cent(100, 'gibtesnicht')",
+  "fehler": "KeyError"
+ }
+]

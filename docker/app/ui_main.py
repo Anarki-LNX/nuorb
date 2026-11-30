@@ -2,7 +2,10 @@
 """NuOrb-Server (Docker): Start der Web-Oberfläche (NuOrb-Oberfläche) mit Kopplung.
 
 Lädt nuorb-ui/server.py unverändert als Modul und ergänzt nur:
-  * Kopplung: GET /api/info, POST /api/pair, POST /api/unpair, Seite /pair
+  * Kopplung: GET /api/info, POST /api/pair, POST /api/unpair, Seite /pair, Token-Rotation (POST /api/device/rotate
+    und /api/device/rotate/confirm, nur vom Gerät ausgelöst, siehe nuorb_devices.py)
+  * Eindeutige Antworten (Feld "code"): 401 device_revoked nur bei einem Widerruf, 503 device_store_unavailable, wenn die
+    Geräteliste nicht verwendbar ist. "detail" bleibt bei 401 immer pairing_required (ältere Apps vergleichen das);
   * Pflicht-Token für alle übrigen /api/*-Aufrufe (Bearer-Header oder Cookie nuorb_device);
     Aufrufe aus dem Container selbst (Loopback, z. B. NuOrb-Admin) brauchen keinen.
   * Generisch: keine Haus-/Geräte-Weiche zu Claude, solange die Plugins aus sind (sonst gingen Sätze trotz
@@ -22,6 +25,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -30,6 +34,7 @@ from fastapi.routing import APIRoute
 sys.path.insert(0, "/opt/nuorb/ui")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nuorb_common as jc  # noqa: E402
+import nuorb_devices as nd  # noqa: E402
 
 # Deskriptor des NuOrb-Bereichs (run-Skript, v0.7.5) nicht an Kindprozesse weitergeben
 if jc.J.as_posix().startswith("/proc/self/fd/"):
@@ -141,8 +146,38 @@ def _token(request: Request) -> str:
     return next((request.cookies[c] for c in COOKIES if request.cookies.get(c)), "")
 
 
+ROTATE, CONFIRM = "/api/device/rotate", "/api/device/rotate/confirm"
+_store_log = [0.0]
+
+
+def _store_error(exc: nd.StoreError) -> Any:
+    if time.time() - _store_log[0] > 60:   # höchstens eine Zeile pro Minute
+        _store_log[0] = time.time()
+        print(f"[pair] {exc}, all devices get 503 (see nuorb_devices.py status)", flush=True)
+    return ui.DeviceError("device_store_unavailable")
+
+
+AUTH_CODES = {"revoked": "device_revoked", "expired": "rotation_confirm_required"}
+
+
 def _device(request: Request) -> str | None:
-    return jc.device_for_token(_token(request), _ip(request))
+    """Geräte-ID der Anfrage oder None (kein oder unbekanntes Token). ui.DeviceError bei einem widerrufenen Token,
+    einem alten Token nach Ablauf der Übergangszeit und wenn die Geräteliste nicht verwendbar ist. Ein neues,
+    unbestätigtes Token gilt nur zum Bestätigen."""
+    try:
+        a = jc.device_auth(_token(request), _ip(request))
+    except nd.StoreError as exc:
+        raise _store_error(exc) from None
+    if a.state in AUTH_CODES:
+        raise ui.DeviceError(AUTH_CODES[a.state], 401)
+    if a.state == "ok" or a.state == "pending" and request.url.path == CONFIRM:
+        return a.device
+    return None
+
+
+async def _adevice(request: Request) -> str | None:
+    """_device in einem eigenen Thread mit Frist (Bündel B4): Es kann auf die Sperre der Geräteliste warten."""
+    return await ui.aside(_device, request)
 
 
 def _internal(request: Request) -> bool:
@@ -161,17 +196,30 @@ def _internal(request: Request) -> bool:
 
 # NuOrb-Oberfläche prüft die Kopplung inzwischen auch selbst (lan_only -> device_for_request). Interne Aufrufe des Admin-Panels
 # (Loopback + internes Token) zählen dort als gekoppelt, sonst sieht die Übersicht die Oberfläche als „aus“.
-_orig_device_for_request = getattr(ui, "device_for_request", None)
-if _orig_device_for_request:
-    def _device_for_request(request: Request):
-        if _internal(request):
-            return {"id": "internal", "name": "admin", "platform": "internal"}
-        did = _device(request)   # kennt auch Bearer und das Cookie nuorb_device
-        if did:
-            return {"id": did}
-        assert _orig_device_for_request is not None
-        return _orig_device_for_request(request)
-    ui.device_for_request = _device_for_request
+# Maßgeblich ist nur _device (Bearer und Cookie), nie daneben noch die eigene Prüfung der Oberfläche.
+def _device_for_request(request: Request):
+    if _internal(request):
+        return {"id": "internal", "name": "admin", "platform": "internal"}
+    did = _device(request)
+    return {"id": did} if did else None
+
+
+ui.device_for_request = _device_for_request
+
+
+def _session_owner(request: Request) -> str:
+    """Besitzer von Sitzungen und Läufen (Review B1b). „panel“ nur mit dem internen Token über Loopback, also nie für
+    ein Gerät. Wer im Panel fragt, prüfen dort zusätzlich die Belege (panel_chat.py)."""
+    if _internal(request):
+        return "panel"
+    try:
+        did = _device(request)
+    except ui.DeviceError as exc:
+        return "anon" if exc.status == 401 else "unknown"
+    return f"device:{did}" if did else "anon"
+
+
+ui.session_owner = _session_owner
 
 
 def _set_cookie(resp: Response, token: str) -> None:
@@ -180,15 +228,32 @@ def _set_cookie(resp: Response, token: str) -> None:
                         samesite="strict", path="/")
 
 
+STORE_TEXT = ("NuOrb cannot read its device list. Nothing was unpaired. Please check the server (config/devices.json).\n"
+              "NuOrb kann die Geräteliste nicht lesen. Es wurde nichts entkoppelt. Bitte den Server prüfen "
+              "(config/devices.json).\n")
 NETS = jc.allowed_nets()
 PUBLIC_API = {"/api/info", "/api/pair"}
 # Für die Kopplungsseite nötig (ohne Inhalt über den Nutzer)
 PUBLIC_PAGES = {"/pair", "/pair.js", "/nuorb-ca.crt", "/tokens.css", "/icon.svg", "/favicon.ico"}
 
 
+# Nur für gekoppelte Geräte, auch ohne Kopplungspflicht. Schickt ein Client dort ein Token, bekommt er auch dann die
+# eindeutige Antwort (sonst nur 403 device_required, siehe ui_tasks.dev).
+DEVICE_API = ("/api/tasks", "/api/projects", "/api/device/")
+STREAM_CHECK_S = 1.0
+
+
+async def _still_paired(request: Request) -> bool:
+    try:
+        return await _adevice(request) is not None
+    except ui.DeviceError:
+        return False
+
+
 @app.middleware("http")
 async def pairing_guard(request: Request, call_next):
     path = request.url.path
+    request.state.device_stream_done = True   # offene Ströme beendet diese Hülle (unten), nicht noch einmal lan_only
     try:
         ip = ipaddress.ip_address(_ip(request).split("%")[0])
         ip = getattr(ip, "ipv4_mapped", None) or ip
@@ -197,8 +262,23 @@ async def pairing_guard(request: Request, call_next):
         lan = False
     if not lan:
         return JSONResponse({"error": "only reachable from the home network/VPN", "detail": "home_network_only"}, status_code=403)
-    if jc.pairing_required() and not _internal(request):
-        authed = _device(request) is not None
+    if _internal(request):
+        return await call_next(request)
+    device_api = path.startswith(DEVICE_API) and bool(_token(request))
+    authed = False
+    if jc.pairing_required() or device_api:
+        try:
+            authed = await _adevice(request) is not None
+        except ui.DeviceError as exc:
+            # /api/info, /api/pair und die Kopplungsseite bleiben erreichbar (Prüfung des Containers, Anzeige im Browser)
+            public = path in PUBLIC_API or path in PUBLIC_PAGES or path.startswith("/fonts/")
+            if not public and exc.status == 503 and path in ("/", "/index.html"):
+                return Response(STORE_TEXT, status_code=503, media_type="text/plain; charset=utf-8",
+                                headers={"Cache-Control": "no-store"})
+            if not public and (exc.status == 503 or path.startswith("/api/")):
+                return exc.response()
+            # widerrufen: Seiten wie bisher (Kopplungsseite bzw. 401 pairing_required), nur /api/* nennt den Grund
+    if jc.pairing_required():
         if path.startswith("/api/") and path not in PUBLIC_API and not authed:
             return JSONResponse({"detail": "pairing_required"}, status_code=401)
         if not authed and not path.startswith("/api/") and path not in PUBLIC_PAGES \
@@ -207,15 +287,28 @@ async def pairing_guard(request: Request, call_next):
             if path in ("/", "/index.html"):
                 return FileResponse(PAGES / "pair.html", status_code=401, headers={"Cache-Control": "no-store"})
             return JSONResponse({"detail": "pairing_required"}, status_code=401)
-    return await call_next(request)
+    resp = await call_next(request)
+    if device_api and resp.status_code == 403:
+        # ui_tasks.dev und das Panel (tasks_api) melden auch Lesefehler und einen Widerruf während der Anfrage als 403
+        try:
+            await _adevice(request)
+        except ui.DeviceError as exc:
+            return exc.response()
+    if authed and resp.headers.get("content-type", "").startswith("text/event-stream"):
+        resp.body_iterator = ui.device_stream(resp.body_iterator, lambda: _still_paired(request), STREAM_CHECK_S)
+    return resp
 
 
 # ------------------------------------------------------------------ neue Endpunkte (vor dem Static-Mount einhängen)
 async def info(request: Request):
+    try:
+        paired: dict = {"paired": await _adevice(request) is not None}
+    except ui.DeviceError as exc:   # unlesbare Liste: null = unbekannt. Die Route bleibt erreichbar (healthcheck)
+        paired = {"paired": False} if exc.status == 401 else {"paired": None, "device_error": exc.code}
     return {"product": jc.PRODUCT, "api": jc.API_VERSION, "name": jc.server_name(), "lang": jc.lang(),
             "assistant_name": jc.assistant_name(), "brand": jc.brand(),
             "ui_lang": jc.env("UI_LANG", "auto").lower() or "auto", "pairing_required": jc.pairing_required(), "build": ui.build_id(),
-            "paired": _device(request) is not None}
+            **paired, "device_features": ["device_codes", "token_rotation"]}
 
 
 async def pair(request: Request):
@@ -226,13 +319,31 @@ async def pair(request: Request):
         body = await request.json()
     except ValueError:
         body = {}
-    if not isinstance(body, dict) or not jc.redeem_pairing_code(str(body.get("code", ""))):
+    proof = body.get("proof_sha256") if isinstance(body, dict) else None   # optional: Nachweis für die Rotation
+    if proof is not None and (not isinstance(proof, str) or not nd.HEX64.fullmatch(proof)):
+        return JSONResponse({"detail": "invalid_proof", "code": "invalid_proof"}, status_code=400)
+    try:   # vor dem Einlösen: der Code soll nicht verloren gehen
+        await nd.in_thread(nd.check_room, jc.DEVICES)
+    except nd.StoreError as exc:
+        return _store_error(exc).response()
+    except nd.StoreFull:
+        return ui.DeviceError("device_store_full", 507).response()
+    try:
+        ok = isinstance(body, dict) and await nd.in_thread(jc.redeem_pairing_code, str(body.get("code", "")))
+    except nd.StoreError as exc:
+        return _store_error(exc).response()
+    if not ok:
         _fails.setdefault(ip, []).append(time.time())
         print(f"[pair] wrong or expired code from {ip}", flush=True)
         return JSONResponse({"detail": "invalid_or_expired_code"}, status_code=403)
     name = re.sub(r"[\x00-\x1f<>]", "", str(body.get("device") or "Device"))[:60]
     platform = re.sub(r"[^a-z0-9_-]", "", str(body.get("platform") or "web").lower())[:20]
-    did, token = jc.add_device(name, platform, ip)
+    try:
+        did, token = await nd.in_thread(jc.add_device, name, platform, ip, proof)
+    except nd.StoreError as exc:
+        return _store_error(exc).response()
+    except nd.StoreFull:
+        return ui.DeviceError("device_store_full", 507).response()
     print(f"[pair] device paired: {did} {name!r} ({platform}) from {ip}", flush=True)
     resp = JSONResponse({"token": token, "device_id": did, "name": jc.server_name(), "api": jc.API_VERSION,
                          "lang": jc.lang()})
@@ -242,13 +353,97 @@ async def pair(request: Request):
 
 
 async def unpair(request: Request):
-    did = _device(request)
-    if did:
-        jc.revoke_device(did)
+    """„ok“ nur, wenn das Gerät danach wirklich nicht mehr gekoppelt ist (Bündel B10): nach dem Widerruf, mit unbekanntem
+    oder schon widerrufenem Token. Ein altes Token nach der Übergangszeit und ein neues, unbestätigtes gehören zu einem
+    Gerät, das gekoppelt bleibt: 401 rotation_confirm_required."""
+    try:
+        a = await nd.in_thread(nd.check, jc.DEVICES, _token(request))
+        if a.state in ("pending", "expired"):
+            return ui.DeviceError("rotation_confirm_required", 401).response()
+        if a.state == "ok" and a.device:
+            await nd.revoke_in_thread(jc.revoke_device, a.device)
+    except nd.StoreError as exc:   # nie „abgemeldet“ melden, wenn das Token noch gelten könnte
+        if isinstance(exc, nd.RevokeFailed):
+            print(f"[pair] {exc}", flush=True)
+        return _store_error(exc).response()
     resp = JSONResponse({"ok": True})
     for c in COOKIES:
         resp.delete_cookie(c, path="/")
     return resp
+
+
+# Fehlversuche je Schritt, Gerät und Adresse (nur im RAM, Grenze und Zeitraum fest). Alle drei zusammen, damit jemand
+# mit einem gestohlenen Token die Rotation des echten Geräts nicht von einer anderen Adresse aus sperren kann und
+# abgelehnte Starts nie die Bestätigung sperren.
+_rot_fails: dict[tuple, list[float]] = {}
+ROT_FAILS, ROT_WINDOW, ROT_KEYS = 5, 900, 1000
+AUDIT_LOG = Path(jc.env("ADMIN_DATA", str(jc.J / "admin"))) / "audit.log"   # Protokoll des Panels (gleicher Benutzer)
+
+
+def _rot_locked(key: tuple, failed: bool = False) -> bool:
+    now = time.time()
+    for k in [k for k, v in _rot_fails.items() if now - v[-1] >= ROT_WINDOW]:
+        del _rot_fails[k]
+    arr = [t for t in _rot_fails.get(key, []) if now - t < ROT_WINDOW]
+    if not arr and len(_rot_fails) >= ROT_KEYS:
+        return True
+    if failed:
+        _rot_fails[key] = [*arr, now]
+    return len(arr) >= ROT_FAILS
+
+
+def _rotation_audit(did: str, what: str) -> None:
+    print(f"[pair] {what}: {did}", flush=True)
+    try:
+        nd.audit_line(AUDIT_LOG, did, what)
+    except OSError as exc:   # die Zeit steht auch in der Geräteliste (rotated.at)
+        print(f"[pair] audit.log not written ({exc.__class__.__name__})", flush=True)
+
+
+async def rotate(request: Request):
+    """Start (ROTATE, altes Token) und Bestätigung (CONFIRM, neues Token). Nur mit Bearer, nie mit dem Cookie: Skripte
+    einer Seite kommen an das HttpOnly-Cookie nicht heran und können so keine Rotation auslösen."""
+    confirm = request.url.path == CONFIRM
+    if not request.headers.get("authorization", "").lower().startswith("bearer "):
+        return JSONResponse({"detail": "bearer_required", "code": "bearer_required"}, status_code=403)
+    token, ip = _token(request), _ip(request)
+    key = (confirm, "", ip)
+    try:
+        did = await _adevice(request)
+        key = (confirm, did or "", ip)
+        if _rot_locked(key):
+            raise nd.RotationError(429, "rotation_locked", retry_after=ROT_WINDOW)
+        if did is None:
+            raise nd.RotationError(401, "unknown")
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or set(body) - ({"request_id"} if confirm else
+                                                      {"request_id", "new_token", "next_proof_sha256", "proof"}):
+            raise nd.RotationError(400, "rotation_invalid")
+        if confirm:
+            out = await nd.in_thread(nd.rotation_confirm, jc.DEVICES, token, body.get("request_id"))
+        else:
+            out = await nd.in_thread(nd.rotation_start, jc.DEVICES, token, body.get("request_id"), body.get("new_token"),
+                                    body.get("next_proof_sha256"), body.get("proof"))
+    except nd.StoreError as exc:
+        return _store_error(exc).response()
+    except ui.DeviceError as exc:
+        return exc.response()
+    except nd.StoreFull:
+        return ui.DeviceError("device_store_full", 507).response()
+    except nd.RotationError as exc:
+        _rot_locked(key, failed=exc.status in (400, 401, 403, 409))
+        if exc.status == 401:
+            if exc.code in AUTH_CODES:   # während der Anfrage widerrufen oder abgelaufen
+                return ui.DeviceError(AUTH_CODES[exc.code], 401).response()
+            return JSONResponse({"detail": "pairing_required"}, status_code=401)
+        hdr = {"Retry-After": str(exc.extra["retry_after"])} if "retry_after" in exc.extra else {}
+        return JSONResponse({"detail": exc.code, "code": exc.code, **exc.extra}, status_code=exc.status, headers=hdr)
+    if not out["replayed"]:
+        _rotation_audit(out["device_id"], "Device token rotated" if confirm else "Device token rotation started")
+    return JSONResponse(out)
 
 
 async def pair_page(request: Request):
@@ -340,10 +535,12 @@ NEW = [
     APIRoute("/api/assistant", assistant, methods=["GET", "POST"]),
     APIRoute("/api/ask", ask_guard, methods=["POST"]),
     APIRoute("/api/wakeword/{name}", wakeword, methods=["GET"]),
-    *ui_tasks.install(ui, jc, _device),   # PK5: Aufgaben über /internal/tasks des Panels, Gerät aus Bearer/Cookie
+    *ui_tasks.install(ui, jc, _adevice),   # PK5: Aufgaben über /internal/tasks des Panels, Gerät aus Bearer/Cookie
     APIRoute("/api/info", info, methods=["GET"]),
     APIRoute("/api/pair", pair, methods=["POST"]),
     APIRoute("/api/unpair", unpair, methods=["POST"]),
+    APIRoute(ROTATE, rotate, methods=["POST"]),
+    APIRoute(CONFIRM, rotate, methods=["POST"]),
     APIRoute("/api/status", status_plus, methods=["GET"]),
     APIRoute("/pair", pair_page, methods=["GET"]),
     APIRoute("/pair.js", pair_asset, methods=["GET"]),

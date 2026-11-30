@@ -34,6 +34,15 @@ class Einbindung(unittest.TestCase):
         self.assertIn('<script src="runden.js"></script>', self.html)
         self.assertLess(self.html.index("runden.js"), self.html.index('src="app.js"'))
 
+    def test_build_kennung_umfasst_alle_eingebundenen_dateien(self):
+        # Review 3b X8: sonst bleibt die Kennung gleich, wenn sich nur diese Datei ändert, und die App lädt sich nicht neu
+        dateien = set(re.findall(r'<(?:script src|link rel="stylesheet" href)="([^"?]+)"', self.html))
+        self.assertIn("runden.js", dateien)
+        server = (STATIC.parent / "server.py").read_text(encoding="utf-8")
+        m = re.search(r"_BUILD_FILES = \((.*?)\)", server, re.S)
+        self.assertIsNotNone(m)
+        self.assertEqual(dateien - set(re.findall(r'"([^"]+)"', m.group(1))), set())
+
     def test_keine_speicherung_und_kein_netz(self):
         # Nur Arbeitsspeicher: weder localStorage noch Netz noch Cookies im Modul
         code = re.sub(r"/\*.*?\*/|//[^\n]*", "", self.mod, flags=re.S)  # Kommentare dürfen die Wörter nennen

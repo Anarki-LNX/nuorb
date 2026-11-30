@@ -4,10 +4,9 @@
  "ausgang_rot": false,
  "unveraendert": ["tests/test_werkzeuge.py"],
  "muss_aendern": ["textwerk/werkzeuge.py", "textwerk/__init__.py"],
- "neue_tests": "tests/test_slug.py",
  "darf_aendern": ["textwerk/", "tests/test_slug.py"],
- "versteckt": "versteckt",
- "pruefbefehle": [],
+ "neue_dateien": ["tests/test_slug.py"],
+ "statisch": [["slug in textwerk/werkzeuge.py, genau einmal", "funktionen", "textwerk/werkzeuge.py", ["woerter_zaehlen", "slug"]], ["eigene Tests mit assert vorhanden (nur gelesen, nicht ausgeführt)", "tests", "tests/test_slug.py", 1]],
  "mock": [
   ["write_file", {"path": "{repo}/textwerk/werkzeuge.py", "content": "\"\"\"Kleine Text-Werkzeuge.\"\"\"\nimport re\n\n_ERSATZ = {\"ä\": \"ae\", \"ö\": \"oe\", \"ü\": \"ue\", \"ß\": \"ss\"}\n\n\ndef woerter_zaehlen(text):\n    \"\"\"Anzahl der durch Leerraum getrennten Wörter.\"\"\"\n    return len(text.split())\n\n\ndef slug(text):\n    t = text.lower()\n    for a, b in _ERSATZ.items():\n        t = t.replace(a, b)\n    return re.sub(r\"[^a-z0-9]+\", \"-\", t).strip(\"-\")\n"}],
   ["write_file", {"path": "{repo}/textwerk/__init__.py", "content": "from .werkzeuge import slug, woerter_zaehlen\n\n__all__ = [\"slug\", \"woerter_zaehlen\"]\n"}],

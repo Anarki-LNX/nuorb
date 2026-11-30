@@ -1,0 +1,50 @@
+[
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = woerter_zaehlen('eins zwei  drei')",
+  "erwartet": 3
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = woerter_zaehlen('')",
+  "erwartet": 0
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = slug('Hallo Welt')",
+  "erwartet": "hallo-welt"
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = slug('Grüße aus Köln')",
+  "erwartet": "gruesse-aus-koeln"
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = slug('ÄÖÜ äöü ß')",
+  "erwartet": "aeoeue-aeoeue-ss"
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = slug('  NuOrb: v0.7.8 -- neu!  ')",
+  "erwartet": "nuorb-v0-7-8-neu"
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = slug('!!!')",
+  "erwartet": ""
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = slug('Raum 101')",
+  "erwartet": "raum-101"
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = slug('')",
+  "erwartet": ""
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = slug('a__b')",
+  "erwartet": "a-b"
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = slug('Straße/Weg')",
+  "erwartet": "strasse-weg"
+ },
+ {
+  "code": "from textwerk import slug, woerter_zaehlen\nergebnis = slug('--x--')",
+  "erwartet": "x"
+ }
+]

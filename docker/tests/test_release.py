@@ -13,6 +13,7 @@ import threading
 import unittest
 from pathlib import Path
 
+import _ersatz
 from _attest import FAKE_GH, Api, sha
 from _lade import DOCKER, temp_ordner
 
@@ -235,6 +236,10 @@ case "$*" in
   "run "*)
     for a in "$@"; do case "$a" in *:/b|*:/b:ro) B="${a%%:/b*}" ;; esac; done
     case "$*" in
+      *"NUORB-LOCKS"*)   # Sperrenprüfung der Rückkehr: Ausgabe vorgeben (FAKE_LOCKS) oder das Skript auf echten Dateien laufen lassen
+        [ -z "${FAKE_LOCKS_FAIL:-}" ] || exit 1
+        if [ -n "${FAKE_SROOT:-}" ]; then s="${*: -1}"; sh -c "${s//\/s\//$FAKE_SROOT/}"
+        else echo "${FAKE_LOCKS-NUORB-LOCKS gate=open dev=open}"; fi ;;
       *"tar czf /b/state.tar.gz"*) [ -z "${FAKE_STATE_FAIL:-}" ] || exit 1; echo zustand | gzip > "$B/state.tar.gz" ;;
       *"tar czf"*) [ -z "${FAKE_DATA_FAIL:-}" ] || exit 1; echo daten | gzip > "$B/data.tar.gz" ;;
       *"/b/state.tar.gz"*) echo "RESTORE-STATE $B" >> "$FAKE_LOG" ;;
@@ -259,12 +264,11 @@ class ImageDigest(unittest.TestCase):
         self.addCleanup(self.api.stop)
         self.d = Path(temp_ordner("imgpin"))
         (self.d / ".env").write_text("NUORB_VERSION=0.7.8\nNUORB_IMAGE_DIGEST=\n")
-        (self.d / "docker").write_text('#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG"\ncase "$*" in\n'
-                                       '  *"config --images"*) echo "${FAKE_REF:-ghcr.io/anarki-lnx/nuorb:0.7.8}" ;;\n'
-                                       '  "image inspect"*) printf \'%s\\n\' $FAKE_DIGESTS ;;\nesac\n')
+        _ersatz.schreibe(self.d / "docker", '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG"\ncase "$*" in\n'
+                         '  *"config --images"*) echo "${FAKE_REF:-ghcr.io/anarki-lnx/nuorb:0.7.8}" ;;\n'
+                         '  "image inspect"*) printf \'%s\\n\' $FAKE_DIGESTS ;;\nesac\n')
         (self.d / "gh").write_text(FAKE_GH)
-        for f in ("docker", "gh"):
-            (self.d / f).chmod(0o755)
+        (self.d / "gh").chmod(0o755)
         self.gh_log = self.d / "gh.log"
 
     def attestiere(self, dig=DIG, repo_id=None):
@@ -274,7 +278,7 @@ class ImageDigest(unittest.TestCase):
     def lauf(self, gh=True, digests=None, **env):
         skript = (f'set --; NUORB_LIB_ONLY=1; . "{INSTALL}"; DIR="{self.d}"; DOCKER=("{self.d}/docker"); YES=1; '
                   f'RELEASE=v0.7.8; pin_image && echo GEPINNT')
-        e = {**os.environ, "LANG": "C.UTF-8", "TMPDIR": str(self.d), "NUORB_API_BASE": self.api.url,
+        e = {**_ersatz.umgebung(_ersatz.werkzeuge()), "LANG": "C.UTF-8", "TMPDIR": str(self.d), "NUORB_API_BASE": self.api.url,
              "GH_CALLS": str(self.gh_log), "FAKE_LOG": str(self.d / "docker.log"),
              "FAKE_DIGESTS": " ".join(digests if digests is not None else
                                       ["anarkilnx/nuorb@sha256:" + "cd" * 32, f"ghcr.io/anarki-lnx/nuorb@{self.DIG}"]),
@@ -282,6 +286,7 @@ class ImageDigest(unittest.TestCase):
         for k in ("NUORB_REQUIRE_ATTESTATION", "NUORB_LISTED_CONFIRMED"):
             e.pop(k, None)
         e.update(env)
+        _ersatz.pruefe(e, self.d / "docker", im_pfad=False)
         return subprocess.run(["bash", "-c", skript], env=e, capture_output=True, text=True, timeout=60,
                               start_new_session=True)
 
@@ -351,16 +356,15 @@ class SicherungUndRueckkehr(unittest.TestCase):
     def setUp(self):
         self.d = Path(temp_ordner("update"))
         self.log = self.d / "docker.log"
-        fake = self.d / "docker"
-        fake.write_text(FAKE_DOCKER)
-        fake.chmod(0o755)
+        _ersatz.schreibe(self.d / "docker", FAKE_DOCKER)
         (self.d / ".env").write_text("NUORB_VERSION=0.7.1\nNUORB_LANG=de\n")
         (self.d / "compose.yaml").write_text("name: nuorb\n# 0.7.1\n")
 
     def lauf(self, befehle: str) -> subprocess.CompletedProcess:
         skript = (f'set --; NUORB_LIB_ONLY=1; . "{INSTALL}"; DIR="{self.d}"; DOCKER=("{self.d}/docker"); YES=1; '
                   f'cd "{self.d}"; {befehle}')
-        env = {**os.environ, "FAKE_LOG": str(self.log), "HOME": str(self.d), "LANG": "C.UTF-8"}
+        env = _ersatz.umgebung(_ersatz.werkzeuge(), FAKE_LOG=str(self.log), HOME=str(self.d), LANG="C.UTF-8")
+        _ersatz.pruefe(env, self.d / "docker", im_pfad=False)
         return subprocess.run(["bash", "-c", skript], env=env, capture_output=True, text=True, timeout=60)
 
     def test_erstinstallation_sichert_nichts(self):
@@ -490,6 +494,137 @@ class SicherungUndRueckkehr(unittest.TestCase):
         tars = [i for i, z in enumerate(log) if "tar czf" in z]
         self.assertEqual(len(tars), 2)
         self.assertTrue(all(i_stop < i < i_start for i in tars), "beide Volumes zum selben Zeitpunkt")
+
+    # Review C1: Rückkehr nie über eine gesetzte oder unklare Sperre, ohne dass vorher nichts geändert wurde
+    def rollback_vorbereiten(self):
+        self.lauf("backup_before_update")
+        (self.d / ".env").write_text("NUORB_VERSION=0.7.2\nNUORB_LANG=de\n")   # das Update
+        (self.d / "compose.yaml").write_text("name: nuorb\n# 0.7.2\n")
+        self.log.write_text("")
+        return (self.d / ".env").read_text(), (self.d / "compose.yaml").read_text()
+
+    def nichts_geaendert(self, env, compose):
+        self.assertEqual((self.d / ".env").read_text(), env)
+        self.assertEqual((self.d / "compose.yaml").read_text(), compose)
+        log = self.log.read_text()
+        self.assertNotRegex(log, r"(?m)^compose (stop|down|up|start|pull)")
+        self.assertNotRegex(log, r"(?m)^(RESTORE|ASIDE)")
+        self.assertNotIn("tar xzf", log)
+        self.assertNotIn("rm -rf", log)
+
+    ZUSTAENDE = {
+        "gate gesperrt": "NUORB-LOCKS gate=locked dev=open", "gate verloren": "NUORB-LOCKS gate=lost dev=open",
+        "gate unklar": "NUORB-LOCKS gate=unclear dev=open", "geraete gesperrt": "NUORB-LOCKS gate=open dev=locked",
+        "geraete verloren": "NUORB-LOCKS gate=first dev=lost", "geraete unklar": "NUORB-LOCKS gate=open dev=unclear",
+        "beide": "NUORB-LOCKS gate=locked dev=locked", "Ausgabe leer": "", "Ausgabe Müll": "gate=open dev=open",
+        "unbekannter Wert": "NUORB-LOCKS gate=offen dev=open", "Zusatzzeile": "NUORB-LOCKS gate=open dev=open x",
+    }
+
+    def test_rueckkehr_bricht_bei_gesetzter_oder_unklarer_sperre_ab(self):
+        for name, ausgabe in self.ZUSTAENDE.items():
+            with self.subTest(name):
+                env, compose = self.rollback_vorbereiten()
+                r = self.lauf(f"FAKE_LOCKS='{ausgabe}'; export FAKE_LOCKS; rollback")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.nichts_geaendert(env, compose)
+                self.assertIn("nothing was changed", r.stderr)
+                self.assertIn("nuorb_devices.py unlock --confirm", r.stdout)
+                self.assertIn("docker exec -u nuorb nuorb ", r.stdout)
+                self.assertIn("AI access", r.stdout)
+                self.assertNotRegex(r.stdout + r.stderr, "[\u2013\u2014]")
+
+    def test_rueckkehr_abbruch_nennt_die_sperre_deutsch(self):
+        env, compose = self.rollback_vorbereiten()
+        r = self.lauf("export LANG=de_DE.UTF-8; UL=de; FAKE_LOCKS='NUORB-LOCKS gate=open dev=locked'; export FAKE_LOCKS; rollback")
+        self.assertEqual(r.returncode, 1)
+        self.nichts_geaendert(env, compose)
+        self.assertIn("Gerätesperre (devices.json.lock): locked", r.stdout)
+        self.assertNotIn("send.gate", r.stdout)
+        self.assertIn("KI-Zugänge", r.stdout)
+        self.assertIn("Zugänge und Geräte wieder gültig", r.stdout)
+        self.assertIn("es wurde nichts geändert", r.stderr)
+        self.assertNotRegex(r.stdout + r.stderr, "[\u2013\u2014]")
+
+    def test_rueckkehr_abbruch_wenn_pruefung_scheitert(self):
+        for was in ("FAKE_LOCKS_FAIL=1", "FAKE_NO_IMAGE=1"):
+            with self.subTest(was):
+                env, compose = self.rollback_vorbereiten()
+                r = self.lauf(f"{was}; export {was.split('=')[0]}; rollback")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.nichts_geaendert(env, compose)
+                self.assertIn("unclear", r.stdout)
+
+    def test_rueckkehr_geht_weiter_wenn_nichts_gesperrt_ist(self):
+        for name, ausgabe in (("offen", "NUORB-LOCKS gate=open dev=open"), ("Ersteinrichtung", "NUORB-LOCKS gate=first dev=open")):
+            with self.subTest(name):
+                self.rollback_vorbereiten()
+                r = self.lauf(f"FAKE_LOCKS='{ausgabe}'; export FAKE_LOCKS; rollback")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("RESTORE-STATE", self.log.read_text())
+                self.assertIn("NUORB_VERSION=0.7.1", (self.d / ".env").read_text())
+
+    def test_rueckkehr_vor_078_ohne_zustands_volume_wird_nicht_geprueft(self):
+        self.lauf("FAKE_NO_STATE=1; export FAKE_NO_STATE; backup_before_update")
+        self.log.write_text("")
+        r = self.lauf("FAKE_NO_STATE=1; export FAKE_NO_STATE; FAKE_LOCKS_FAIL=1; export FAKE_LOCKS_FAIL; rollback")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("NUORB-LOCKS", self.log.read_text())
+
+    def test_rueckkehr_im_terminal_nur_mit_eigener_rueckfrage(self):
+        # erste Antwort: die allgemeine Bestätigung. Danach die eigene Frage, Standard Nein.
+        for antwort, weiter in (("j\n\n", False), ("j\nn\n", False), ("j\nj\n", True)):
+            with self.subTest(antwort):
+                env, compose = self.rollback_vorbereiten()
+                master, slave = pty.openpty()
+                try:
+                    os.write(master, antwort.encode())
+                    r = self.lauf(f"FAKE_LOCKS='NUORB-LOCKS gate=lost dev=open'; export FAKE_LOCKS; YES=0; "
+                                  f'TTY="{os.ttyname(slave)}"; rollback')
+                finally:
+                    os.close(master)
+                    os.close(slave)
+                if weiter:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertIn("RESTORE-STATE", self.log.read_text())
+                    self.assertIn("continued despite lock", (self.d / "update.log").read_text())
+                else:
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.nichts_geaendert(env, compose)
+
+    def sperren_pruefen(self, gate=None, marke=False, geraete=None, liste=False, link=False):
+        """Echte Dateien im Aufbau des Zustands-Volumes, das Prüfskript läuft darauf (Ersatz-docker, ohne Container)."""
+        root = self.d / "zustand"
+        shutil.rmtree(root, ignore_errors=True)
+        (root / "nuorb/llmproxy").mkdir(parents=True)
+        (root / "nuorb/config").mkdir(parents=True)
+        if gate is not None:
+            (root / "nuorb/llmproxy/send.gate").write_text("")
+            (root / "nuorb/llmproxy/send.gate").chmod(gate)
+        if marke:
+            (root / ".send-gate").write_text("")
+        if geraete is not None:
+            (root / "nuorb/config/devices.json.lock").write_text("")
+            (root / "nuorb/config/devices.json.lock").chmod(geraete)
+        if liste:
+            (root / "nuorb/config/devices.json").write_text("{}")
+        if link:
+            (root / "nuorb/config/devices.json.lock").unlink(missing_ok=True)
+            (root / "nuorb/config/devices.json.lock").symlink_to("/nicht/da")
+        r = self.lauf(f'FAKE_SROOT="{root}"; export FAKE_SROOT; lock_state IMG')
+        return r.stdout.strip()
+
+    def test_pruefskript_auf_echten_dateien(self):
+        f = self.sperren_pruefen
+        self.assertEqual(f(), "NUORB-LOCKS gate=first dev=open")                                  # Ersteinrichtung
+        self.assertEqual(f(gate=0o600, marke=True, geraete=0o600, liste=True), "NUORB-LOCKS gate=open dev=open")
+        self.assertEqual(f(gate=0o600, geraete=0o600, liste=True), "NUORB-LOCKS gate=open dev=open")   # Marke fehlte nur
+        self.assertEqual(f(gate=0o400, marke=True), "NUORB-LOCKS gate=locked dev=open")
+        self.assertEqual(f(gate=0o640), "NUORB-LOCKS gate=locked dev=open")                       # nicht genau 0600
+        self.assertEqual(f(marke=True), "NUORB-LOCKS gate=lost dev=open")                         # Marke da, Datei weg
+        self.assertEqual(f(gate=0o600, geraete=0o400, liste=True), "NUORB-LOCKS gate=open dev=locked")
+        self.assertEqual(f(gate=0o600, geraete=0o600), "NUORB-LOCKS gate=open dev=lost")          # Sperrdatei ohne Liste
+        self.assertEqual(f(gate=0o600, liste=True), "NUORB-LOCKS gate=open dev=open")             # Liste, noch keine Sperrdatei
+        self.assertEqual(f(gate=0o600, link=True), "NUORB-LOCKS gate=open dev=unclear")           # Symlink statt Sperrdatei
 
     def test_rueckkehr_mit_beschaedigter_sicherung_aendert_nichts(self):
         self.lauf("backup_before_update")
@@ -891,6 +1026,36 @@ if [ ! -f "{self.d}/gh-neu" ]; then export FAKE_GH_OLD=1; fi
         b = zeile.findall((PROXMOX / "ct-setup.sh").read_text())
         self.assertEqual(a, [f"{KEY_NEU} {KEY_ALT}"])
         self.assertEqual(a, b)
+
+
+class Abschluss(unittest.TestCase):
+    """finish(): Adresse und Update-Befehl gehören zu genau dieser Installation, nie zur Standardinstallation."""
+
+    def ausgabe(self, werte: str, env: str = "") -> str:
+        d = Path(temp_ordner("abschluss"))
+        (d / ".env").write_text(env)
+        skript = (f'set --; NUORB_LIB_ONLY=1; . "{INSTALL}"; DOCKER=(true); CNAME=x; IP=192.168.1.50; ADMIN_PORT=8444; '
+                  f'DIR="{d}"; {werte}; finish')
+        r = subprocess.run(["bash", "-c", skript], env={**os.environ, "HOME": str(d.parent), "LANG": "C.UTF-8"},
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_adresse_bei_bind(self):
+        for bind, host in (("127.0.0.1", "127.0.0.1"), ("", "192.168.1.50"), ("0.0.0.0", "192.168.1.50"),
+                           ("::", "192.168.1.50"), ("::1", "[::1]"), ("[::1]", "[::1]")):
+            with self.subTest(bind=bind):
+                self.assertIn(f"https://{host}:8444", self.ausgabe("NAME=nuorb", f"NUORB_BIND={bind}\n"))
+
+    def test_update_befehl(self):
+        lokal = self.ausgabe('NAME=probe; SOURCE=/q; IMAGE=probe:local')
+        self.assertNotIn("curl -fsSL", lokal)
+        self.assertIn("--name, --dir", lokal)
+        zweite = self.ausgabe('NAME=probe; DIR="$DIR/mit leer"')
+        self.assertIn("| bash -s -- --name probe --dir ", zweite)
+        self.assertIn("mit\\ leer", zweite)
+        standard = self.ausgabe('NAME=nuorb; DIR="$HOME/nuorb"')
+        self.assertRegex(standard, r"install\.sh \| bash\n")
 
 
 class ZweiteInstanz(unittest.TestCase):

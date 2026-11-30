@@ -54,6 +54,7 @@ import stat
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -88,7 +89,7 @@ LOG_MAX = 5 * 1024 * 1024
 MAX_REQUEST = 1024 * 1024        # größere Payloads: abgelehnt (pre blockiert dann)
 MAX_SCAN = 256 * 1024            # so viel Argumenttext wird nach Heimnetz-Zielen durchsucht
 LEVELS = ("allow", "confirm", "confirm_after_outside", "deny")
-RULE_FIELDS = {"match", "level", "timeout", "outside", "note"}
+RULE_FIELDS = {"match", "level", "timeout", "outside", "note", "budget"}
 
 # ------------------------------------------------------------------ Werkzeuge (Namen in Hermes v0.23.4, toolsets.py:11-36)
 # Default-deny: Was hier nicht als lesend steht, gilt als Werkzeug mit Wirkung (auch unbekannte Plugin-Werkzeuge).
@@ -149,6 +150,108 @@ SHELL_TOOLS = frozenset({"terminal", "process_manage"})
 # Web/Browser (liefen lokal im NuOrb-Netz), execute_code (RPC zurück ins Gateway), memory, Skills, Cron, Unteragenten.
 CODING_TOOLS = frozenset({"terminal", "process_manage", "read_file", "write_file", "patch", "search_files", "todo",
                           "todo_list", "clarify", "tool_search", "tool_describe", "tool_call"})
+
+# Gate E: Unteragenten (delegate_task) im Modus „coding“. Standard gesperrt wie bisher. Frei nur mit einer Regel
+# {"match": "delegate_task", "level": "allow"|"confirm", "budget": N} in rules.json (schreibt nur das Panel, nie
+# hermes/hermescode: keine Selbstfreigabe). Außerhalb des Coding-Modus lockert so eine Regel nie (effective_rule).
+# N = gestartete Unteragenten je Unterhaltung. Hermes vererbt die conversation_id (H:tools/delegate_tool.py:365), darum
+# verbrauchen Kinder dasselbe Budget. Dazu kommen feste Grenzen über alle Unterhaltungen. Der Zähler liegt dauerhaft in
+# delegations.json (Store.delegations) und übersteht einen Neustart. Ist er nicht sicher lesbar oder schreibbar: Sperre.
+# Gebucht wird vor der Ausführung, auch bei einer Karte; eine abgelehnte Karte verbraucht also Budget.
+# Ablauf: Das Budget einer Unterhaltung kommt DELEGATE_CONV_TTL nach der letzten Buchung zurück. Vorher zurücksetzen
+# kann es nur root: Dienst stoppen, delegations.json beiseitelegen.
+# GRENZEN (ehrlich): gezählt werden nur Kinder. Laufzeit, Token und Kosten begrenzt dieser Dienst nicht (coding-sandbox.md,
+# Abschnitt 6). Es gilt die Systemzeit: Springt sie vor, laufen die Fristen früher ab. Springt sie nur zurück, bleibt
+# alles belegt. Wird während eines Vorsprungs über die Frist hinaus gebucht, sind die alten Einträge endgültig weg, auch
+# nach dem Zurückspringen, und die neuen zählen bis zu ihrem späteren Zeitpunkt weiter. Wer Code als hermescode
+# ausführt, kann Kennungen fälschen (und so das Coding-Budget aller aufbrauchen), Kinder aber auch ganz ohne diesen Hook
+# starten. Dagegen hilft kein Zähler, er begrenzt nur Aufrufe, die hier ankommen. Toolsets erbt ein Kind
+# ohne delegation (H:tools/delegate_tool_toolsets.py:76-123). Freigaben: Im Gateway landet eine Rückfrage des Kindes
+# als Karte im Lauf der Eltern (H:tools/delegate_tool_config.py:36-37). Die automatische Ablehnung (:38-55) gilt nur
+# außerhalb des Gateways.
+DELEGATE_BUDGET_MAX = 10
+DELEGATE_HOUR_MAX = 20                 # Unteragenten je 60 Minuten, über alle Unterhaltungen
+DELEGATE_DAY_MAX = 60                  # ebenso je 24 Stunden
+DELEGATE_CONV_TTL = 30 * 86400
+DELEGATE_LOG_MAX = DELEGATE_DAY_MAX    # Buchungen im Tagesfenster: jede hat mindestens ein Kind
+DELEGATE_CONV_MAX = 8192               # Kennungen; höchstens 60 Buchungen am Tag x 30 Tage x 4 Kennungen = 7200
+DELEGATE_FILE = "delegations.json"
+DELEGATE_FILE_MAX = 2 << 20
+DELEGATE_FIELDS = frozenset({"action", "goal", "context", "tasks", "subagent_id", "message"})
+DELEGATE_TASK_FIELDS = frozenset({"goal", "context"})
+
+
+class CounterError(Exception):
+    """Der Zähler der Unteragenten ist nicht sicher nutzbar: delegate_task wird gesperrt."""
+
+
+def _delegate_text(v) -> bool:
+    return isinstance(v, str) and bool(v.strip())
+
+
+def delegate_spawns(args: dict) -> int | None:
+    """Wie viele Unteragenten startet dieser Aufruf? None = nicht erlaubte Form (sperren).
+
+    Erlaubt sind nur Formen, die Hermes sicher genauso zählt (H:tools/delegate_tool_tasks.py:21-34, 65-107). Hermes
+    liest zum Beispiel tasks auch als JSON-Text und zieht es goal vor (Review E1). Darum gilt ohne Umdeutung:
+      - spawn (oder kein action): entweder goal (Text) mit optionalem context, oder tasks als nicht leere Liste von
+        Objekten mit goal und optionalem context. Nie beides, auch nicht goal mit leerer Liste.
+      - list ohne weitere Felder, stop nur mit subagent_id: starten nichts.
+    Alles andere ist gesperrt: jede andere Schreibweise von action, steer und continue (continue baut ein Kind mit
+    eigenen gespeicherten Werkzeugen neu auf), images (das Gateway läse Dateien und Adressen selbst, außerhalb der
+    Sandbox, Review E2), output_schema (ein Schema aus Modelltext ginge an den Schemaprüfer im Gateway) und jedes
+    unbekannte Feld. None zählt bei bekannten Feldern wie „fehlt“, so liest es auch Hermes."""
+    if not set(args) <= DELEGATE_FIELDS:
+        return None
+    a = {k: v for k, v in args.items() if v is not None}
+    action = a.pop("action", "spawn")
+    if not isinstance(action, str):
+        return None
+    if action == "list":
+        return None if a else 0
+    if action == "stop":
+        return 0 if set(a) == {"subagent_id"} and _delegate_text(a["subagent_id"]) else None
+    if action != "spawn":
+        return None
+    if set(a) == {"tasks"}:
+        tasks = a["tasks"]
+        if not isinstance(tasks, list) or not tasks:
+            return None
+        ok = all(isinstance(t, dict) and set(t) <= DELEGATE_TASK_FIELDS and _delegate_text(t.get("goal"))
+                 and isinstance(t.get("context"), (str, type(None))) for t in tasks)
+        return len(tasks) if ok else None
+    if set(a) <= {"goal", "context"} and _delegate_text(a.get("goal")) and isinstance(a.get("context", ""), str):
+        return 1
+    return None
+
+
+def coding_delegate_refusal(rule: dict | None, args: dict,
+                            read_state: Callable[[], dict] | None) -> tuple[str, str] | None:
+    """(Meldung, Grund fürs Protokoll), warum delegate_task im Modus coding nicht laufen darf. None: Regeln wie sonst.
+    read_state liefert {"used", "hour", "day"} aus Store.delegations oder {"error": Grund}. Fehlt es, wird gesperrt.
+    Aufgerufen wird es erst, wenn Regel und Form stimmen und der Aufruf wirklich ein Kind startet: Der Zähler liegt in
+    einer Datei und wird unter der gemeinsamen Sperre gelesen, die auch die Sprache braucht (Nachreview N7)."""
+    budget = rule.get("budget") if rule and rule.get("match") == "delegate_task" else None
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
+        return ("delegate_task is not enabled for NuOrb coding (the admin sets a subagent budget in the tool rules).",
+                "no budget")
+    n = delegate_spawns(args)
+    if n is None:
+        return ("delegate_task: this form is not allowed here. Use either goal (with optional context) or tasks as a list "
+                "of objects with goal and optional context, and no other fields.", "invalid form")
+    if n == 0:
+        return None
+    state = read_state() if read_state else None
+    if not state or state.get("error"):
+        return ("NuOrb cannot count subagents safely right now, so delegate_task was blocked. Nothing was run.",
+                f"counter not available ({(state or {}).get('error') or 'no state'})")
+    for key, limit, what in (("used", budget, "for this coding task"), ("hour", DELEGATE_HOUR_MAX, "per hour"),
+                             ("day", DELEGATE_DAY_MAX, "per day")):
+        if state[key] + n > limit:
+            return (f"NuOrb's subagent budget {what} is used up ({state[key]} of {limit}, this call asks for {n} more).",
+                    f"{key} {state[key]} of {limit}, asks for {n}")
+    return None
+
 
 SECRET_KEY = re.compile(r"(token|key|pass|secret|auth|cookie)", re.I)
 SECRET_VAL = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_.-]+)")
@@ -246,6 +349,10 @@ def rule_error(i: int, r) -> str | None:
         return f"rule {i + 1} ({r['match']}): timeout must be 1 to 3600 seconds"
     if "outside" in r and not isinstance(r["outside"], bool):
         return f"rule {i + 1} ({r['match']}): outside must be true or false"
+    b = r.get("budget")
+    if b is not None and not (isinstance(b, int) and not isinstance(b, bool) and 1 <= b <= DELEGATE_BUDGET_MAX
+                              and r["match"] == "delegate_task"):
+        return f"rule {i + 1} ({r['match']}): budget only for match delegate_task, 1 to {DELEGATE_BUDGET_MAX} subagents"
     unknown = set(r) - RULE_FIELDS
     if unknown:
         return f"rule {i + 1} ({r['match']}): unknown fields {', '.join(sorted(unknown))}"
@@ -268,7 +375,7 @@ def rules_state(text: str | None, problem: str | None = None) -> dict:
         return {"rules": [], "status": "missing", "degraded": False, "problem": None}
     try:
         raw = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:   # RecursionError: zu tief verschachtelt, kein ValueError
         return {"rules": [], "status": "broken", "degraded": True, "problem": f"rules.json is not valid JSON ({getattr(exc, 'msg', exc)})"}
     items = raw.get("rules") if isinstance(raw, dict) else None
     if not isinstance(items, list):
@@ -296,6 +403,24 @@ def rule_for(tool: str, rules: list[dict]) -> dict | None:
 
 def default_level(tool: str) -> str:
     return "confirm_after_outside" if is_effect(tool) else "allow"
+
+
+STRICTNESS = {"allow": 0, "confirm_after_outside": 1, "confirm": 2, "deny": 3}
+
+
+def effective_rule(tool: str, rules: list[dict], coding: bool) -> dict | None:
+    """Wirksame Regel. Eine Regel mit budget ist für den Coding-Modus gedacht und lockert sonst nie (Review E3): Dort
+    gilt die strengere Stufe aus ihr und dem, was ohne sie gälte (nächste Regel oder Standard). Sie nur zu
+    überspringen, machte aus deny oder confirm eine schwächere Stufe."""
+    rule = rule_for(tool, rules)
+    if coding or not rule or "budget" not in rule:
+        return rule
+    rest = rule_for(tool, [r for r in rules if "budget" not in r])
+    base: dict[str, Any] = rest or {"match": rule["match"], "level": default_level(tool)}
+    out = {**base, "level": max(str(base["level"]), str(rule["level"]), key=STRICTNESS.__getitem__)}
+    if rule.get("outside") is True:
+        out["outside"] = True
+    return out
 
 
 # ------------------------------------------------------------------ Heimnetz-Ziele (M4)
@@ -607,8 +732,66 @@ def unattended(payload: dict) -> str | None:
     return None
 
 
+# ------------------------------------------------------------------ Grenzen je Sitzung (vorläufig, v0.7.8)
+# session_search liest alle Verläufe des Profils und kennt keine Besitzer. Bis es eine Suche nach Besitzer gibt, darf
+# nur der Panel-Chat suchen. Das Kennzeichen p vergibt die Oberfläche (nuorb-ui/server.py, SESSION_RE, _mark) nur an den
+# Besitzer panel. Schickt ein anderer Client eine bekannte p-ID, bekommt er eine neue u-Sitzung.
+# GRENZE: Dieser Dienst kann den HMAC nicht prüfen und bekommt den Schlüssel nicht. Das Kennzeichen hilft gegen Geräte
+# und anonyme Clients, nicht gegen einen Prozess, der als hermes läuft und Hook-Meldungen fälscht.
+# Folgesitzungen nach einer Verdichtung ohne genau dieses Format bleiben gesperrt.
+PANEL_SESSION = re.compile(r"nuorb-ui-p-[0-9a-f]{32}-[0-9a-f]{64}")
+# Panel und Aufgaben (auch abgezweigte): Was hier ins Gedächtnis, in Skills oder Namen geht, steht danach im
+# Systemprompt aller Geräte. Gesperrt statt mit Karte, denn keine Karte zeigt vor dem Klick sicher den ganzen Inhalt. Die
+# Hintergrund-Prüfung trägt dieselbe session_id wie der Chat (H:agent/background_review.py:1115-1117), die Sperre gilt
+# auch für sie. task_id ist die Sitzung, mit der der Zug begann, auch wenn eine Verdichtung die session_id wechselt
+# (H:gateway/run_turn_runner.py:1091, H:gateway/platforms/api_server.py:3712, H:gateway/platforms/api_server_runs.py:949).
+PRIVATE_SESSIONS = ("nuorb-ui-p-", "nuorb-task-", "nuorb-fork-")
+SHARED_WRITES = frozenset({"memory", "skill_manage", "mcp__nuorb__name_setzen", "mcp__nuorb__nutzername_setzen"})
+# Geplante Aufträge laufen später in einer eigenen Sitzung („local-…“, task_id „cron:…“). Dort ist die Herkunft nicht
+# mehr erkennbar, und memory bleibt frei, denn Aufträge von Geräten brauchen es. Darum lassen sich Aufträge aus Panel
+# und Aufgaben nicht ändern, auch nicht starten (run nimmt einen eigenen Text an). Ansehen geht weiter. cronjob ist der
+# alte Name: Hermes benennt ihn vor dem Hook um (H:model_tools.py:636, H:agent/tool_executor.py:391, 460).
+CRON_TOOLS = frozenset({"cronjob_manage", "cronjob"})
+
+
+def cron_reads_only(args) -> bool:
+    """Nur der eindeutig lesende Aufruf: action genau „list“, dazu höchstens include_disabled. Hermes kennt keine
+    weitere lesende Aktion (H:tools/cronjob_tools.py:1019-1036). None zählt wie ein fehlendes Feld."""
+    if not isinstance(args, dict):
+        return False
+    a = {k: v for k, v in args.items() if v is not None}
+    return a.pop("action", None) == "list" and (not a or set(a) == {"include_disabled"} and
+                                                 isinstance(a["include_disabled"], bool))
+
+
+def session_refusal(tool: str, payload: dict) -> tuple[str, str] | None:
+    """(Meldung, Grund fürs Protokoll), wenn diese Sitzung das Werkzeug nie nutzen darf. Keine Regel, Karte oder
+    Freigabe hebt das auf."""
+    tool = tool.strip().lower()
+    if tool != "session_search" and tool not in SHARED_WRITES and \
+            (tool not in CRON_TOOLS or cron_reads_only(payload.get("tool_input"))):
+        return None
+    raw = payload.get("extra")
+    extra = raw if isinstance(raw, dict) else {}
+    sid, conv = payload.get("session_id"), extra.get("conversation_id")
+    others = (conv, extra.get("task_id"), extra.get("parent_session_id"), payload.get("parent_session_id"))
+    if tool == "session_search":
+        panel = (isinstance(sid, str) and PANEL_SESSION.fullmatch(sid) and conv == sid
+                 and all(v in (None, "", sid) for v in others) and not extra.get("kanban_task_id"))
+        return None if panel else ("This tool is not available here.", "session search: not a panel chat (provisional lock)")
+    if any(isinstance(v, str) and v.strip().startswith(PRIVATE_SESSIONS) for v in (sid, *others)):
+        if tool in CRON_TOOLS:
+            return ("Scheduled jobs can only be listed in this conversation. Nothing was changed. "
+                    "Use the Schedules page in the NuOrb admin panel instead.",
+                    "scheduled job change from a panel or task session (provisional lock)")
+        return ("Saving to shared memory, skills or names is not available in this conversation. Nothing was saved.",
+                "shared write from a panel or task session (provisional lock)")
+    return None
+
+
 def decide(event: str, payload: dict, *, rules: dict, mode: str, mark: dict | None, targets: set,
-           now_ns: int, resolver=resolve, granted: bool = False) -> dict:
+           now_ns: int, resolver=resolve, granted: bool = False,
+           delegate: Callable[[], dict] | None = None) -> dict:
     """Entscheidung für einen Hook-Aufruf. Reine Funktion: kein Socket, keine Dateien (bis auf DNS über resolver).
 
     rules: Ergebnis von rules_state(), mode: "narrow" | "extended" (alles andere zählt als narrow), mark: bestehende
@@ -635,7 +818,10 @@ def decide(event: str, payload: dict, *, rules: dict, mode: str, mark: dict | No
     if not isinstance(tool, str) or not tool.strip():
         return block("NuOrb: tool call without a tool name, refused.", "malformed payload") if event == "pre" else out(
             None, "ignored", "malformed payload")
-    rule = rule_for(tool, rules["rules"])
+    locked = session_refusal(tool, payload) if event == "pre" else None
+    if locked:   # vor Regeln, Karte und Freigabe
+        return block(*locked)
+    rule = effective_rule(tool, rules["rules"], coding)
     level = rule["level"] if rule else ("allow" if coding else default_level(tool))
     effect = is_effect(tool)
     if rules.get("degraded") and effect and level in ("allow", "confirm_after_outside"):
@@ -645,7 +831,11 @@ def decide(event: str, payload: dict, *, rules: dict, mode: str, mark: dict | No
     if event == "post":
         return out(None, "marked" if source else "seen", "outside content read" if source else "", level, source)
 
-    if coding and tool not in CODING_TOOLS:
+    if coding and tool == "delegate_task" and level != "deny":   # deny sperrt unten, Gate E: nur mit Budget aus den Regeln (coding_delegate_refusal)
+        refusal = coding_delegate_refusal(rule, args, delegate)
+        if refusal:
+            return block(refusal[0], f"coding delegation: {refusal[1]}", level)
+    elif coding and tool != "delegate_task" and tool not in CODING_TOOLS:
         return block(f"{tool} is not available in NuOrb coding (only file, terminal and todo in the sandbox).",
                      "coding mode", level)
     if narrow and narrow_forbidden(tool):
@@ -834,6 +1024,7 @@ def log_entry(event: str, payload: dict, d: dict, peer: dict | None = None) -> d
     tool = str(payload.get("tool_name") or "")
     e: dict[str, Any] = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event, "tool": tool,
          "session": short_hash(str(payload.get("session_id") or "")),
+         "conv": short_hash(str(_v.get("conversation_id") or "")) if isinstance(_v := payload.get("extra"), dict) else "",
          "level": d["level"], "result": d["result"], "reason": str(d["reason"])[:300]}
     args = payload.get("tool_input")
     if event == "pre" and isinstance(args, dict) and args:
@@ -935,11 +1126,126 @@ class Store:
         self._grant_key = secrets.token_bytes(32)   # nur im Speicher: Neustart verwirft offene Freigaben
         self._lkg_lock = threading.Lock()
         self._lkg: list[dict] | None = None        # None = noch nicht geladen
+        self.state = state                         # Ordner von delegations.json (Gate E)
 
     def prepare(self) -> None:
         self.marks.mkdir(parents=True, exist_ok=True, mode=0o750)
         (self.grants / "used").mkdir(parents=True, exist_ok=True, mode=0o750)
         self.pending.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    # ---------------------------------------------------------------- Unteragenten (Gate E, Review E6/E8)
+    # delegations.json: {"v": 1, "conv": {sha256(Kennung): {"n": Kinder, "t": letzte Buchung}}, "log": [[t, Kinder]]}.
+    # Die Datei ist der einzige Stand (kein Zähler im Speicher), keine Kennung im Klartext. Nur dieser Dienst schreibt,
+    # der Aufrufer hält store.lock. Alles über den Ordner-Deskriptor, ohne Links zu folgen. Fehlt die Datei, beginnt
+    # die Zählung bei 0. hermes und hermescode können sie nicht entfernen, root und nuorbpol schon. nuorb besitzt den
+    # Ordner darüber und kann state/ umbenennen: Bis zum nächsten Start sperrt das, danach beginnt die Zählung bei 0
+    # (nuorb ist vertrauenswürdig und schreibt auch die Regeln). Ist sie kaputt, bleibt sie liegen und sperrt.
+    @staticmethod
+    def _delegate_key(key: str) -> str:
+        return hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()
+
+    def _state_dir(self) -> int:
+        fd = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid() or writable_by_subject(st, subject_ids()):
+            os.close(fd)
+            raise CounterError("state folder not trusted")
+        return fd
+
+    @staticmethod
+    def _check_delegations(d) -> tuple[dict[str, dict], list[list]]:
+        """Form genau prüfen. Alles Unerwartete ist ein Fehler, nie ein leerer Zähler."""
+        def zeit(v) -> bool:
+            return isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e11
+
+        def zahl(v) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 10**6
+
+        if not isinstance(d, dict) or set(d) != {"v", "conv", "log"} or type(d["v"]) is not int or d["v"] != 1 \
+                or not isinstance(d["conv"], dict) or not isinstance(d["log"], list) \
+                or len(d["conv"]) > DELEGATE_CONV_MAX or len(d["log"]) > DELEGATE_LOG_MAX:
+            raise CounterError("counter file has an unexpected form")
+        for k, e in d["conv"].items():
+            if not re.fullmatch(r"[0-9a-f]{64}", k) or not isinstance(e, dict) or set(e) != {"n", "t"} \
+                    or not zahl(e["n"]) or not zeit(e["t"]):
+                raise CounterError("counter file has an unexpected form")
+        for row in d["log"]:
+            if not isinstance(row, list) or len(row) != 2 or not zeit(row[0]) or not zahl(row[1]):
+                raise CounterError("counter file has an unexpected form")
+        return d["conv"], d["log"]
+
+    def _load_delegations(self, dfd: int, now: float) -> tuple[dict[str, dict], list[list]]:
+        try:   # O_NONBLOCK: eine untergeschobene FIFO hält den Dienst nicht an
+            fd = os.open(DELEGATE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        except FileNotFoundError:
+            return {}, []
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid() \
+                    or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or writable_by_subject(st, subject_ids()):
+                raise CounterError("counter file not trusted")
+            raw = f.read(DELEGATE_FILE_MAX + 1)
+        if len(raw) > DELEGATE_FILE_MAX:
+            raise CounterError("counter file too large")
+        try:
+            conv, rows = self._check_delegations(json.loads(raw.decode("utf-8")))
+        except (ValueError, RecursionError):
+            raise CounterError("counter file is damaged") from None
+        # Einträge aus der Zukunft (Uhr zurückgestellt) bleiben und zählen mit
+        return ({k: e for k, e in conv.items() if now - e["t"] <= DELEGATE_CONV_TTL},
+                [r for r in rows if now - r[0] <= 86400])
+
+    def delegations(self, now: float, keys: list[str]) -> dict[str, int]:
+        """Stand für diese Kennungen: used (höchster Stand einer Kennung), hour und day (alle Unterhaltungen).
+        CounterError, wenn der Zähler nicht sicher lesbar ist."""
+        if not keys:
+            raise CounterError("no session")
+        try:
+            dfd = self._state_dir()
+            try:
+                conv, rows = self._load_delegations(dfd, now)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            raise CounterError(f"counter not readable: {exc.__class__.__name__}") from None
+        names = {self._delegate_key(k) for k in keys}
+        if len(set(conv) | names) > DELEGATE_CONV_MAX:   # nie ältere Einträge verdrängen, das gäbe Budget zurück
+            raise CounterError("counter is full")
+        return {"used": max((conv[k]["n"] for k in names if k in conv), default=0),
+                "hour": sum(r[1] for r in rows if now - r[0] <= 3600), "day": sum(r[1] for r in rows)}
+
+    def book_delegations(self, now: float, keys: list[str], n: int) -> None:
+        """n Unteragenten dauerhaft buchen, vor der Ausführung. CounterError: nicht sicher gebucht, Aufruf sperren."""
+        used = self.delegations(now, keys)["used"]
+        tmp = f".{DELEGATE_FILE}.tmp"
+        try:
+            dfd = self._state_dir()
+            try:
+                conv, rows = self._load_delegations(dfd, now)
+                for k in {self._delegate_key(k) for k in keys}:
+                    conv[k] = {"n": used + n, "t": now}
+                rows.append([now, n])
+                data = {"v": 1, "conv": conv, "log": rows}
+                self._check_delegations(data)   # nie etwas schreiben, das beim Lesen sperrt
+                raw = json.dumps(data, separators=(",", ":")).encode()
+                with contextlib.suppress(FileNotFoundError):   # Rest eines Absturzes
+                    os.unlink(tmp, dir_fd=dfd)
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(raw)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, DELEGATE_FILE, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp, dir_fd=dfd)
+                    raise
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            raise CounterError(f"counter not writable: {exc.__class__.__name__}") from None
 
     # ---------------------------------------------------------------- Freigaben (PK7)
     @staticmethod
@@ -1373,7 +1679,16 @@ def handle(req, store: Store, peer: dict | None = None, *, rules_path: Path = RU
     with store.lock:
         mark = store.marked(keys, now)
         targets = valid_targets(req.get("targets"))
-        d = decide(op, payload, rules=rules, mode=mode, mark=mark, targets=targets, now_ns=time.time_ns())
+        delegating = mode == "coding" and op == "pre" and payload.get("tool_name") == "delegate_task"
+        # nur bei Bedarf und höchstens einmal lesen: Die zweite Entscheidung (granted) sieht denselben Stand vor der Buchung
+        counts = functools.lru_cache(maxsize=1)(lambda: delegate_state(store, keys, now)) if delegating else None
+        d = decide(op, payload, rules=rules, mode=mode, mark=mark, targets=targets, now_ns=time.time_ns(),
+                   delegate=counts)
+        # Erst buchen, dann pending anlegen oder eine Freigabe verbrauchen (N7). Einzige Ausnahme: unbeaufsichtigt
+        # gesperrt, dort entscheidet erst die Freigabe. Sonst kostete jeder abgewiesene Versuch Budget.
+        booked = delegating and (d["directive"] or {}).get("action") != "block"
+        if booked:
+            d = delegate_book(store, payload, keys, now, d)
         grant_note = None
         if op == "pre" and d.get("needs_grant"):   # nur wo sonst eine Bestätigung nötig wäre, nie bei einer Sperre
             sid = _str_or_empty(payload.get("session_id"))
@@ -1388,7 +1703,7 @@ def handle(req, store: Store, peer: dict | None = None, *, rules_path: Path = RU
                 store.add_pending(sid, str(payload.get("tool_name") or ""), payload.get("tool_input"), rk, now)
             if g:
                 d = decide(op, payload, rules=rules, mode=mode, mark=mark, targets=targets, now_ns=time.time_ns(),
-                           granted=True)
+                           granted=True, delegate=counts)
                 grant_note = (f"grant {g['id']} (task {str(g.get('task'))[:60]}, by {g['by'].get('kind')} "
                               f"{str(g['by'].get('id'))[:60]})")
                 d = {**d, "reason": f"{d['reason']}; {grant_note}"}
@@ -1399,9 +1714,10 @@ def handle(req, store: Store, peer: dict | None = None, *, rules_path: Path = RU
             if g:
                 store.append_log({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": "grant",
                                   "tool": str(payload.get("tool_name") or ""), "level": "-", "result": "grant-executed",
-                                  "reason": f"grant {g['id']} (card {str(g.get('rule_key'))[:80]}, task "
-                                            f"{str(g.get('task'))[:60]}, by {g['by'].get('kind')} "
+                                  "reason": f"grant {g['id']} (card, task {str(g.get('task'))[:60]}, by {g['by'].get('kind')} "
                                             f"{str(g['by'].get('id'))[:60]})"})
+        if delegating and not booked and (d["directive"] or {}).get("action") != "block":
+            d = delegate_book(store, payload, keys, now, d)
         failed = None
         if d["set_mark"] and (d["directive"] or {}).get("action") != "block":
             try:   # ohne Kennung gibt es nichts zu merken (unbeaufsichtigt zählt ohnehin als markiert)
@@ -1418,6 +1734,31 @@ def handle(req, store: Store, peer: dict | None = None, *, rules_path: Path = RU
     if failed and op == "post":
         return {"ok": False, "error": failed}
     return {"ok": True, "directive": d["directive"]}
+
+
+def delegate_state(store: Store, keys: list[str], now: float) -> dict:
+    """Zählerstand für decide() (Aufrufer hält store.lock). Fehler als {"error": Grund}: decide() sperrt dann."""
+    try:
+        return dict(store.delegations(now, keys))
+    except CounterError as exc:
+        return {"error": str(exc)}
+
+
+def delegate_book(store: Store, payload: dict, keys: list[str], now: float, d: dict) -> dict:
+    """Die Kinder dieses Aufrufs buchen (Aufrufer hält store.lock). Nicht sicher gebucht: Sperre ohne needs_grant, also
+    ohne Karte, ohne pending und ohne verbrauchte Freigabe."""
+    raw = payload.get("tool_input")
+    spawns = delegate_spawns(raw if isinstance(raw, dict) else {})
+    try:
+        if spawns is None:
+            raise CounterError("invalid form")
+        if spawns:
+            store.book_delegations(now, keys, spawns)
+        return d
+    except CounterError as exc:
+        return {**d, "needs_grant": False, "result": "block", "reason": f"coding delegation: counter not booked ({exc})",
+                "directive": {"action": "block", "message": "NuOrb cannot count subagents safely right now, so "
+                              "delegate_task was blocked. Nothing was run."}}
 
 
 @functools.lru_cache(maxsize=1)
@@ -1491,7 +1832,7 @@ def handle_grant(req, store: Store, peer: dict | None, *, granters: set[int], no
     store.append_log({**log, "tool": g["tool"], "session": short_hash(g["session"]), "result": "grant-created",
                       "reason": f"grant {g['id']} task {g['task'][:60]} by {g['by']['kind']} {g['by']['id'][:60]} "
                                 f"args {g['args_sha256'][:16]} ttl {int(g['expires'] - g['created'])} s"
-                                + (f" card {g['rule_key'][:80]}" if g.get("rule_key") else ""),
+                                + (" card" if g.get("rule_key") else ""),
                       "peer": peer})
     return {"ok": True, "grant": {k: g[k] for k in ("id", "session", "task", "tool", "args_sha256", "by", "created",
                                                      "expires", "rule_key") if k in g}}

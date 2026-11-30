@@ -4,6 +4,10 @@
     <h2 data-t="h_clients">Access tokens</h2>
     <p class="muted" data-t="intro">Coding runtime and background services reach the configured models only through the NuOrb proxy. The provider keys stay on this server; each service gets its own token with roles and a daily budget.</p>
     <p class="warn" id="listMsg" hidden></p>
+    <p class="warn" id="gateMsg" hidden></p>
+    <p id="gateFix" hidden><button class="btn" id="gateOpen" type="button" data-t="gate_open">Revoke all access and allow sending</button></p>
+    <p class="warn" id="lockMsg" hidden></p>
+    <p id="lockFix" hidden><button class="btn" id="lockRepair" type="button" data-t="lock_repair">Fix lock file permissions</button></p>
     <div class="table-wrap"><table><thead><tr><th data-t="th_name">Name</th><th data-t="th_roles">Roles</th><th data-t="th_cloud">Cloud</th><th data-t="th_budget">Daily budget</th><th data-t="th_created">Created</th><th></th></tr></thead>
       <tbody id="clientBody"></tbody></table></div>
     <p class="muted" id="proxyInfo"></p>
@@ -11,10 +15,21 @@
 
   <section class="panel">
     <h2 data-t="h_targets">Target addresses</h2>
-    <p class="muted" data-t="targets_intro">The proxy sends only to addresses you have confirmed here. If an address in the configuration changes, it stops until you confirm the new one. Confirm only addresses you entered yourself.</p>
+    <p class="muted" data-t="targets_intro">The proxy sends only to targets you have confirmed here, with the key that was set at that time. If an address or key changes, it stops until you confirm again. Confirm only what you entered yourself.</p>
     <p class="warn" id="targetMsg" hidden></p>
+    <p id="targetFix" hidden><button class="btn" id="targetReset" type="button" data-t="reset">Set damaged file aside</button></p>
     <div class="table-wrap"><table><thead><tr><th data-t="th_target">Target</th><th data-t="th_addr">Configured address</th><th data-t="th_confirmed">Confirmed address</th><th data-t="th_state">Status</th><th></th></tr></thead>
       <tbody id="targetBody"></tbody></table></div>
+    <p class="muted" data-t="targets_limits">Limits: NuOrb recognizes Ollama cloud models only by their name. Do not copy them under another name. Without https it cannot verify a service on another computer, and an address of the Docker host counts as another computer.</p>
+  </section>
+
+  <section class="panel">
+    <h2 data-t="h_rules">Cloud per role</h2>
+    <p class="muted" data-t="rules_intro">Without permission here, a role never uses the cloud, even if a cloud model is assigned to it. “Always confidential” keeps every request of the role local, whatever the service sends.</p>
+    <div class="table-wrap"><table><thead><tr><th data-t="th_role">Role</th><th data-t="th_cloud">Cloud</th><th data-t="th_sensitive">Always confidential</th></tr></thead>
+      <tbody id="ruleBody"></tbody></table></div>
+    <p><button class="btn primary" id="ruleSave" type="button" data-t="save_rules" disabled>Save roles</button> <span id="ruleMsg" class="muted"></span></p>
+    <p id="ruleFix" hidden><button class="btn" id="ruleReset" type="button" data-t="reset">Set damaged file aside</button></p>
   </section>
 
   <section class="panel" id="tokenBox" hidden>
@@ -33,7 +48,8 @@
     <div class="row"><label for="cTokens" data-t="f_tokens">Tokens per day (0 = no limit)</label><input id="cTokens" class="mono" inputmode="numeric" value="200000"></div>
     <div class="row"><label for="cRequests" data-t="f_requests">Requests per day (0 = no limit)</label><input id="cRequests" class="mono" inputmode="numeric" value="500"></div>
     <p><label class="check"><input type="checkbox" id="cCloud"> <span data-t="f_cloud">May use cloud models</span></label></p>
-    <p class="muted" data-t="cloud_note">Without this, the proxy only forwards to the local brain and endpoints in your home network. Requests marked as confidential always stay local.</p>
+    <p><label class="check"><input type="checkbox" id="cSensitive"> <span data-t="f_sensitive">Always confidential (never cloud, whatever the service sends)</span></label></p>
+    <p class="muted" data-t="cloud_note">Without this, the proxy only forwards to the local brain and endpoints in your home network. The role needs cloud permission as well (above). Requests marked as confidential always stay local.</p>
     <p id="cHandoffRow"><label class="check"><input type="checkbox" id="cHandoff"> <span data-t="f_handoff">Hand over to the coding gateway (file, token not shown)</span></label></p>
     <p><button class="btn primary" id="cCreate" type="button" data-t="create">Create access</button> <span id="cMsg" class="muted"></span></p>
   </section>

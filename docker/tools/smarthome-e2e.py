@@ -7,12 +7,17 @@ Voraussetzungen (alles lokal, nur 127.0.0.1):
     -> Zugangsdatei ~/.cache/nuorb-smarthome-test/smarthome.env
 Ablauf: Zugang in den Container (600), NUORB_SMARTHOME=1, MCP direkt (lesen), dann über Hermes mit einem Mock-Gehirn,
 das gezielt Werkzeuge aufruft: Lesen ohne Rückfrage, Schalten mit Bestätigungskarte (ablehnen -> nichts passiert,
-freigeben -> HA/ioBroker schalten). Danach alles zurück (Smart Home aus, Zugang gelöscht, Gehirn wieder wie vorher).
+freigeben -> HA/ioBroker schalten). Danach alles zurück auf den gesicherten Stand: config.yaml, Zugang, Gehirn,
+Testgerät. Auch bei Fehler, INT und TERM, nach kill -9 beim nächsten Lauf (e2e_host.py). Fremdes wird nie überschrieben.
+Nicht zurückgesetzt: die Test-Lampen in HA und ioBroker und was first_run.py sonst bei jedem Containerstart schreibt.
+Nur gegen Testcontainer: Name und Volumes werden geprüft, und beide Adressen müssen zu diesem Container gehören.
+Exit: 0 bestanden und alles zurück, 1 Fehler, 97 bis 99 Abbruch (siehe e2e_host.py).
 Aufruf: E2E_PASSWORD=… python3 docker/tools/smarthome-e2e.py [--zugang ~/.cache/nuorb-smarthome-test/smarthome.env]
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -29,6 +34,10 @@ spec = importlib.util.spec_from_file_location("e2e", HIER / "e2e-test.py")
 e2e = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(e2e)
 check, Client = e2e.check, e2e.Client
+sys.path.insert(0, str(HIER))
+import e2e_host  # noqa: E402
+
+CONF = "/opt/nuorb-state/nuorb/config"
 
 
 def dexec(c: str, cmd: str, user: str = "hermes", stdin: bytes | None = None, timeout: int = 60) -> str:
@@ -129,14 +138,29 @@ def main() -> int:
     ap.add_argument("--mock-port", type=int, default=18436)
     ap.add_argument("--password", default=os.environ.get("E2E_PASSWORD", ""))
     a = ap.parse_args()
-    C, zpfad = a.container, Path(a.zugang)
+    lauf = e2e_host.Lauf(a.container, "smarthome-e2e.py")
+    try:
+        e2e_host.check_urls(e2e_host.target(a.container), a.ui, a.admin)
+        with lauf:
+            tests(a, lauf)
+    except e2e_host.Abbruch as exc:
+        print(f"ABBRUCH {exc}")
+        return exc.code
+    bad = [n for n, ok, _ in e2e.results if not ok]
+    print(f"\n{len(e2e.results) - len(bad)}/{len(e2e.results)} Smart-Home-Prüfungen bestanden."
+          + (f" Fehlgeschlagen: {', '.join(bad)}" if bad else ""))
+    return 1 if bad or not lauf.ok else 0
+
+
+def tests(a: argparse.Namespace, lauf: e2e_host.Lauf) -> None:
+    C, zpfad = lauf.name, Path(a.zugang)
     z = env_datei(zpfad)
     insecure = ssl.create_default_context()
     insecure.check_hostname, insecure.verify_mode = False, ssl.CERT_NONE
     adm = Client(a.admin, insecure); adm.headers["X-NuOrb"] = "1"
     st, _ = adm.req("POST", "/api/auth/login", {"password": a.password})
     if not check("Admin-Anmeldung", st == 200):
-        return 1
+        return
 
     # ------------------------------------------------ Standard: aus
     cfg = dexec(C, "cat /opt/data/config.yaml")
@@ -145,11 +169,18 @@ def main() -> int:
     check("Skill smart-home/smarthome installiert", "name: smarthome" in dexec(C, "cat /opt/data/skills/smart-home/smarthome/SKILL.md"))
 
     # ------------------------------------------------ Zugang + Einschalten
+    # Vorher alles sichern, was der Test direkt oder über das Panel ändert
+    lauf.oeffnen({"config": ("/opt/data/config.yaml", "gehirn"), "ui": (f"{CONF}/ui.json", "ui"),
+                  "brain": ("/opt/nuorb-state/nuorb/admin/brain.json", "merker"),
+                  "fertig": (f"{CONF}/setup-done.json", "fertig"), "zugang": ("/opt/data/smarthome.env", "summe")})
+    lauf.g("erlaube", "zugang", hashlib.sha256(zpfad.read_bytes()).hexdigest())
+    lauf.gateway = True
     dexec(C, "umask 077; cat > /opt/data/smarthome.env", stdin=zpfad.read_bytes())
     out = dexec(C, f"export NUORB_SMARTHOME=1; ( {FIRST_RUN} ) 2>&1 | grep -i smart", user="root")
     cfg = dexec(C, "cat /opt/data/config.yaml")
     an = [b.split("trust:", 1)[0] for b in cfg.split("  smarthome")[1:]]
     check("NUORB_SMARTHOME=1 schaltet beide Einträge ein", len(an) >= 2 and all("enabled: true" in b for b in an[:2]), out.strip()[:120])
+    lauf.merken()
     check("Zugangsdatei nur für den Besitzer (600)", dexec(C, "stat -c %a /opt/data/smarthome.env").strip() == "600")
 
     # ------------------------------------------------ MCP direkt gegen HA und ioBroker
@@ -164,7 +195,7 @@ def main() -> int:
 
     # ------------------------------------------------ Über Hermes mit Mock-Gehirn (ruft Werkzeuge gezielt auf)
     _, setup0 = adm.req("GET", "/api/setup")
-    old_url, model = setup0.get("ollama_url", ""), setup0.get("ollama_model", "")
+    model = setup0.get("ollama_model", "")
     log = Path(tempfile.mkdtemp(prefix="sh-mock-", dir=str(HIER.parent / ".work"))) / "mock.log"
     mock = subprocess.Popen([sys.executable, str(HIER / "mock-llm.py"), str(a.mock_port)], stdout=open(log, "w"), stderr=subprocess.STDOUT)
     app = Client(a.ui, insecure)
@@ -175,8 +206,11 @@ def main() -> int:
         st, d = adm.req("POST", "/api/setup/apply", {"mode": "local", "ollama_url": f"127.0.0.1:{a.mock_port}",
                                                     "ollama_model": model, "context": 65536, "remote_model": ""}, timeout=150)
         check("Gehirn auf Werkzeug-Mock umgestellt (Gateway lädt die MCP-Server neu)", st == 200, str(d)[:80])
+        lauf.merken()
+        geraet = f"e2e-geraet-{lauf.run}"
+        lauf.g("vermerk", "geraet", geraet)
         st, pc = adm.req("POST", "/api/pairing/new", {})
-        st, d = app.req("POST", "/api/pair", {"code": pc.get("code", ""), "device": "SmartHome-Test", "platform": "android"})
+        st, d = app.req("POST", "/api/pair", {"code": pc.get("code", ""), "device": geraet, "platform": "android"})
         app.headers["Authorization"] = f"Bearer {d.get('token', '')}"
         for _ in range(40):
             st, s = app.req("GET", "/api/status")
@@ -208,17 +242,6 @@ def main() -> int:
               f"{before} -> {after} {ans[:80]!r}")
     finally:
         mock.terminate()
-        app.req("POST", "/api/unpair")
-        adm.req("POST", "/api/setup/apply", {"mode": "local", "ollama_url": old_url, "ollama_model": model,
-                                            "context": 65536, "remote_model": ""}, timeout=150)
-        out = dexec(C, f"rm -f /opt/data/smarthome.env; export NUORB_SMARTHOME=0; ( {FIRST_RUN} ) 2>&1 | grep -i smart", user="root")
-        cfg = dexec(C, "cat /opt/data/config.yaml")
-        an = [b.split("trust:", 1)[0] for b in cfg.split("  smarthome")[1:]]
-        check("Aufgeräumt: Smart Home wieder aus, Zugang gelöscht", an and not any("enabled: true" in b for b in an[:2]), out.strip()[:100])
-
-    bad = [n for n, ok, _ in e2e.results if not ok]
-    print(f"\n{len(e2e.results) - len(bad)}/{len(e2e.results)} Smart-Home-Prüfungen bestanden." + (f" Fehlgeschlagen: {', '.join(bad)}" if bad else ""))
-    return 1 if bad else 0
 
 
 if __name__ == "__main__":

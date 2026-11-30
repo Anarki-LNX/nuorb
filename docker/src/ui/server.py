@@ -14,6 +14,7 @@ Start: ~/nuorb-ui/venv/bin/python -I ~/nuorb-ui/server.py
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import fcntl
 import io
@@ -387,24 +388,43 @@ async def lan_only(request: Request, call_next):
         return JSONResponse({"detail": "Anfrage zu groß."}, status_code=413)
     # Kopplungspflicht (wie im Docker-Image). Auf nuorb vorerst aus (NUORB_REQUIRE_PAIRING=0): Kiosk und LAN-Browser
     # haben keinen Token. Eingeschaltet brauchen alle /api/* ausser info/pair einen Geraete-Token.
-    path = request.url.path
+    path, authed = request.url.path, None
     if path.startswith("/api/") and request.method in UNSAFE_METHODS and not origin_ok(request):
         cip = request.client.host if request.client else "?"
         print(f"[csrf] {cip}: {request.method} {path} abgelehnt (Origin {request.headers.get('origin', '-')[:80]!r}, "
               f"Sec-Fetch-Site {request.headers.get('sec-fetch-site', '-')[:20]!r})", flush=True)
         return JSONResponse({"detail": "Anfrage abgelehnt: nur von der eigenen Oberfläche."}, status_code=403)
-    if pairing_required() and path.startswith("/api/") and path not in PAIR_PUBLIC and device_for_request(request) is None:
-        return JSONResponse({"detail": "pairing_required"}, status_code=401)
-    if not pairing_required() and path.startswith("/api/") and device_token(request):
-        device_for_request(request)  # „zuletzt gesehen“ auch ohne Kopplungspflicht nachfuehren (Kachel „Phones“)
+    if path.startswith("/api/"):
+        try:
+            if pairing_required():
+                if path not in PAIR_PUBLIC and not (authed := await aside(device_for_request, request)):
+                    return JSONResponse({"detail": "pairing_required"}, status_code=401)
+            elif device_token(request):
+                with contextlib.suppress(DeviceError):  # ohne Kopplungspflicht nur „zuletzt gesehen“ (Kachel „Phones“)
+                    await aside(device_for_request, request)
+        except DeviceError as exc:
+            return exc.response()
     if path == "/api/status":  # Diagnose: kommt ein Geraete-Token mit? (je IP hoechstens alle 10 min eine Zeile)
         cip = request.client.host if request.client else "?"
         if time.time() - _tokdiag.get(cip, 0) > 600:
             _tokdiag[cip] = time.time()
             tk = device_token(request)
             src = "Bearer" if request.headers.get("authorization", "").lower().startswith("bearer ") else "Cookie" if tk else "-"
-            print(f"[geraet] {cip}: Token {('gueltig' if device_for_request(request) else 'ungueltig') + ' (' + src + ')' if tk else 'keiner'}", flush=True)
+            try:
+                gilt = "gueltig" if await aside(device_for_request, request) else "ungueltig"
+            except DeviceError as exc:
+                gilt = exc.code
+            print(f"[geraet] {cip}: Token {gilt + ' (' + src + ')' if tk else 'keiner'}", flush=True)
     resp = await call_next(request)
+    # offenen Strom nach einem Widerruf beenden (Buendel B9). Das Docker-Image macht das selbst (device_stream_done).
+    if authed and not getattr(request.state, "device_stream_done", False) \
+            and resp.headers.get("content-type", "").startswith("text/event-stream"):
+        async def still() -> bool:
+            try:
+                return await aside(device_for_request, request) is not None
+            except DeviceError:
+                return False
+        resp.body_iterator = device_stream(resp.body_iterator, still, STREAM_CHECK_S)
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
     resp.headers.setdefault("Permissions-Policy", "microphone=(self), camera=()")
@@ -501,8 +521,125 @@ async def stt(audio: UploadFile = File(...)):
 
 
 # --------------------------------------------------------------------------- Hermes-Runs
-def _new_session() -> str:
-    return f"nuorb-ui-{datetime.now():%Y%m%d-%H%M}-{secrets.token_hex(3)}"
+# Sitzungen und Laeufe gehoeren dem Besitzer, fuer den der Server sie ausgestellt hat (Review B1b). Hermes kennt keine
+# Besitzer und laedt jede Sitzung, deren ID es bekommt, auch die der Aufgaben. Darum stellt nur der Server IDs aus:
+# Zufall plus HMAC ueber Zweck, Besitzer und Zufall (Sitzung) bzw. Hermes-ID (Lauf). Alles andere gilt als fremd.
+#   Besitzer: "device:<Geraete-ID>" (bleibt bei einer Token-Rotation gleich, ist nach neuer Kopplung neu), "anon" (ohne
+#   Kopplungspflicht, alle Clients ohne gueltiges Token zusammen), im Docker-Image zusaetzlich "panel" (siehe ui_main.py).
+#   "unknown": Geraeteliste nicht lesbar, dann wird nie eine Sitzung fortgesetzt. Nie eine Angabe des Clients.
+SESSION_RE = re.compile(r"nuorb-ui-([pu])-([0-9a-f]{32})-([0-9a-f]{64})")   # p: nur Panel, u: alle anderen
+RUN_RE = re.compile(r"([A-Za-z0-9_:-]{1,60})\.([0-9a-f]{64})")
+SESSION_KEY = "session.key"           # 32 Zufallsbytes neben devices.json, 0600, wird nie ausgegeben
+_RUN_KEY = secrets.token_bytes(32)    # nur fuer Laeufe, solange session.key nicht benutzbar ist
+_key_log = [-60.0]
+
+
+def session_key() -> bytes | None:
+    """Schluessel lesen und beim ersten Mal anlegen. None, wenn er nicht sicher benutzbar ist (Link, fremder Besitzer,
+    anderer Modus, falsche Laenge, Lesefehler). Dann beginnt immer eine neue Sitzung. Eine vorhandene Datei wird nie
+    ueberschrieben. Angelegt wird atomar unter einer Sperre auf dem Ordner, ohne zu warten."""
+    try:
+        dfd = os.open(CONF_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            try:
+                return _read_session_key(dfd)
+            except FileNotFoundError:
+                fcntl.flock(dfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:                                   # inzwischen von einem anderen Prozess angelegt?
+                return _read_session_key(dfd)
+            except FileNotFoundError:
+                _create_session_key(dfd)
+            return _read_session_key(dfd)
+        finally:
+            os.close(dfd)
+    except (OSError, ValueError) as exc:
+        if time.monotonic() - _key_log[0] >= 60:   # hoechstens eine Zeile pro Minute
+            _key_log[0] = time.monotonic()
+            print(f"[session] {SESSION_KEY} nicht benutzbar ({exc.__class__.__name__}), jede Anfrage beginnt eine neue "
+                  "Sitzung", flush=True)
+        return None
+
+
+def _read_session_key(dfd: int) -> bytes:
+    fd = os.open(SESSION_KEY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.geteuid() \
+                or st.st_nlink != 1 or st.st_size != 32:
+            raise ValueError("keine sichere Datei")
+        key = os.read(fd, 33)
+    finally:
+        os.close(fd)
+    if len(key) != 32:
+        raise ValueError("falsche Laenge")
+    return key
+
+
+def _create_session_key(dfd: int) -> None:
+    tmp = f".{SESSION_KEY}.{secrets.token_hex(8)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(secrets.token_bytes(32))
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(tmp, SESSION_KEY, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp, dir_fd=dfd)
+        raise
+    with contextlib.suppress(OSError):            # manche Dateisysteme kennen kein fsync auf Ordner
+        os.fsync(dfd)
+
+
+def _seal(key: bytes, purpose: str, owner: str, value: str) -> str:
+    return hmac.new(key, json.dumps(["nuorb-ui-v1", purpose, owner, value]).encode(), hashlib.sha256).hexdigest()
+
+
+# ACHTUNG: Name und Aufruf ueber das Modul-Global stabil lassen, das Docker-Image ersetzt session_owner.
+def session_owner(request: Request) -> str:
+    try:
+        did = device_for_request(request)
+    except DeviceError as exc:
+        return "anon" if exc.status == 401 else "unknown"
+    return f"device:{did}" if did else "anon"
+
+
+def _mark(owner: str) -> str:
+    """Kennzeichen in der Sitzungs-ID, nur aus dem geprueften Besitzer. Der Policy-Dienst verlaesst sich darauf: Eine
+    Sitzung mit p bekommt nur das Panel, auch wenn ein anderer Client eine bekannte ID mit p schickt."""
+    return "p" if owner == "panel" else "u"
+
+
+def new_session(owner: str) -> str:
+    value = f"{_mark(owner)}-{secrets.token_hex(16)}"
+    return f"nuorb-ui-{value}-{_seal(session_key() or secrets.token_bytes(32), 'session', owner, value)}"
+
+
+def own_session(sid, owner: str) -> bool:
+    """Hat der Server diese Sitzung mit diesem Kennzeichen fuer genau diesen Besitzer ausgestellt?"""
+    m = SESSION_RE.fullmatch(sid) if isinstance(sid, str) else None
+    key = session_key() if m and m[1] == _mark(owner) and owner != "unknown" else None
+    return bool(m and key) and hmac.compare_digest(m[3], _seal(key, "session", owner, f"{m[1]}-{m[2]}"))
+
+
+def seal_run(run, owner: str):
+    """Lauf-ID fuer den Client. None, wenn Hermes keine brauchbare ID genannt hat."""
+    out = f"{run}.{_seal(session_key() or _RUN_KEY, 'run', owner, run)}" if isinstance(run, str) else ""
+    return out if RUN_RE.fullmatch(out) else None
+
+
+def own_run(request: Request, run_id: str) -> str:
+    """Hermes-ID eines Laufs, den der Server fuer diesen Besitzer gestartet hat. Sonst 404, auch fuer Aufgaben."""
+    m = RUN_RE.fullmatch(run_id)
+    if m:
+        owner = session_owner(request)
+        ok = False
+        for key in (session_key(), _RUN_KEY):
+            ok |= key is not None and hmac.compare_digest(m[2], _seal(key, "run", owner, m[1]))
+        if ok:
+            return m[1]
+    raise HTTPException(404, "Lauf unbekannt")
 
 
 # Geraete-Weiche (Nutzerentscheid 24.11., „Über Haiku“): frei formulierte Geraetebefehle, die die lokalen Muster am
@@ -569,11 +706,13 @@ async def ask(request: Request):
     text = (body.get("text") or "").strip()
     if not text:
         raise HTTPException(400, "leer")
-    session_id = body.get("session_id") or _new_session()
-    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", session_id):
-        raise HTTPException(400, "session_id ungueltig")
+    owner = await aside(session_owner, request)
+    session_id = body.get("session_id")
+    if not own_session(session_id, owner):   # fremd, manipuliert oder aus einer alten Version: nie laden, neu beginnen
+        session_id = new_session(owner)
     if cur_mode() == "demo":
-        return demo_runs.create(text, session_id)
+        d = demo_runs.create(text, session_id)
+        return {**d, "run_id": seal_run(d["run_id"], owner)}
     now = datetime.now().astimezone()
     # Zeit in den Nutzertext, NICHT in instructions: instructions stehen vorn im System-Prompt, jede Aenderung
     # dort entwertet den Prompt-Cache (~10k Token, ~8 s Prefill). So bleibt das Praefix identisch.
@@ -632,13 +771,42 @@ async def ask(request: Request):
     data = r.json()
     if route == "geraet":
         print(f"Geraete-Weiche: {payload['model']} fuer {text[:60]!r}", flush=True)
-    return {"run_id": data.get("run_id"), "session_id": session_id, "status": data.get("status"), "route": route}
+    return {"run_id": seal_run(data.get("run_id"), owner), "session_id": session_id, "status": data.get("status"), "route": route}
+
+
+# Der Schluessel einer NuOrb-Karte (Hermes-Patch, pattern_key) enthaelt den Anfang des Argument-Hashs. Damit liessen
+# sich kurze Geheimnisse durch Ausprobieren erraten. Nur die Aufgaben lesen ihn, direkt bei Hermes, nie ein Client.
+CARD_KEYS = ("pattern_key", "pattern_keys")
+
+
+def without_card_key(v):
+    """Dasselbe Objekt, wenn nichts zu entfernen ist, sonst eine Kopie ohne CARD_KEYS."""
+    if isinstance(v, dict):
+        out = {k: without_card_key(x) for k, x in v.items() if k not in CARD_KEYS}
+        return v if len(out) == len(v) and all(out[k] is v[k] for k in out) else out
+    if isinstance(v, list):
+        items = [without_card_key(x) for x in v]
+        return v if all(a is b for a, b in zip(items, v, strict=True)) else items
+    return v
+
+
+def event_for_client(lines: list[str]) -> bytes:
+    """Ein Ereignis aus seinen data-Zeilen (mehrere ergeben zusammen ein JSON). Ohne Schluessel bleibt es Zeichen fuer
+    Zeichen gleich. Nicht lesbar heisst nicht pruefbar: dann geht es nicht weiter."""
+    if not lines:
+        return b""
+    try:
+        ev = json.loads("\n".join(x[5:].removeprefix(" ") for x in lines))
+        clean = without_card_key(ev)
+    except (ValueError, RecursionError):
+        print("Ereignis von Hermes nicht lesbar, nicht weitergegeben", flush=True)
+        return b""
+    return ("\n".join(lines) if clean is ev else f"data: {json.dumps(clean)}").encode() + b"\n\n"
 
 
 @app.get("/api/runs/{run_id}/events")
 async def run_events(run_id: str, request: Request):
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", run_id):
-        raise HTTPException(400, "run_id ungueltig")
+    run_id = await aside(own_run, request, run_id)
     if run_id.startswith("demo_"):
         return StreamingResponse(demo_runs.events(run_id), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
@@ -653,13 +821,20 @@ async def run_events(run_id: str, request: Request):
                     yield f"data: {json.dumps(err)}\n\n".encode()
                     return
                 # Hermes-SSE -> schlanke data-Zeilen; der Ereignisname steckt bereits im JSON ("event")
+                data: list[str] = []
                 async for line in r.aiter_lines():
                     if await request.is_disconnected():
-                        break
+                        return
                     if line.startswith("data:"):
-                        yield f"{line}\n\n".encode()
+                        data.append(line)
                     elif line.startswith(":"):
                         yield b": ping\n\n"
+                    elif not line and data:   # Leerzeile: Ereignis vollstaendig
+                        out, data = event_for_client(data), []
+                        if out:
+                            yield out
+                if out := event_for_client(data):   # Strom endet ohne Leerzeile
+                    yield out
         except Exception as exc:
             err = {"event": "run.failed", "run_id": run_id, "error": f"Verbindung: {exc.__class__.__name__}"}
             yield f"data: {json.dumps(err)}\n\n".encode()
@@ -669,19 +844,17 @@ async def run_events(run_id: str, request: Request):
 
 
 @app.get("/api/runs/{run_id}")
-async def run_status(run_id: str):
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", run_id):
-        raise HTTPException(400, "run_id ungueltig")
+async def run_status(run_id: str, request: Request):
+    run_id = await aside(own_run, request, run_id)
     if run_id.startswith("demo_"):
         return demo_runs.status(run_id)
     r = await client.get(f"{HERMES_URL}/v1/runs/{run_id}", headers=_auth(), timeout=5)
-    return JSONResponse(r.json(), status_code=r.status_code)
+    return JSONResponse(without_card_key(r.json()), status_code=r.status_code)   # pending_controls
 
 
 @app.post("/api/runs/{run_id}/approval")
 async def run_approval(run_id: str, request: Request):
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", run_id):
-        raise HTTPException(400, "run_id ungueltig")
+    run_id = await aside(own_run, request, run_id)
     body = await request.json()
     choice = body.get("choice")
     if choice not in ("once", "deny"):  # Oberflaeche erlaubt bewusst nur Einzelfreigabe oder Ablehnung
@@ -723,9 +896,11 @@ GERAET_AKTIONEN = {"wlan_an", "wlan_aus", "neustart", "ausschalten", "helligkeit
 
 
 @app.get("/api/geraet-aktion")
-async def geraet_aktion(session_id: str, tool_call_id: str):
-    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", session_id) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", tool_call_id):
+async def geraet_aktion(session_id: str, tool_call_id: str, request: Request):
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", tool_call_id):
         raise HTTPException(400, "ungueltig")
+    if not own_session(session_id, await aside(session_owner, request)):
+        raise HTTPException(404, "Sitzung unbekannt")
     r = await client.get(f"{HERMES_URL}/api/sessions/{session_id}/messages", params={"inline_images": "false"},
                          headers=_auth(), timeout=8)
     if r.status_code >= 400:
@@ -777,9 +952,8 @@ async def geraet_aktion(session_id: str, tool_call_id: str):
 
 
 @app.post("/api/runs/{run_id}/stop")
-async def run_stop(run_id: str):
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", run_id):
-        raise HTTPException(400, "run_id ungueltig")
+async def run_stop(run_id: str, request: Request):
+    run_id = await aside(own_run, request, run_id)
     if run_id.startswith("demo_"):
         demo_runs.stop(run_id)
         return {"status": 200}
@@ -794,9 +968,13 @@ ADMIN_URL = os.environ.get("ADMIN_URL", "https://127.0.0.1:8444")
 # --------------------------------------------------------------------------- Kopplung (Einmal-Code -> Geraete-Token)
 # Gleiches Format wie im Docker-Image (docker/app/nuorb_common.py). Codes schreibt nuorb-admin (pairing.json:
 # {sha256(CODE): {exp, by, created}}), Geraete stehen in devices.json ({d_<hex12>: {name, platform, token: sha256,
-# created, last_seen, ip}}). Beide Dateien 0600, atomar (tmp + rename), weil Verwaltung und UI schreiben.
+# created, last_seen, ip}}, dazu "_revoked": {sha256 eines widerrufenen Tokens: {id, at}}). Beide Dateien 0600, atomar
+# (tmp + rename), weil Verwaltung und UI schreiben. Regeln wie in docker/app/nuorb_devices.py: fehlende (nach der ersten
+# Kopplung), kaputte, unlesbare, verlinkte oder zu grosse Geraeteliste = 503, nie „nicht gekoppelt“ und nie „erlaubt“.
+# Nur Schluessel ohne "_" sind Geraete. Die Token-Rotation gibt es nur im Docker-Image.
 import hashlib
 import hmac
+import stat
 
 CONF_DIR = UI_CONFIG.parent
 DEVICES_FILE = CONF_DIR / "devices.json"
@@ -820,15 +998,70 @@ def _sha(s: str) -> str:
 @contextlib.contextmanager
 def json_lock(p: Path):
     """Sperre ueber Prozessgrenzen (Oberflaeche und Verwaltung schreiben dieselben Dateien): Lesen, Aendern und
-    Schreiben von devices.json und pairing.json als ein Schritt. Sperrdatei <datei>.lock daneben, 0600."""
+    Schreiben von devices.json und pairing.json als ein Schritt. Sperrdatei <datei>.lock daneben, 0600. Wer sie in
+    LOCK_TIMEOUT Sekunden nicht bekommt, bricht mit DeviceError (503) ab."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(p.with_name(p.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = os.open(p.with_name(p.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise DeviceError("device_store_unavailable") from None
+    try:
+        end = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if not isinstance(exc, BlockingIOError) or time.monotonic() >= end:
+                    raise DeviceError("device_store_unavailable") from None
+            time.sleep(0.02)
         yield
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        os.close(fd)  # gibt die Sperre frei
+
+
+LOCK_TIMEOUT = 5.0
+STREAM_CHECK_S = 1.0
+# Eigener kleiner Pool: Wartet oder haengt die Geraetepruefung, steht weder die Ereignisschleife noch der gemeinsame
+# Thread-Vorrat. Wer keinen Platz bekommt, laeuft in die Frist (503).
+_DEVICE_POOL = concurrent.futures.ThreadPoolExecutor(8, "ui-devices")
+
+
+async def aside(fn, *args):
+    try:
+        return await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(_DEVICE_POOL, fn, *args), LOCK_TIMEOUT + 2)
+    except asyncio.TimeoutError:
+        raise DeviceError("device_store_unavailable") from None
+
+
+async def device_stream(it, gilt, check_s: float):
+    """Offenen Strom (SSE) beenden, sobald das Token nicht mehr gilt: Widerruf, bestaetigte Rotation, kaputte Liste.
+    gilt ist asynchron. Geprueft wird auch ohne neue Daten, spaetestens nach check_s, und immer vor dem Weitergeben nach
+    einer Pause."""
+    it, task, zuletzt = aiter(it), None, 0.0
+    try:
+        while True:
+            task = task or asyncio.ensure_future(anext(it))
+            await asyncio.wait({task}, timeout=check_s)
+            if time.monotonic() - zuletzt >= check_s:
+                zuletzt = time.monotonic()
+                if not await gilt():
+                    return
+            if not task.done():
+                continue
+            done, task = task, None
+            try:
+                chunk = done.result()
+            except StopAsyncIteration:
+                return
+            yield chunk
+    finally:
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                await task
+        with contextlib.suppress(Exception):
+            await it.aclose()
 
 
 def _read_json(p: Path, default):
@@ -869,29 +1102,125 @@ def device_token(request: Request) -> str:
     return request.cookies.get(DEVICE_COOKIE, "")
 
 
+DEVICES_MAX = 1 << 20
+DEVICES_SLOTS = 1024  # Widerrufe + 2 je Geraet, danach keine neuen Kopplungen (Widerrufe werden nie verdraengt)
+TOKEN_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+class DeviceError(Exception):
+    """Eindeutige Antwort zur Kopplung. "detail" bleibt bei 401 immer pairing_required (aeltere Apps vergleichen genau
+    das), neue Clients werten "code" aus: device_revoked, rotation_confirm_required, device_store_unavailable."""
+
+    def __init__(self, code: str, status: int = 503):
+        super().__init__(code)
+        self.code, self.status = code, status
+
+    def response(self) -> JSONResponse:
+        return JSONResponse({"detail": "pairing_required" if self.status == 401 else self.code, "code": self.code},
+                            status_code=self.status, headers={"Cache-Control": "no-store"})
+
+
+@app.exception_handler(DeviceError)
+async def device_error(request: Request, exc: DeviceError):
+    return exc.response()
+
+
+def _unique(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):  # der zweite Eintrag wuerde den ersten still ersetzen, z. B. die Widerrufsliste
+        raise ValueError("doppelter Schluessel")
+    return out
+
+
+def load_devices() -> dict | None:
+    """Ganze Geraeteliste; None = Ersteinrichtung (weder Datei noch Sperrdatei). Sonst DeviceError (503).
+    Erst die Sperrdatei pruefen: Die Liste entsteht vor ihr, eine erste Kopplung sieht nie wie eine verlorene aus."""
+    try:
+        try:
+            used = os.lstat(DEVICES_FILE.with_name(DEVICES_FILE.name + ".lock"))
+        except FileNotFoundError:
+            used = None
+        if used and not used.st_mode & stat.S_IWUSR:  # nach gescheitertem Widerruf (nuorb_devices.lock_all)
+            raise ValueError("alle Geraete gesperrt")
+        try:
+            fd = os.open(DEVICES_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            if used:
+                raise ValueError("fehlt") from None
+            return None
+        with os.fdopen(fd, "rb") as f:
+            st, parent = os.fstat(fd), os.stat(DEVICES_FILE.parent)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or st.st_mode & 0o022 \
+                    or st.st_uid not in (os.geteuid(), parent.st_uid):
+                raise ValueError("keine sichere Datei")
+            raw = f.read(DEVICES_MAX + 1)
+        if len(raw) > DEVICES_MAX:
+            raise ValueError("zu gross")
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+        if not isinstance(data, dict) or not all(
+                all(TOKEN_HASH.fullmatch(h) and isinstance(x, dict) for h, x in v.items()) if k == "_revoked" and isinstance(v, dict)
+                else k != "_revoked" and (k.startswith("_") or isinstance(v, dict) and isinstance(v.get("token"), str) and v["token"])
+                for k, v in data.items()):
+            raise ValueError("falsche Form")
+        return data
+    except (OSError, ValueError, RecursionError) as exc:
+        if time.time() - _seen_cache.get("!", 0) > 60:  # hoechstens eine Zeile pro Minute
+            _seen_cache["!"] = time.time()
+            print(f"[pair] devices.json nicht verwendbar: {exc.__class__.__name__}", flush=True)
+        raise DeviceError("device_store_unavailable") from None
+
+
+def _devices_room(data: dict) -> None:
+    if len(data.get("_revoked", {})) + 2 * (sum(not k.startswith("_") for k in data) + 1) > DEVICES_SLOTS:
+        raise DeviceError("device_store_full", 507)
+
+
+def _token_state(data: dict, h: str) -> str | None:
+    """Geraete-ID oder None. Alle Eintraege zeitkonstant und ohne vorzeitiges Ende, ein Widerruf gewinnt immer."""
+    def same(a) -> bool:
+        return hmac.compare_digest(str(a or "").encode("utf-8", "surrogatepass"), h.encode())
+    revoked, found, late = False, None, False
+    for r in data.get("_revoked", {}):
+        revoked |= same(r)
+    for did, v in data.items():
+        if not did.startswith("_") and same(v["token"]):
+            rot = v.get("rotation")  # offene Rotation (Docker-Image): altes Token nur noch kurz gueltig
+            if rot is not None:
+                try:
+                    late = not rot["started"] - 60 <= time.time() < min(rot["until"], rot["started"] + 600)
+                except (KeyError, TypeError):
+                    raise DeviceError("device_store_unavailable") from None
+            found = did
+    if revoked:
+        raise DeviceError("device_revoked", 401)
+    if late:
+        raise DeviceError("rotation_confirm_required", 401)
+    return found
+
+
 # ACHTUNG: Name und Aufruf ueber das Modul-Global stabil lassen – das Docker-Image ersetzt device_for_request
 # (Loopback mit internem Token gilt dort als gekoppelt); lan_only ruft es zur Laufzeit ueber den Modulnamen auf.
+# None = nicht gekoppelt. DeviceError = widerrufen oder Geraeteliste nicht verwendbar.
 def device_for_request(request: Request) -> str | None:
     token = device_token(request)
+    data = load_devices() or {}  # auch ohne Token: eine kaputte Liste heisst nie „nicht gekoppelt“
     if not token or len(token) > 200:
         return None
-    h, devs = _sha(token), _read_json(DEVICES_FILE, {})
-    for did, v in devs.items():
-        if isinstance(v, dict) and hmac.compare_digest(str(v.get("token", "")), h):
-            if time.time() - _seen_cache.get(did, 0) > 60:  # „zuletzt gesehen“ hoechstens 1x pro Minute schreiben
-                _seen_cache[did] = time.time()
-                try:
-                    with json_lock(DEVICES_FILE):  # frisch lesen: ein gleichzeitiger Widerruf darf nicht ueberschrieben werden
-                        d = _read_json(DEVICES_FILE, {})
-                        if not isinstance(d.get(did), dict):
-                            return None
-                        d[did]["last_seen"] = datetime.now().astimezone().isoformat(timespec="seconds")
-                        d[did]["ip"] = request.client.host if request.client else ""
-                        _write_json(DEVICES_FILE, d)
-                except OSError as exc:
-                    print(f"[pair] devices.json nicht schreibbar: {exc}", flush=True)
-            return did
-    return None
+    h = _sha(token)
+    did = _token_state(data, h)
+    if did and time.time() - _seen_cache.get(did, 0) > 60:  # „zuletzt gesehen“ hoechstens 1x pro Minute schreiben
+        _seen_cache[did] = time.time()
+        try:
+            with json_lock(DEVICES_FILE):  # frisch lesen: ein gleichzeitiger Widerruf darf nicht ueberschrieben werden
+                d = load_devices() or {}
+                if _token_state(d, h) != did:
+                    return None
+                d[did]["last_seen"] = datetime.now().astimezone().isoformat(timespec="seconds")
+                d[did]["ip"] = request.client.host if request.client else ""
+                _write_json(DEVICES_FILE, d)
+        except OSError as exc:
+            print(f"[pair] devices.json nicht schreibbar: {exc}", flush=True)
+    return did
 
 
 def server_name() -> str:
@@ -912,17 +1241,24 @@ async def internal_devices(request: Request):
     given = request.headers.get("X-NuOrb-Internal", "")
     if host not in ("127.0.0.1", "::1") or not tok or not hmac.compare_digest(given.strip(), tok):
         raise HTTPException(403, "nur intern")
-    devs = _read_json(DEVICES_FILE, {})
+    try:
+        devs = load_devices() or {}
+    except DeviceError as exc:
+        return exc.response()
     return {"devices": {did: {k: v.get(k) for k in ("name", "platform", "created", "last_seen", "ip")}
-                        for did, v in devs.items() if isinstance(v, dict)}, "now": datetime.now().astimezone().isoformat(timespec="seconds")}
+                        for did, v in devs.items() if not did.startswith("_")}, "now": datetime.now().astimezone().isoformat(timespec="seconds")}
 
 
 @app.get("/api/info")
 async def api_info(request: Request):
     uc = ui_cfg()
+    try:
+        paired = {"paired": await aside(device_for_request, request) is not None}
+    except DeviceError as exc:  # 503: unbekannt (null), nicht „nicht gekoppelt“. Die Route selbst bleibt erreichbar.
+        paired = {"paired": False} if exc.status == 401 else {"paired": None, "device_error": exc.code}
     return {"product": "nuorb", "api": 1, "name": server_name(), "brand": uc["brand"],
             "assistant_name": uc["assistant_name"], "ui_lang": uc["ui_lang"], "lang": "en" if uc["ui_lang"] == "en" else "de",
-            "pairing_required": pairing_required(), "paired": device_for_request(request) is not None, "build": build_id()}
+            "pairing_required": pairing_required(), **paired, "build": build_id()}
 
 
 @app.post("/api/pair")
@@ -936,7 +1272,11 @@ async def api_pair(request: Request):
         body = await request.json()
     except ValueError:
         body = {}
-    if not isinstance(body, dict) or not redeem_pairing_code(str(body.get("code", ""))):
+    try:  # vor dem Einloesen: der Code soll nicht verloren gehen
+        _devices_room(await aside(load_devices) or {})
+    except DeviceError as exc:
+        return exc.response()
+    if not isinstance(body, dict) or not await aside(redeem_pairing_code, str(body.get("code", ""))):
         fails.append(time.time())
         print(f"[pair] falscher oder abgelaufener Code von {ip}", flush=True)
         return JSONResponse({"detail": "invalid_or_expired_code"}, status_code=403)
@@ -944,10 +1284,20 @@ async def api_pair(request: Request):
     platform = re.sub(r"[^a-z0-9_-]", "", str(body.get("platform") or "web").lower())[:20]
     token, did = secrets.token_urlsafe(32), "d_" + secrets.token_hex(6)
     now = datetime.now().astimezone().isoformat(timespec="seconds")
-    with json_lock(DEVICES_FILE):
-        devs = _read_json(DEVICES_FILE, {})
-        devs[did] = {"name": name, "platform": platform, "token": _sha(token), "created": now, "last_seen": now, "ip": ip}
-        _write_json(DEVICES_FILE, devs)
+
+    def speichern() -> None:
+        with json_lock(CONF_DIR / ".devices.json.init"):  # Ersteinrichtung: leere Liste vor der Sperrdatei (load_devices)
+            if load_devices() is None:
+                _write_json(DEVICES_FILE, {})
+        with json_lock(DEVICES_FILE):
+            devs = load_devices() or {}
+            _devices_room(devs)
+            devs[did] = {"name": name, "platform": platform, "token": _sha(token), "created": now, "last_seen": now, "ip": ip}
+            _write_json(DEVICES_FILE, devs)
+    try:
+        await aside(speichern)
+    except DeviceError as exc:
+        return exc.response()
     print(f"[pair] Geraet gekoppelt: {did} {name!r} ({platform}) von {ip}", flush=True)
     uc = ui_cfg()
     resp = JSONResponse({"token": token, "device_id": did, "name": server_name(), "api": 1,
@@ -957,14 +1307,39 @@ async def api_pair(request: Request):
     return resp
 
 
+def _unpair(token: str) -> str | None:
+    """Eigenes Geraet entfernen. Geraete-ID oder None (unbekanntes Token, also nicht gekoppelt). Sonst DeviceError."""
+    if not token or len(token) > 200 or load_devices() is None:
+        load_devices()  # eine kaputte Liste heisst nie „nicht gekoppelt“
+        return None
+    h = _sha(token)
+    with json_lock(DEVICES_FILE):
+        devs = load_devices() or {}
+        did = _token_state(devs, h)
+        if did is None:
+            if any((v.get("rotation") or {}).get("next") == h for k, v in devs.items() if not k.startswith("_")):
+                raise DeviceError("rotation_confirm_required", 401)  # neues Token: das Geraet bleibt gekoppelt
+            return None
+        v = devs.pop(did)
+        for x in (v["token"], (v.get("rotation") or {}).get("next")):  # im selben Schritt als widerrufen merken
+            if isinstance(x, str) and TOKEN_HASH.fullmatch(x):
+                devs.setdefault("_revoked", {})[x] = {"id": did, "at": datetime.now().astimezone().isoformat(timespec="seconds")}
+        _write_json(DEVICES_FILE, devs)
+    return did
+
+
 @app.post("/api/unpair")
 async def api_unpair(request: Request):
-    did = device_for_request(request)
+    try:  # „ok“ nur, wenn das Geraet danach wirklich nicht mehr gekoppelt ist (Buendel B10)
+        did = await aside(_unpair, device_token(request))
+    except DeviceError as exc:
+        if exc.code != "device_revoked":  # schon widerrufen: nicht mehr gekoppelt
+            return exc.response()
+        did = None
+    except OSError as exc:
+        print(f"[pair] NICHT entkoppelt, devices.json nicht schreibbar: {exc.__class__.__name__}", flush=True)
+        return DeviceError("device_store_unavailable").response()
     if did:
-        with json_lock(DEVICES_FILE):
-            devs = _read_json(DEVICES_FILE, {})
-            devs.pop(did, None)
-            _write_json(DEVICES_FILE, devs)
         print(f"[pair] Geraet entkoppelt: {did}", flush=True)
     resp = JSONResponse({"ok": True, "removed": bool(did)})
     resp.delete_cookie(DEVICE_COOKIE, path="/")
@@ -1347,7 +1722,8 @@ async def ca_cert(request: Request):
 
 # Build-Kennung = Hash ueber die ausgelieferten Dateien. index.html bekommt sie als data-build und als ?v= an
 # allen JS/CSS-Links (Cache-Busting fuer Epiphany). Die App fragt /api/version und laedt sich bei Aenderung neu.
-_BUILD_FILES = ("index.html", "app.js", "orb.js", "style.css", "orb.css", "tokens.css", "i18n.js", "i18n-en.js")
+_BUILD_FILES = ("index.html", "app.js", "runden.js", "orb.js", "style.css", "orb.css", "tokens.css", "i18n.js", "i18n-en.js",
+                "i18n-apply.js")
 
 
 def ui_cfg() -> dict:

@@ -13,8 +13,8 @@
     appr_once: "Allow once", appr_deny: "Deny", pause: "Pause", resume: "Resume", cancel: "Cancel",
     quarantine: "Move to quarantine", h_code: "Code", h_output: "Output", h_events: "Events", live: "Update live",
     th_time: "Time", th_event: "Event", th_text: "Details", h_new: "New task", f_title: "Title", f_prompt: "Instruction",
-    budget: "Budget (suggestion)", budget_note: "Suggested limits. When one is reached the task pauses and waits for you. Local models cost nothing.",
-    b_tokens: "Tokens", b_minutes: "Run time (minutes)", b_steps: "Model steps", b_tools: "Tool calls", create: "Start task",
+    budget: "Budget (suggestion)", budget_note: "Suggested limits. When one is reached the task pauses and waits for you. Local models cost nothing. Model rounds cannot be limited per task, only per run (agent.max_turns, 200 in coding). Every resume starts a new run.",
+    b_tokens: "Tokens", b_minutes: "Run time (minutes)", b_tools: "Tool calls", create: "Start task",
     show_archived: "Show archived tasks", in_title: "The agent asks", in_answer: "Answer", in_send: "Send answer",
     steer_lbl: "Additional instruction for the running task", steer_send: "Send instruction", fork: "Branch off as new task",
     h_sessions: "Sessions", sessions_note: "Hermes sessions of this task (its own, the one it was branched from, its branches).",
@@ -27,8 +27,8 @@
     appr_once: "Einmal erlauben", appr_deny: "Ablehnen", pause: "Pausieren", resume: "Fortsetzen", cancel: "Abbrechen",
     quarantine: "In Quarantäne verschieben", h_code: "Code", h_output: "Ausgabe", h_events: "Ereignisse", live: "Live aktualisieren",
     th_time: "Zeit", th_event: "Ereignis", th_text: "Details", h_new: "Neue Aufgabe", f_title: "Titel", f_prompt: "Auftrag",
-    budget: "Budget (Vorschlag)", budget_note: "Vorgeschlagene Grenzen. Ist eine erreicht, pausiert die Aufgabe und wartet auf dich. Lokale Modelle kosten nichts.",
-    b_tokens: "Token", b_minutes: "Laufzeit (Minuten)", b_steps: "Modellschritte", b_tools: "Werkzeugaufrufe", create: "Aufgabe starten",
+    budget: "Budget (Vorschlag)", budget_note: "Vorgeschlagene Grenzen. Ist eine erreicht, pausiert die Aufgabe und wartet auf dich. Lokale Modelle kosten nichts. Modellrunden lassen sich nicht je Aufgabe begrenzen, nur je Lauf (agent.max_turns, im Coding 200). Jedes Fortsetzen beginnt einen neuen Lauf.",
+    b_tokens: "Token", b_minutes: "Laufzeit (Minuten)", b_tools: "Werkzeugaufrufe", create: "Aufgabe starten",
     show_archived: "Archivierte Aufgaben zeigen", in_title: "Der Agent fragt", in_answer: "Antwort", in_send: "Antwort senden",
     steer_lbl: "Zusatzanweisung für die laufende Aufgabe", steer_send: "Anweisung senden", fork: "Als neue Aufgabe abzweigen",
     h_sessions: "Sitzungen", sessions_note: "Hermes-Sitzungen dieser Aufgabe (eigene, Quelle einer Abzweigung, Abzweigungen).",
@@ -62,7 +62,16 @@
           sessRel: { own: "eigene", parent: "Quelle", fork: "Abzweigung" },
           sessSt: { ok: "", not_started: "noch nicht gestartet", not_found: "bei Hermes nicht gefunden", unreachable: "Hermes nicht erreichbar", unsupported: "nicht verfügbar", unknown: "unbekannt" },
           chainOk: (n, s) => `Kette in Ordnung: ${n} Einträge, ${s} ältere Segmente.`, chainBad: (e) => `Kette gebrochen: ${e}`,
-          sent: "Gesendet.", notAccepted: "Hermes hat nicht angenommen." },
+          sent: "Gesendet.", notAccepted: "Hermes hat nicht angenommen.",
+          inChanged: "Die Rückfrage hat sich geändert. Dein Text gehörte zur vorigen und wurde verworfen.",
+          codes: { approval_mismatch: "Das gehört zu einer anderen Freigabe oder Rückfrage. Es wurde nichts gesendet. Bitte die aktuelle Anzeige prüfen.",
+                   approval_unbound: "Diese Freigabe lässt sich keinem Aufruf eindeutig zuordnen. Es wurde nichts freigegeben. Du kannst ablehnen.",
+                   invalid_transition: "Das passt nicht mehr zum Zustand der Aufgabe. Es wurde nichts gesendet. Bitte die aktuelle Anzeige prüfen.",
+                   outcome_unknown: "Unklar, ob es angekommen ist. Es wird nicht automatisch noch einmal gesendet. Prüfe zuerst den Stand der Aufgabe." },
+          pv: { load: "Vorschau wird geladen …", none: "Keine Vorschau verfügbar. Was genau ausgeführt würde, ist nicht bekannt.",
+                complete: "Alle Argumente werden gezeigt.", part: "UNVOLLSTÄNDIG: Nicht alle Argumente werden gezeigt.",
+                clear: "Erkannte Wirkung. Das heißt nicht, dass die Aktion harmlos ist.", unclear: "UNKLAR: Was die Aktion bewirkt, steht nicht sicher fest.",
+                effects: "Erkannte Wirkungen:", args: "Argumente:", targets: "Ziele:" } },
     en: { all: "All tasks", none: "No tasks yet.", noProjects: "No projects yet. Add one under “Projects”.",
           manage: "Manage projects", open: "Open", locked: "locked", busy: "One moment …", saved: "Done.",
           forProject: (n) => `The task belongs to the project “${n}”.`, forNone: "The task belongs to no project.",
@@ -90,7 +99,16 @@
           sessRel: { own: "own", parent: "source", fork: "branch" },
           sessSt: { ok: "", not_started: "not started yet", not_found: "not found in Hermes", unreachable: "Hermes not reachable", unsupported: "not available", unknown: "unknown" },
           chainOk: (n, s) => `Chain intact: ${n} entries, ${s} older segments.`, chainBad: (e) => `Chain broken: ${e}`,
-          sent: "Sent.", notAccepted: "Hermes did not accept it." },
+          sent: "Sent.", notAccepted: "Hermes did not accept it.",
+          inChanged: "The question has changed. Your text belonged to the previous one and was discarded.",
+          codes: { approval_mismatch: "This belongs to another approval or question. Nothing was sent. Please check what is shown now.",
+                   approval_unbound: "This approval cannot be matched to exactly one call. Nothing was approved. You can deny it.",
+                   invalid_transition: "This no longer fits the state of the task. Nothing was sent. Please check what is shown now.",
+                   outcome_unknown: "It is unclear whether this arrived. It is not sent again automatically. Check the state of the task first." },
+          pv: { load: "Loading preview …", none: "No preview available. What exactly would run is not known.",
+                complete: "All arguments are shown.", part: "INCOMPLETE: not all arguments are shown.",
+                clear: "Detected effect. This does not mean the action is harmless.", unclear: "UNCLEAR: it is not certain what the action does.",
+                effects: "Detected effects:", args: "Arguments:", targets: "Targets:" } },
   };
   const LBL_EN = { queued: "Waiting to start", planning: "Planning", running: "Running", waiting_for_approval: "Waiting for approval",
                    paused: "Paused", completed: "Completed", failed: "Failed", cancelled: "Cancelled", interrupted: "Interrupted",
@@ -106,10 +124,23 @@
   const srv = (x) => { const v = String(x || ""); if (I.lang !== "en") return v; if (SRV_EN[v]) return SRV_EN[v];
                        const mm = v.match(/^Diff nicht verfügbar für (\d+) Werkzeugaufruf\(e\)$/); return mm ? `Diff not available for ${mm[1]} tool call(s)` : I.tr(v); };
   let m = M.en, labels = LBL_EN, projects = [], project = null, tasks = [], sel = null, selTask = null, timer = null, busy = false;
+  let view = null, lastDetail = null;   // Code-Ansicht (NuCode) und zuletzt gezeigte Aufgabe
+  let inputSig = "", previewSig = "";   // gezeigte Rückfrage; Freigabe, zu der die Vorschau gehört
+  let eventSig = "", cells = [];        // Stand der Ereignisliste; Stellen für geschwärzte Vorschauen {id, el}
   const sub = (window.NuAdmin && window.NuAdmin.sub && window.NuAdmin.sub()) || "";
   project = PID.test(sub) ? sub : null;
 
   const err = (e) => I.tr(String((e && e.message) || e));
+  // Verständliche Meldung zu 409 und 504. Ohne Antwort des Servers ist der Ausgang genauso unklar wie bei 504.
+  const unclearEnd = (e) => !(e && e.data) || e.data.code === "outcome_unknown";
+  const cmdErr = (e) => (unclearEnd(e) ? m.codes.outcome_unknown : e.data.code === "not_accepted" ? m.notAccepted + " " + err(e) : m.codes[e.data.code] || err(e));
+  let unclear = {};   // Inhalt → Schlüssel: Klickt der Mensch nach unklarem Ausgang noch einmal, erkennt der Server es wieder
+  async function sendOnce(id, action, body) {
+    const sig = JSON.stringify([id, action, body]), k = unclear[sig] || key();
+    delete unclear[sig];
+    try { return await I.api(`/api/tasks/${encodeURIComponent(id)}/${action}`, { idempotency_key: k, ...body }); }
+    catch (e) { if (unclearEnd(e)) unclear[sig] = k; throw e; }
+  }
   const key = () => (window.crypto && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
   const fmtTime = (t) => (t ? new Date(t * 1000).toLocaleString(I.lang === "de" ? "de-DE" : "en-GB") : "");
   const fmtNum = (n) => Number(n || 0).toLocaleString(I.lang === "de" ? "de-DE" : "en-GB");
@@ -118,7 +149,9 @@
   const btn = (label, fn, cls) => { const b = document.createElement("button"); b.type = "button"; b.className = "btn" + (cls ? " " + cls : ""); b.textContent = label; b.addEventListener("click", fn); return b; };
   const row = (tb, k, v, mono) => {
     if (v === null || v === undefined || v === "") return;
-    const tr = tb.insertRow(); tr.insertCell().textContent = k; const td = tr.insertCell(); td.textContent = String(v); if (mono) td.className = "mono";
+    const tr = tb.insertRow(); tr.insertCell().textContent = k; const td = tr.insertCell();
+    // Befehle und Argumente (auch in der Freigabekarte): unsichtbare Zeichen und Zeilenumbrüche sichtbar machen
+    if (mono) { td.className = "mono"; window.NuCode.show(td, String(v)); } else td.textContent = String(v);
   };
   const alive = () => window.NuAdmin && window.NuAdmin.current && window.NuAdmin.current() === "coding" && document.getElementById("cdTasks");
 
@@ -154,7 +187,7 @@
         tr.insertCell().append(btn(m.open, () => openLocked(t.id)));
         continue;
       }
-      tr.insertCell().textContent = t.title;
+      window.NuCode.show(tr.insertCell(), t.title || "");
       tr.insertCell().textContent = lbl(t.state) + (t.waiting || t.input ? " !" : "") + (t.blocked ? ` · ${m.blockedBy}: ${srv(t.blocked)}` : "")
         + (t.archived ? ` · ${m.archived}${t.retention_due ? " (" + m.due + ")" : ""}` : "");
       tr.insertCell().textContent = usageText(t);
@@ -189,10 +222,10 @@
       case "run.submitting": return `#${d.attempt || ""}`;
       case "run.linked": return d.run_id || "";
       case "run.ended": return `${d.status || ""}${d.error ? ": " + d.error : ""}`;
-      case "action.started": return `${d.tool || ""} ${d.preview || ""}`.trim();
+      case "action.started": return d.tool || "";
       case "action.finished": return `${d.tool || ""} ${d.error ? m.failed : m.ok}`.trim();
       case "action.unknown": return d.id || "";
-      case "approval.pending": return `${d.tool ? d.tool + ": " : ""}${d.command || d.description || ""}`;
+      case "approval.pending": return d.tool || "";
       case "approval.settled": return d.choice || d.by || "";
       case "output": return String(d.text || "").slice(0, 200);
       case "note": return d.text || "";
@@ -203,14 +236,14 @@
   }
   function showDetail(d) {
     const t = d.task; selTask = t;
-    $("cdDetail").hidden = false; $("cdTitle").textContent = t.title;
+    $("cdDetail").hidden = false; $("cdTitle").replaceChildren(); window.NuCode.show($("cdTitle"), t.title || "");
     const tb = $("cdFacts"); tb.replaceChildren(); const f = m.facts, u = t.usage || {}, b = t.budget || {};
     row(tb, f.state, lbl(t.state)); row(tb, f.blocked, t.blocked ? srv(t.blocked) : ""); row(tb, f.reason, t.reason, true);
     row(tb, f.route, t.run_route ? (m.routes[t.run_route] || t.run_route) : ""); row(tb, f.workdir, t.workdir, true);
     row(tb, f.project, t.project ? projName(t.project) : "");
     row(tb, f.tokens, `${fmtNum((u.tokens_in || 0) + (u.tokens_out || 0))}${b.max_tokens ? " " + m.of + " " + fmtNum(b.max_tokens) : ""}`);
     row(tb, f.runtime, `${Math.round((u.runtime_s || 0) / 60)} ${m.min}${b.max_runtime_s ? " " + m.of + " " + Math.round(b.max_runtime_s / 60) + " " + m.min : ""}`);
-    row(tb, f.steps, `${fmtNum(u.steps)}${b.max_steps ? " " + m.of + " " + fmtNum(b.max_steps) : ""}`);
+    row(tb, f.steps, u.steps ? fmtNum(u.steps) : "");     // ohne Grenze: max_steps wirkt nicht, Hermes meldet meist keine
     row(tb, f.tools, `${fmtNum(u.tool_calls)}${b.max_tool_calls ? " " + m.of + " " + fmtNum(b.max_tool_calls) : ""}`);
     row(tb, f.cost, u.cost ? String(u.cost) + (u.cost_estimated ? m.estimate : "") : m.costLocal);
     row(tb, f.attempt, t.attempt || ""); row(tb, f.run, t.run_id, true);
@@ -219,7 +252,8 @@
     const pa = t.state === "waiting_for_approval" ? t.pending_approval : null;
     $("cdApproval").hidden = !pa;
     const at = $("cdApprFacts"); at.replaceChildren();
-    if (pa) { row(at, m.appr.tool, pa.tool, true); row(at, m.appr.args, pa.args, true); row(at, m.appr.command, pa.command, true); row(at, m.appr.description, pa.description); }
+    if (pa) { row(at, m.appr.tool, pa.tool, true); row(at, m.appr.args, pa.args, true); row(at, m.appr.command, pa.command, true); row(at, m.appr.description, pa.description, true); }
+    loadPreview(t.id, pa);
     // Knöpfe je Zustand
     const st = t.state;
     $("cdPause").hidden = !["queued", "planning", "running", "waiting_for_approval"].includes(st);
@@ -229,6 +263,12 @@
     // Rückfrage des Agenten (Hermes clarify): Antwort per Auswahl oder Text
     const pi = st === "waiting_for_approval" ? t.pending_input : null;
     $("cdInput").hidden = !pi;
+    // Wechselt die Frage beim Tippen, gehört der Text noch zur vorigen: verwerfen statt der neuen zuschlagen
+    const inNow = pi ? JSON.stringify([t.id, pi.request_id, pi.execution_generation]) : "";
+    if (inNow !== inputSig) {
+      if (inputSig && pi && $("cdInText").value.trim()) $("cdMsg").textContent = m.inChanged;
+      $("cdInText").value = ""; inputSig = inNow;
+    }
     if (pi) {
       $("cdInQuestion").textContent = pi.question || "";
       const ch = $("cdInChoices"); ch.replaceChildren();
@@ -239,27 +279,75 @@
     const archivable = ["completed", "failed", "cancelled", "timed_out", "paused", "interrupted"].includes(st);
     $("cdArchive").hidden = !(t.archived || archivable);
     $("cdArchive").textContent = t.archived ? m.unarchive : m.archive;
-    // Code (nur lesend)
+    // Code (nur lesend): Dateien und Zeilen zeigt die Code-Ansicht. Den Rohtext nicht: Er zeigte auch zurückgehaltene Dateien.
     const diff = t.diff;
-    $("cdDiff").hidden = !(diff && diff.text);
-    $("cdDiff").textContent = diff && diff.text ? diff.text : "";
+    lastDetail = d; if (view) view.task(d);
     let note = diff && diff.text ? m.diffFrom(diff.source, fmtTime(diff.at)) + (diff.truncated ? m.diffCut : "") : m.noDiff;
     if (diff && diff.files && diff.files.length) note += " " + m.diffFiles + " " + diff.files.join(", ") + ".";
     if (diff && diff.incomplete && diff.notes && diff.notes.length) note += " " + m.diffMore + " " + diff.notes.map(srv).join("; ") + ".";
-    $("cdDiffNote").textContent = note;
-    $("cdOutput").textContent = t.output_tail || "";
-    const eb = $("cdEvents"); eb.replaceChildren();
-    for (const e of [...(d.events || [])].filter((x) => x.type !== "run.cursor").reverse()) {
+    window.NuCode.showLines($("cdDiffNote"), note);
+    window.NuCode.showLines($("cdOutput"), t.output_tail || "");
+    showEvents(t.id, d.events || []);
+  }
+  // Vorschau der Freigabe (M29-06), nur Anzeige: einmal je Freigabe laden, eine verspätete Antwort nie zur nächsten
+  // zeigen. Fehlt sie oder ist sie unvollständig oder unklar, steht das immer da.
+  async function loadPreview(id, pa) {
+    const sig = pa ? JSON.stringify([id, pa.request_id, pa.execution_generation]) : "", box = $("cdApprPreview");
+    if (sig === previewSig) return;
+    previewSig = sig; box.replaceChildren();
+    if (!pa) return;
+    box.textContent = m.pv.load;
+    let v = null;
+    try { v = (await I.api(`/api/tasks/${encodeURIComponent(id)}/preview`)).preview; } catch { /* unten: keine Vorschau */ }
+    if (sig !== previewSig || !alive()) return;
+    if (!v || v.request_id !== pa.request_id) v = null;
+    showPreview(box, v);
+  }
+  function showPreview(box, v) {
+    const p = (text, cls) => { const e = document.createElement("p"); if (cls) e.className = cls; window.NuCode.show(e, text); box.append(e); };
+    const txt = (x) => (x && x[I.lang === "de" ? "de" : "en"]) || "";
+    box.replaceChildren();
+    if (!v) { p(m.pv.none, "warn"); return; }
+    p(v.complete === true ? m.pv.complete : m.pv.part, v.complete === true ? "muted" : "warn");
+    p(v.unclear === false ? m.pv.clear : m.pv.unclear, v.unclear === false ? "muted" : "warn");
+    for (const r of v.unclear_reasons || []) p("· " + txt(r.text), "warn");
+    if ((v.effects || []).length) p(m.pv.effects);
+    for (const e of v.effects || []) {
+      p(`· ${txt(e.label)}: ${e.action || ""}${(e.flags || []).length ? " [" + e.flags.join(", ") + "]" : ""}`
+        + ((e.targets || []).length ? ` · ${m.pv.targets} ${e.targets.join(" · ")}` : ""));
+    }
+    if ((v.arguments || []).length) p(m.pv.args);
+    for (const a of v.arguments || []) {
+      p(a.name);
+      const pre = document.createElement("pre"); pre.className = "mono"; window.NuCode.showLines(pre, a.value); box.append(pre);
+    }
+  }
+  // Vorschauen (Befehle, Argumente) kommen geschwärzt aus der Code-Ansicht, nie aus dem Ereignis selbst. Unverändert
+  // wird die Liste nicht neu aufgebaut, sonst verlöre der Knopf für das Original bei jeder Abfrage den Fokus.
+  function showEvents(id, events) {
+    const first = events[0] || {}, last = events[events.length - 1] || {};
+    const now = last.seq === undefined ? "" : [id, events.length, first.seq, last.seq].join("|");
+    if (now && now === eventSig) return;
+    eventSig = now;
+    const eb = $("cdEvents"), keys = window.NuCode.eventKeys(events); eb.replaceChildren(); cells = [];
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i];
+      if (e.type === "run.cursor") continue;
       const tr = eb.insertRow();
       tr.insertCell().textContent = fmtTime(e.ts);
       tr.insertCell().textContent = m.ev[e.type] || e.type;
-      const c = tr.insertCell(); c.className = "mono"; c.textContent = eventText(e);
+      const c = tr.insertCell(); c.className = "mono"; window.NuCode.show(c, eventText(e));
+      if (keys[i]) { const el = document.createElement("span"); c.append(" ", el); cells.push({ id: keys[i], el }); }
     }
+    if (view) view.events(cells);
   }
   async function loadDetail() {
     if (!sel) return;
-    try { showDetail(await I.api(`/api/tasks/${encodeURIComponent(sel)}?limit=150`)); }
-    catch (e) { $("cdMsg").textContent = err(e); }
+    const id = sel;
+    try {
+      const d = await I.api(`/api/tasks/${encodeURIComponent(id)}?limit=150`);
+      if (id === sel && alive()) showDetail(d);   // sonst ist inzwischen eine andere Aufgabe gewählt
+    } catch (e) { if (id === sel && alive()) $("cdMsg").textContent = err(e); }
   }
   function select(id) {
     if (!TID.test(id)) return;
@@ -271,7 +359,9 @@
     for (const x of ["cdFacts", "cdApprFacts", "cdEvents"]) $(x).replaceChildren();
     $("cdApproval").hidden = true; $("cdPause").hidden = true; $("cdResume").hidden = true; $("cdCancel").hidden = true;
     for (const x of ["cdInput", "cdSteerRow", "cdFork", "cdArchive"]) $(x).hidden = true;
-    $("cdQuarantine").hidden = false; $("cdDiff").hidden = true; $("cdDiffNote").textContent = ""; $("cdOutput").textContent = "";
+    loadPreview("", null); inputSig = ""; $("cdInText").value = "";
+    lastDetail = null; eventSig = ""; cells = []; if (view) { view.task(null); view.events(cells); }
+    $("cdQuarantine").hidden = false; $("cdDiffNote").textContent = ""; $("cdOutput").textContent = "";
     $("cdMsg").textContent = m.locked;
   }
 
@@ -281,7 +371,7 @@
     busy = true; $("cdMsg").textContent = m.busy;
     const id = selTask.id;
     try {
-      await I.api(`/api/tasks/${encodeURIComponent(id)}/${action}`, { idempotency_key: key(), ...body });
+      await sendOnce(id, action, body);
       $("cdMsg").textContent = m.saved;
     } catch (e) {
       if (action === "resume" && e.data && e.data.code === "needs_decision" && !body.acknowledge_unknown) {
@@ -289,7 +379,7 @@
         if (confirm(m.sureUnknown(I.tr(e.message)))) return command("resume", { acknowledge_unknown: true });
         $("cdMsg").textContent = ""; return;
       }
-      $("cdMsg").textContent = err(e);
+      $("cdMsg").textContent = cmdErr(e);
     } finally { busy = false; }
     await refresh();
   }
@@ -314,14 +404,21 @@
     busy = true; $("cdMsg").textContent = m.busy;
     let r = null;
     try {
-      r = await I.api(`/api/tasks/${encodeURIComponent(selTask.id)}/${action}`, { idempotency_key: key(), ...body });
+      r = await sendOnce(selTask.id, action, body);
       $("cdMsg").textContent = m.sent; if (clear) $(clear).value = "";
-    } catch (e) { $("cdMsg").textContent = e.data && e.data.code === "not_accepted" ? m.notAccepted + " " + err(e) : err(e); }
+    } catch (e) { $("cdMsg").textContent = cmdErr(e); }
     finally { busy = false; }
     await refresh();
     return r;
   }
-  $("cdInSend").addEventListener("click", () => { const a = $("cdInText").value.trim(); if (a) extra("answer", { answer: a }, "cdInText"); });
+  // Antwort nur auf die angezeigte Rückfrage, sonst lehnt der Server sie ab (409)
+  $("cdInSend").addEventListener("click", () => {
+    const a = $("cdInText").value.trim(), pi = selTask && selTask.pending_input;
+    if (!a || !pi) return;
+    const body = { answer: a, request_id: pi.request_id };
+    if (pi.execution_generation !== null && pi.execution_generation !== undefined) body.execution_generation = pi.execution_generation;
+    extra("answer", body, "cdInText");
+  });
   $("cdSteerSend").addEventListener("click", () => { const x = $("cdSteerText").value.trim(); if (x) extra("steer", { text: x }, "cdSteerText"); });
   $("cdArchive").addEventListener("click", () => { if (selTask) extra(selTask.archived ? "unarchive" : "archive", {}); });
   $("cdFork").addEventListener("click", async () => {
@@ -364,14 +461,14 @@
   // ---------------- Anlegen mit Budget-Vorschlag
   function fillBudget(b) {
     b = b || {};
-    $("cdBTokens").value = b.max_tokens ?? ""; $("cdBSteps").value = b.max_steps ?? ""; $("cdBTools").value = b.max_tool_calls ?? "";
+    $("cdBTokens").value = b.max_tokens ?? ""; $("cdBTools").value = b.max_tool_calls ?? "";
     $("cdBMinutes").value = b.max_runtime_s ? String(Math.round(b.max_runtime_s / 60)) : "";
   }
   function budgetBody() {
     const out = {}, num = (id) => { const v = $(id).value.trim(); return /^\d{1,9}$/.test(v) ? Number(v) : null; };
-    const t = num("cdBTokens"), mi = num("cdBMinutes"), s = num("cdBSteps"), w = num("cdBTools");
+    const t = num("cdBTokens"), mi = num("cdBMinutes"), w = num("cdBTools");
     if (t !== null) out.max_tokens = t; if (mi !== null) out.max_runtime_s = mi * 60;
-    if (s !== null) out.max_steps = s; if (w !== null) out.max_tool_calls = w;
+    if (w !== null) out.max_tool_calls = w;
     return out;
   }
   let createKey = key();   // gleicher Schlüssel bei Doppelklick oder Wiederholung nach Netzfehler
@@ -411,6 +508,434 @@
       fillBudget(td.default_budget);
       if (td.retention_days) $("cdRetention").textContent = m.retention(td.retention_days);
       showProjects(); showTasks();
+      // Code-Ansicht (NuCode, unten): Fragment nachladen, dann Projekt und schon gewählte Aufgabe übergeben
+      return window.NuCode.mount($("cdDetail"), $("cdDiff"), project).then((v) => { view = v; if (v && lastDetail) { v.task(lastDetail); v.events(cells); } });
     })
     .catch((e) => { $("cdListMsg").hidden = false; $("cdListMsg").textContent = err(e); });
 };
+
+// ==================================================================== Code-Ansicht (M20-03, M20-05), rein lesend
+// Dateibaum, Datei abschnittsweise, Textsuche, Änderungen und Kommandoausgaben einer Aufgabe. Daten nur über POST
+// /api/code/* (nuorb_code_view.py), Fragment parts/coding-code.html. Inhalte kommen nur als Textknoten in die Seite,
+// unsichtbare Zeichen und Zeichen für die Schreibrichtung werden als ⟦U+202E⟧ sichtbar.
+// Bewusst ohne Syntaxhervorhebung: Abschnitte und Diffs beginnen oft mitten in Kommentaren oder Zeichenketten. Ein
+// kleiner Einfärber läge dann falsch und könnte ausgeführten Code wie einen Kommentar aussehen lassen.
+window.NuCode = (function () {
+  // Steuer- und Formatzeichen, Zeilentrenner, Leerzeichen außer dem normalen, Surrogate, private und unsichtbare Zeichen
+  const INV = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Zs}\p{Cs}\p{Co}\p{Default_Ignorable_Code_Point}⠀]/u;
+  const BIDI = new Set([0x061c, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069]);
+  const MAX_MARKS = 2000;   // so viele Markierungen je Ansicht als eigenes Element, danach als normaler Text (nie unsichtbar)
+
+  // Text in Stücke zerlegen: {t, inv, bidi}. count zählt mit: {left, inv, bidi}
+  function pieces(text, count) {
+    text = String(text);
+    if (!/[^\x20-\x7e\t]/.test(text)) return text ? [{ t: text }] : [];
+    const out = []; let plain = "";
+    for (const ch of text) {
+      if (ch === " " || ch === "\t" || !INV.test(ch)) { plain += ch; continue; }
+      const cp = ch.codePointAt(0), bidi = BIDI.has(cp);
+      const label = `⟦U+${cp.toString(16).toUpperCase().padStart(4, "0")}⟧`;
+      count.inv++; if (bidi) count.bidi++;
+      if (count.left <= 0) { plain += label; continue; }
+      count.left--;
+      if (plain) out.push({ t: plain });
+      out.push({ t: label, inv: true, bidi }); plain = "";
+    }
+    if (plain) out.push({ t: plain });
+    return out;
+  }
+  const counter = () => ({ left: MAX_MARKS, inv: 0, bidi: 0 });
+  function show(el, text, count) {
+    for (const p of pieces(text, count || counter())) {
+      if (!p.inv) { el.append(document.createTextNode(p.t)); continue; }
+      const s = document.createElement("span"); s.className = p.bidi ? "cv-inv bidi" : "cv-inv"; s.textContent = p.t; el.append(s);
+    }
+    return el;
+  }
+  // Ersetzt den Inhalt von el. Wie show, aber Zeilenumbrüche (\n und \r\n) bleiben Umbrüche.
+  function showLines(el, text) {
+    const c = counter(); el.replaceChildren();
+    String(text).split(/\r?\n/).forEach((s, i) => { if (i) el.append("\n"); show(el, s, c); });
+    return el;
+  }
+  // Schlüssel der geschwärzten Vorschauen je Ereignis oder null: seq|Art|Stelle, im Datensatz von hinten gezählt (so wie
+  // preview_view in nuorb_code_view.py). Dadurch passt er auch, wenn vorn Ereignisse fehlen.
+  function eventKeys(events) {
+    const out = new Array(events.length).fill(null), count = {};
+    for (let i = events.length - 1; i >= 0; i--) {
+      const { seq, type } = events[i];
+      if (!Number.isInteger(seq) || (type !== "action.started" && type !== "approval.pending")) continue;
+      const k = `${seq}|${type}`; count[k] = (count[k] || 0) + 1; out[i] = `${k}|${count[k]}`;
+    }
+    return out;
+  }
+  // Nächster Eintrag im Dateibaum für eine Taste. rows: [{level, dir, expanded}]. {focus}, {toggle} oder null
+  function treeKey(rows, i, key) {
+    const r = rows[i];
+    if (!r) return rows.length ? { focus: 0 } : null;
+    switch (key) {
+      case "ArrowDown": return { focus: Math.min(i + 1, rows.length - 1) };
+      case "ArrowUp": return { focus: Math.max(i - 1, 0) };
+      case "Home": return { focus: 0 };
+      case "End": return { focus: rows.length - 1 };
+      case "ArrowRight":
+        if (!r.dir) return null;
+        if (!r.expanded) return { toggle: true };
+        return rows[i + 1] && rows[i + 1].level > r.level ? { focus: i + 1 } : null;
+      case "ArrowLeft":
+        if (r.dir && r.expanded) return { toggle: true };
+        for (let k = i - 1; k >= 0; k--) if (rows[k].level < r.level) return { focus: k };
+        return null;
+      default: return null;
+    }
+  }
+  // Ändert sich nur, wenn es für die Aufgabe etwas Neues zu holen gibt (sonst lüde jede Abfrage alles neu)
+  function taskSig(d) {
+    const t = d.task || {}, diff = t.diff || {};
+    const acts = (d.events || []).filter((e) => /^(action\.|approval\.pending$|diff$)/.test(e.type));
+    const last = acts.length ? acts[acts.length - 1] : {};
+    return [t.id, diff.at || 0, (diff.text || "").length, last.seq || 0].join("|");
+  }
+
+  const T = {
+    en: {
+      h_files: "Project files", search: "Search", search_lbl: "Search in the project (plain text)", case: "Match case", tree: "Files",
+      orig: "Show original", red: "redacted", hid: "hidden", open: "Original, recorded in the audit log", blocked: "Output not shown: the command names a key file.",
+      files_note: "Read only. Links, devices, pipes, sockets and binary files with a known file extension are listed but never opened. Other binary files are only recognized by their content: they are read for this, but not shown. Files that may contain credentials are marked and only open when you confirm. Passwords and tokens in other files are shown here and in the search as they are, without redaction, confirmation or audit entry. Only the changes, commands and outputs of a task are redacted.",
+      not_pinned: "The folder of this project is not pinned yet. Open the project once under “Projects”.",
+      tree_help: "Arrow keys move, right opens a folder, left closes it, Enter opens.", reload: "Reload files", no_file: "No file open",
+      reveal: "Show anyway", first: "Start of file", prev: "Previous section", next: "Next section", h_term: "Command output",
+      term_note: "Read only, from the events of this task. Hermes shortens every output in the events to about 500 characters. Passwords, tokens and keys are redacted by known patterns and by the values stored for Hermes. This does not catch everything, for example a password without a name next to it.",
+      busy: "One moment …", empty: "Empty folder.", listCut: "Not all entries are shown: the folder is too large.",
+      kinds: { symlink: "link", fifo: "pipe", socket: "socket", device: "device", mount: "mount", hardlink: "hard link",
+               binary: "binary", vcs: "internal", other: "special", file: "unusual name", dir: "not openable" },
+      secret: "credentials", "key": "private key", keyNote: "Private keys are never shown.",
+      inv: (n, b) => `${n} invisible or unusual characters are shown as ⟦U+…⟧.${b ? ` ${b} of them change the text direction: the code may look different from what is executed.` : ""}`,
+      info: (a, b, s) => `Lines ${a} to ${b} · ${s} bytes`, emptyFile: "The file is empty.", contd: "The first line continues the previous section.",
+      crlf: "Windows line endings.", bad: "Not valid UTF-8: invalid bytes are shown as �.", long: (n) => `${n} very long lines are shortened.`,
+      shown: "This display was recorded in the audit log.",
+      hits: (n, f) => `${n} hits, ${f} files searched.`, stop: { hits: "Stopped: too many hits.", entries: "Stopped: too many files.", bytes: "Stopped: too much data.", time: "Stopped: time limit." },
+      skip: "Skipped:", why: { secret: "possible credentials", binary: "binary", large: "too large", special: "link or special file", unreadable: "not readable",
+                               folder: "excluded folders", deep: "too deep", name: "unusual name", more: "files with more hits" },
+      st: { added: "new", deleted: "deleted", renamed: "renamed", modified: "changed", meta: "header only", unknown: "unknown file" },
+      wh: { secret: "May contain credentials.", unknown: "The file name is missing because the diff was shortened. The lines may contain credentials.", "key": "Private keys are never shown." },
+      amb: "Shortened diff: these lines may belong to another file.", diffCut: "The diff is too long and is shown in part.", diffLong: "Very long lines are shortened.",
+      noTerm: "No commands yet.", termCut: "Older commands are not shown.", cut: "(shortened)", termWh: "(private key in the output, not shown)",
+      states: { running: "running or no result", unknown: "result unknown", done: "done", failed: "failed" }, exit: "exit code",
+    },
+    de: {
+      h_files: "Projektdateien", search: "Suchen", search_lbl: "Im Projekt suchen (einfacher Text)", case: "Groß- und Kleinschreibung beachten", tree: "Dateien",
+      orig: "Original zeigen", red: "geschwärzt", hid: "verborgen", open: "Original, steht im Audit-Protokoll", blocked: "Ausgabe nicht angezeigt: Das Kommando nennt eine Schlüsseldatei.",
+      files_note: "Nur lesen. Links, Geräte, Pipes, Sockets und Binärdateien mit bekannter Endung werden angezeigt, aber nie geöffnet. Andere Binärdateien sind erst am Inhalt zu erkennen: Sie werden dafür gelesen, aber nicht angezeigt. Dateien, die Zugangsdaten enthalten können, sind markiert und öffnen sich nur nach Bestätigung. Passwörter und Token in anderen Dateien stehen hier und in der Suche im Klartext, ohne Schwärzung, Bestätigung oder Audit-Eintrag. Geschwärzt werden nur Änderungen, Kommandos und Ausgaben einer Aufgabe.",
+      not_pinned: "Der Ordner dieses Projekts ist noch nicht festgehalten. Öffne das Projekt einmal unter „Projekte“.",
+      tree_help: "Pfeiltasten bewegen, rechts öffnet einen Ordner, links schließt ihn, Enter öffnet.", reload: "Dateien neu laden", no_file: "Keine Datei geöffnet",
+      reveal: "Trotzdem anzeigen", first: "Dateianfang", prev: "Voriger Abschnitt", next: "Nächster Abschnitt", h_term: "Kommandoausgaben",
+      term_note: "Nur lesen, aus den Ereignissen dieser Aufgabe. Hermes kürzt jede Ausgabe in den Ereignissen auf etwa 500 Zeichen. Passwörter, Token und Schlüssel werden nach bekannten Mustern und den bei Hermes hinterlegten Werten geschwärzt. Das erkennt nicht alles, zum Beispiel kein Passwort, bei dem kein Name steht.",
+      busy: "Einen Moment …", empty: "Leerer Ordner.", listCut: "Nicht alle Einträge werden gezeigt: Der Ordner ist zu groß.",
+      kinds: { symlink: "Link", fifo: "Pipe", socket: "Socket", device: "Gerät", mount: "Mount", hardlink: "Hardlink",
+               binary: "binär", vcs: "intern", other: "Sonderdatei", file: "ungewöhnlicher Name", dir: "nicht zu öffnen" },
+      secret: "Zugangsdaten", "key": "privater Schlüssel", keyNote: "Private Schlüssel werden nie angezeigt.",
+      inv: (n, b) => `${n} unsichtbare oder ungewöhnliche Zeichen sind als ⟦U+…⟧ dargestellt.${b ? ` ${b} davon ändern die Schreibrichtung: Der Code kann anders aussehen, als er ausgeführt wird.` : ""}`,
+      info: (a, b, s) => `Zeilen ${a} bis ${b} · ${s} Byte`, emptyFile: "Die Datei ist leer.", contd: "Die erste Zeile setzt den vorigen Abschnitt fort.",
+      crlf: "Windows-Zeilenenden.", bad: "Kein gültiges UTF-8: Ungültige Bytes erscheinen als �.", long: (n) => `${n} sehr lange Zeilen sind gekürzt.`,
+      shown: "Diese Anzeige steht im Audit-Protokoll.",
+      hits: (n, f) => `${n} Treffer, ${f} Dateien durchsucht.`, stop: { hits: "Abgebrochen: zu viele Treffer.", entries: "Abgebrochen: zu viele Dateien.", bytes: "Abgebrochen: zu viele Daten.", time: "Abgebrochen: Zeitgrenze erreicht." },
+      skip: "Übersprungen:", why: { secret: "mögliche Zugangsdaten", binary: "binär", large: "zu groß", special: "Link oder Sonderdatei", unreadable: "nicht lesbar",
+                                    folder: "ausgenommene Ordner", deep: "zu tief", name: "ungewöhnlicher Name", more: "Dateien mit weiteren Treffern" },
+      st: { added: "neu", deleted: "gelöscht", renamed: "umbenannt", modified: "geändert", meta: "nur Kopf", unknown: "unbekannte Datei" },
+      wh: { secret: "Kann Zugangsdaten enthalten.", unknown: "Der Dateiname fehlt, weil der Diff gekürzt ist. Die Zeilen können Zugangsdaten enthalten.", "key": "Private Schlüssel werden nie angezeigt." },
+      amb: "Gekürzter Diff: Diese Zeilen können zu einer anderen Datei gehören.", diffCut: "Der Diff ist zu lang und wird nur teilweise gezeigt.", diffLong: "Sehr lange Zeilen sind gekürzt.",
+      noTerm: "Noch keine Kommandos.", termCut: "Ältere Kommandos werden nicht gezeigt.", cut: "(gekürzt)", termWh: "(privater Schlüssel in der Ausgabe, wird nicht angezeigt)",
+      states: { running: "läuft oder ohne Ergebnis", unknown: "Ergebnis unbekannt", done: "fertig", failed: "fehlgeschlagen" }, exit: "Exit-Code",
+    },
+  };
+
+  // Fragment laden und einhängen: #cvTask hinter diffEl (in der Aufgabe), #cvBrowse hinter detailEl
+  async function mount(detailEl, diffEl, project) {
+    const I = window.NuI18n, L = T[I.lang] || T.en;
+    const r = await fetch("/static/docker/parts/coding-code.html", { cache: "no-cache", credentials: "same-origin" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const doc = new DOMParser().parseFromString(await r.text(), "text/html");   // festes Fragment aus dem Image
+    if (!detailEl.isConnected) return null;   // inzwischen eine andere Ansicht oder ein anderes Projekt
+    const browse = doc.getElementById("cvBrowse"), taskEl = doc.getElementById("cvTask");
+    if (!document.querySelector('link[href="/static/docker/coding-code.css"]')) {
+      const css = document.createElement("link"); css.rel = "stylesheet"; css.href = "/static/docker/coding-code.css"; document.head.append(css);
+    }
+    for (const part of [browse, taskEl]) part.querySelectorAll("[data-t]").forEach((el) => { if (L[el.dataset.t] !== undefined) el.textContent = L[el.dataset.t]; });
+    diffEl.after(taskEl); detailEl.after(browse);
+    const $ = (id) => document.getElementById(id);
+    const alive = () => browse.isConnected;
+    const api = (path, body) => I.api("/api/code/" + path, body);
+    const err = (e) => I.tr(String((e && e.message) || e));
+    const fmt = (n) => Number(n || 0).toLocaleString(I.lang === "de" ? "de-DE" : "en-GB");
+    const make = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+    const note = (id, c) => { $(id).hidden = !c.inv; $(id).textContent = c.inv ? L.inv(fmt(c.inv), c.bidi ? fmt(c.bidi) : 0) : ""; };
+    function line(cls, nos, sign, text, count) {
+      const row = make("div", "cv-row" + (cls ? " " + cls : ""));
+      for (const n of nos) { const s = make("span", "cv-no"); if (n !== null) s.dataset.n = String(n); row.append(s); }
+      if (sign !== null) row.append(make("span", "cv-sign", sign));
+      row.append(show(make("span", "cv-text"), text, count));
+      return row;
+    }
+
+    // ---------------- Dateibaum
+    let root = null, sel = "";      // root: Kinder des Projektordners; sel: Pfad des Eintrags mit Tastaturfokus
+    const visible = (kids = root || [], out = []) => {
+      for (const n of kids) { out.push(n); if (n.expanded && n.kids) visible(n.kids, out); }
+      return out;
+    };
+    async function list(path, level) {
+      const d = await api(`projects/${encodeURIComponent(project)}/list`, { path });
+      $("cvPinned").hidden = d.pinned;
+      $("cvTreeMsg").textContent = d.truncated ? L.listCut : d.entries.length ? "" : L.empty;
+      return d.entries.map((e, i) => ({ ...e, path: path ? path + "/" + e.name : e.name, id: `${path}/${i}`, level, dir: e.type === "dir" && e.open,
+                                        expanded: false, kids: null, pos: i + 1, of: d.entries.length }));
+    }
+    function drawTree(focus) {
+      const rows = visible(), box = $("cvTree");
+      if (!rows.some((n) => n.id === sel)) sel = rows.length ? rows[0].id : "";
+      box.replaceChildren(...rows.map((n) => {
+        const el = make("div", "cv-item"); el.setAttribute("role", "treeitem"); el.dataset.id = n.id;
+        el.style.setProperty("--lv", String(n.level - 1));
+        el.tabIndex = n.id === sel ? 0 : -1;
+        for (const [k, v] of [["level", n.level], ["posinset", n.pos], ["setsize", n.of], ["selected", n.id === sel]]) el.setAttribute("aria-" + k, String(v));
+        if (n.dir) el.setAttribute("aria-expanded", String(n.expanded));
+        if (!n.open) { el.setAttribute("aria-disabled", "true"); el.dataset.off = "1"; }
+        const mark = make("span", "", n.dir ? (n.expanded ? "▾" : "▸") : "·"); mark.setAttribute("aria-hidden", "true");
+        el.append(mark, show(make("span", "cv-name"), n.name + (n.type === "dir" ? "/" : "")));
+        if (!n.open) el.append(make("span", "cv-tag", L.kinds[n.type] || n.type));
+        if (n.secret) el.append(make("span", "cv-tag lock", L[n.secret]));
+        el.addEventListener("click", () => activate(n));
+        return el;
+      }));
+      if (focus) { const el = box.querySelector('[tabindex="0"]'); if (el) el.focus(); }
+    }
+    async function toggle(n) {
+      if (!n.expanded && !n.kids) {
+        $("cvTreeMsg").textContent = L.busy;
+        try { n.kids = await list(n.path, n.level + 1); } catch (e) { if (alive()) $("cvTreeMsg").textContent = err(e); return; }
+        if (!alive()) return;
+      }
+      n.expanded = !n.expanded;
+      drawTree($("cvTree").contains(document.activeElement));
+    }
+    function activate(n) {
+      sel = n.id;
+      if (n.dir) { drawTree(true); toggle(n); return; }
+      drawTree(true);
+      if (n.open) openFile(n.path, {}); else $("cvTreeMsg").textContent = L.kinds[n.type] || n.type;
+    }
+    $("cvTree").addEventListener("keydown", (ev) => {
+      if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
+      const rows = visible(), i = rows.findIndex((n) => n.id === sel);
+      if ((ev.key === "Enter" || ev.key === " ") && rows[i]) { ev.preventDefault(); activate(rows[i]); return; }
+      const act = treeKey(rows, i, ev.key);
+      if (!act) return;
+      ev.preventDefault();
+      if (act.toggle) { toggle(rows[i]); return; }
+      sel = rows[act.focus].id; drawTree(true);
+    });
+    async function loadRoot() {
+      $("cvTreeMsg").textContent = L.busy;
+      try { root = await list("", 1); } catch (e) { root = []; if (alive()) $("cvTreeMsg").textContent = err(e); }
+      if (alive()) drawTree(false);
+    }
+    $("cvReload").addEventListener("click", loadRoot);
+
+    // ---------------- Datei, abschnittsweise (höchstens ein Abschnitt im DOM)
+    let file = null, turn = 0;      // file: {path, reveal, version, target, at, back: [Anfänge], next}
+    const hideNav = () => { for (const id of ["cvFirst", "cvPrev", "cvNext", "cvRevealRow", "cvInv"]) $(id).hidden = true; };
+    function openFile(path, opt) {
+      file = { path, reveal: false, version: undefined, target: opt.target || 0, at: opt.at || { offset: 0, line: 1 }, back: [], next: null };
+      return load();
+    }
+    async function load() {
+      const f = file, my = ++turn;
+      $("cvFile").replaceChildren(); show($("cvFile"), f.path);
+      $("cvCode").replaceChildren(); $("cvCode").hidden = true; hideNav();
+      $("cvFileMsg").textContent = L.busy;
+      const body = { path: f.path, offset: f.at.offset, line: f.at.line };
+      if (f.version) body.version = f.version;
+      if (f.reveal) body.reveal = true;         // nur für diese eine geöffnete Datei, jede andere fragt neu
+      let d;
+      try { d = await api(`projects/${encodeURIComponent(project)}/read`, body); } catch (e) {
+        if (!alive() || my !== turn) return;
+        $("cvFileMsg").textContent = err(e);
+        const code = e.data && e.data.code;
+        $("cvRevealRow").hidden = code !== "secret";
+        if (code === "changed") { f.version = undefined; f.at = { offset: 0, line: 1 }; f.back = []; $("cvFirst").hidden = false; }
+        return;
+      }
+      if (!alive() || my !== turn) return;
+      f.version = d.version; f.next = d.next === null ? null : { offset: d.next, line: d.next_line };
+      const c = counter(), box = $("cvCode");
+      let hit = null;
+      d.lines.forEach((s, i) => {
+        const row = line("", [d.line + i], null, s, c);
+        if (d.line + i === f.target) { row.classList.add("hit"); hit = row; }
+        box.append(row);
+      });
+      box.hidden = !d.lines.length; box.scrollTop = 0;
+      if (hit) hit.scrollIntoView({ block: "nearest" });
+      if (hit || document.activeElement === document.body) box.focus({ preventScroll: true });   // Knopf mit Fokus ist inzwischen ausgeblendet
+      $("cvFileMsg").textContent = [d.lines.length ? L.info(fmt(d.line), fmt(d.line + d.lines.length - 1), fmt(d.size)) : L.emptyFile,
+        d.starts_mid ? L.contd : "", d.long.length ? L.long(fmt(d.long.length)) : "", d.crlf ? L.crlf : "", d.invalid_utf8 ? L.bad : "",
+        d.secret ? L.shown : ""].filter(Boolean).join(" ");
+      note("cvInv", c);
+      $("cvFirst").hidden = f.at.offset === 0; $("cvPrev").hidden = !f.back.length; $("cvNext").hidden = !f.next;
+    }
+    $("cvReveal").addEventListener("click", () => { if (file) { file.reveal = true; load(); } });
+    $("cvFirst").addEventListener("click", () => { if (file) { file.at = { offset: 0, line: 1 }; file.back = []; load(); } });
+    $("cvPrev").addEventListener("click", () => { if (file && file.back.length) { file.at = file.back.pop(); load(); } });
+    $("cvNext").addEventListener("click", () => { if (file && file.next) { file.back.push(file.at); file.at = file.next; load(); } });
+
+    // ---------------- Suche
+    $("cvSearch").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const q = $("cvQuery").value, hits = $("cvHits");
+      $("cvGo").disabled = true; $("cvSearchMsg").textContent = L.busy; hits.replaceChildren(); hits.hidden = true;
+      try {
+        const d = await api(`projects/${encodeURIComponent(project)}/search`, { q, case: $("cvCase").checked });
+        if (!alive()) return;
+        const c = counter();
+        for (const h of d.hits) {
+          const b = make("button", "cv-hit"); b.type = "button";
+          const where = show(make("b"), h.path, c); where.append(`:${h.line}`);
+          b.append(where, show(make("span"), h.text, c));
+          b.addEventListener("click", () => openFile(h.path, { at: { offset: h.offset, line: h.from_line }, target: h.line }));
+          const li = make("li"); li.append(b); hits.append(li);
+        }
+        hits.hidden = !d.hits.length;
+        const skipped = Object.entries(d.skipped).map(([k, n]) => `${L.why[k] || k} ${fmt(n)}`).join(", ");
+        $("cvSearchMsg").textContent = [L.hits(fmt(d.hits.length), fmt(d.files)), d.stopped ? L.stop[d.stopped] || d.stopped : "",
+          skipped ? `${L.skip} ${skipped}.` : ""].filter(Boolean).join(" ");
+      } catch (e) { if (alive()) $("cvSearchMsg").textContent = err(e); }
+      finally { if (alive()) $("cvGo").disabled = false; }
+    });
+
+    // ---------------- Änderungen und Kommandoausgaben einer Aufgabe
+    const KIND = { "+": ["add", "+"], "-": ["del", "−"], " ": ["", " "], "@": ["hunk", " "], "~": ["meta", " "] };
+    let tid = "", sig = "", asked = 0, revealed = new Set(), opened = new Map();
+    function drawDiff(d) {
+      const c = counter(), out = [];
+      d.files.forEach((f, i) => {
+        const box = make("details", "cv-file"), head = make("summary"), id = f.path + "|" + i;
+        box.open = opened.has(id) ? opened.get(id) : i < 3;
+        box.addEventListener("toggle", () => opened.set(id, box.open));
+        if (f.old_path) { show(head, f.old_path, c); head.append(" → "); }
+        show(head, f.path || L.st.unknown, c);
+        head.append(` · ${L.st[f.status] || f.status} · +${fmt(f.added)} −${fmt(f.removed)} `);
+        if (f.secret && L[f.secret]) head.append(make("span", "cv-tag lock", L[f.secret]));
+        box.append(head);
+        if (f.shown === "redacted" || f.shown === "revealed") {
+          const p = make("p"); p.append(...marks({ shown: f.shown, "key": f.shown === "redacted" ? f.key : null }, $("cvDiff"))); box.append(p);
+        }
+        if (f.ambiguous) box.append(make("p", "warn", L.amb));
+        if (f.withheld) {
+          box.append(make("p", "warn", L.wh[f.secret] || L.wh.secret));
+          if (f.secret !== "key") {
+            const b = make("button", "btn danger small", L.reveal); b.type = "button";
+            b.addEventListener("click", () => { opened.set(id, true); reveal(f.key, $("cvDiff")); });
+            const p = make("p"); p.append(b); box.append(p);
+          }
+        } else {
+          const code = make("div", "cv-code"); code.tabIndex = 0; code.setAttribute("role", "region"); code.setAttribute("aria-label", f.path || L.st.unknown);
+          for (const [k, a, b, s] of f.lines) { const [cls, sign] = KIND[k] || KIND["~"]; code.append(line(cls, [a, b], sign, s, c)); }
+          box.append(code);
+        }
+        out.push(box);
+      });
+      if (d.truncated) out.push(make("p", "warn", L.diffCut));
+      if (d.long_lines) out.push(make("p", "muted", L.diffLong));
+      $("cvDiff").replaceChildren(...out);
+      note("cvDiffInv", c);
+    }
+    // Geschwärzter Eintrag (guard() im Server): Kennzeichen und, wenn es ein Original gibt, der Knopf dafür.
+    let buttons = new Map(), previews = {}, cells = [];   // buttons: Kennung → Knopf, damit der Fokus beim Neuzeichnen bleibt
+    function marks(g, target) {
+      const out = [], tag = { redacted: L.red, hidden: L.hid, revealed: L.open }[g.shown];
+      if (tag) out.push(" ", make("span", "cv-tag lock", tag));
+      if (g.shown !== "key" && g.key) {
+        const b = make("button", "btn small", L.orig); b.type = "button";
+        b.addEventListener("click", () => reveal(g.key, target));
+        buttons.set(g.key, b); out.push(" ", b);
+      }
+      return out;
+    }
+    function drawTerm(t) {
+      const c = counter(), box = $("cvTerm"), end = box.scrollTop + box.clientHeight >= box.scrollHeight - 8, out = [];
+      if (!t.entries.length) out.push(line("meta", [], null, L.noTerm, c));
+      if (t.truncated) out.push(line("meta", [], null, L.termCut, c));
+      for (const x of t.entries) {
+        if (x.shown === "key") { out.push(line("meta", [], null, L.termWh, c)); continue; }
+        x.command.split("\n").forEach((s, i) => out.push(line(i ? "hunk" : "cmd", [], i ? " " : "$", s, c)));
+        if (x.output) for (const s of x.output.replace(/\n$/, "").split("\n")) out.push(line("", [], " ", s.replace(/\r$/, ""), c));
+        const foot = line("meta", [], " ", [x.tool, L.states[x.state] || x.state, x.exit_code !== null ? `${L.exit} ${x.exit_code}` : "",
+          x.cut ? L.cut : "", x.blocked ? L.blocked : ""].filter(Boolean).join(" · "), c);
+        foot.append(...marks(x, box)); out.push(foot);
+      }
+      box.replaceChildren(...out);
+      note("cvTermInv", c);
+      if (end) box.scrollTop = box.scrollHeight;
+    }
+    function drawPreviews() {
+      const c = counter();
+      for (const { id, el } of cells) {
+        const g = previews[id]; el.replaceChildren();
+        if (!g) continue;                       // noch nicht geladen oder gefiltert: nur das Werkzeug
+        el.tabIndex = -1;
+        if (g.shown === "key") { show(el, L.termWh, c); continue; }
+        show(el, g.command, c); if (g.cut) el.append(" " + L.cut);
+        el.append(...marks(g, el));
+      }
+    }
+    // el: Stellen in der Ereignisliste {id, el}, id aus eventKeys
+    function events(list) { cells = list; drawPreviews(); }
+    // Original eines Eintrags holen. Danach gibt es den Knopf nicht mehr, der Fokus geht an target.
+    async function reveal(k, target) {
+      revealed.add(k);
+      await fetchTask();
+      if (alive() && target.isConnected && document.activeElement === document.body) target.focus();
+    }
+    async function fetchTask(keepMsg) {
+      const id = tid, my = ++asked, focus = document.activeElement;
+      try {
+        const d = await api(`tasks/${encodeURIComponent(id)}`, { reveal: [...revealed].slice(-50) });
+        if (!alive() || my !== asked) return;
+        if (!keepMsg) $("cvTaskMsg").hidden = true;
+        const held = [...buttons].find(([, b]) => b === focus && b === document.activeElement);
+        buttons = new Map(); previews = d.previews || {};
+        drawDiff(d.diff); drawTerm(d.terminal); drawPreviews();
+        if (held) { const b = buttons.get(held[0]); if (b) b.focus(); else document.activeElement.blur(); }
+      } catch (e) {
+        if (!alive() || my !== asked) return;
+        $("cvTaskMsg").hidden = false; $("cvTaskMsg").textContent = err(e);
+        if (e.data && e.data.code === "audit" && revealed.size) {
+          revealed = new Set(); clear();        // ohne Audit kein Original: auch schon gezeigte verschwinden
+          return fetchTask(true);
+        }
+        sig = "";                               // beim nächsten Abruf der Aufgabe noch einmal versuchen
+      }
+    }
+    function clear() {
+      $("cvDiff").replaceChildren(); $("cvTerm").replaceChildren(); previews = {}; buttons = new Map(); drawPreviews();
+    }
+    // d: Antwort von /api/tasks/<id> oder null (keine oder gesperrte Aufgabe)
+    function task(d) {
+      const id = d && d.task ? d.task.id : "";
+      if (id !== tid) {
+        tid = id; sig = ""; asked++; revealed = new Set(); opened = new Map(); clear();
+        for (const x of ["cvDiffInv", "cvTermInv", "cvTaskMsg"]) $(x).hidden = true;
+      }
+      taskEl.hidden = !id;
+      if (!id) return;
+      const now = taskSig(d);
+      if (now !== sig) { sig = now; fetchTask(); }
+    }
+
+    if (project) { browse.hidden = false; loadRoot(); }
+    return { task, events };
+  }
+
+  return { pieces, counter, show, showLines, eventKeys, treeKey, taskSig, texts: T, mount };
+})();

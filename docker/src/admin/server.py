@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import contextlib
+import contextvars
 import difflib
 import fcntl
+import functools
 import hashlib
 import hmac
 import io
@@ -26,6 +29,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import time
 import urllib.parse
 import zipfile
@@ -106,10 +110,92 @@ DATA.mkdir(parents=True, exist_ok=True)
 BACKUPS.mkdir(parents=True, exist_ok=True)
 os.chmod(DATA, 0o700)
 
-yaml_rt = YAML()
-yaml_rt.preserve_quotes = True
-yaml_rt.width = 4096
-yaml_rt.indent(mapping=2, sequence=4, offset=2)
+# ------------------------------------------------------------------ Wege mit Dateizugriff laufen nicht in der Schleife
+# Review 3d Z9: Dateien von Hermes liest das Panel im Image über einen Dienst, der als hermes läuft und beliebig langsam
+# antworten kann. Handler mit solchen Zugriffen laufen darum unverändert in einem kleinen Pool (offload):
+#   read   nur lesen                                 4 Threads, 15 s je Anfrage
+#   slow   lesen, dazu Netz oder die Hermes-CLI      3 Threads, 150 s
+#   write  lesen, ändern, schreiben                  GENAU 1 Thread, 60 s (change_apply und internal_brain_set 120 s)
+# Der eine Schreib-Thread ist zugleich die Sperre: Zwei schreibende Anfragen laufen nie gleichzeitig, auch nicht, wenn
+# eine zwischendurch wartet. Die Frist gilt für Warten, Body und Arbeit zusammen. Wer sie schon im Warteraum
+# überschreitet, beginnt nie. Nach ihrem Ablauf scheitert jeder weitere Aufruf des Dateidienstes (REQUEST_DEADLINE),
+# so wird auch der Thread wieder frei. Anmeldung, /api/auth/state (Healthcheck) und jeder Widerruf bleiben außerhalb.
+REQUEST_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("request_deadline", default=None)
+_OFFLOADED: contextvars.ContextVar[bool] = contextvars.ContextVar("offloaded", default=False)
+OFFLOAD = {"read": (concurrent.futures.ThreadPoolExecutor(4, "panel-read"), 15.0),
+           "slow": (concurrent.futures.ThreadPoolExecutor(3, "panel-slow"), 150.0),
+           "write": (concurrent.futures.ThreadPoolExecutor(1, "panel-write"), 60.0)}
+ROLLBACK_TIME = 20.0
+
+
+def offload(kind: str, timeout: float | None = None):
+    """Async-Handler in einem Pool mit eigener Ereignisschleife ausführen. Verschachtelt: direkt, im selben Thread."""
+    pool, limit = OFFLOAD[kind]
+    limit = timeout or limit
+
+    def late() -> HTTPException:
+        return HTTPException(503, "Die Änderung wurde nicht rechtzeitig fertig. Bitte neu laden und prüfen, was "
+                                  "gespeichert ist." if kind == "write" else
+                             "Das hat zu lange gedauert (Hermes-Dateidienst?). Bitte später noch einmal versuchen.")
+
+    def deco(fn):
+        @functools.wraps(fn)
+        async def run(*a, **kw):
+            if _OFFLOADED.get():
+                return await fn(*a, **kw)
+            end = time.monotonic() + limit
+
+            def work():
+                if time.monotonic() >= end:
+                    raise late()
+                REQUEST_DEADLINE.set(end)
+                _OFFLOADED.set(True)
+                return asyncio.run(fn(*a, **kw))
+            try:
+                for x in (*a, *kw.values()):   # Body hier lesen: receive() gehört zur Schleife des Servers
+                    if isinstance(x, Request):
+                        await asyncio.wait_for(x.body(), limit)
+                return await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(
+                    pool, contextvars.copy_context().run, work), max(0.0, end - time.monotonic()))
+            except asyncio.TimeoutError:
+                raise late() from None
+        run.offloaded = kind
+        return run
+    return deco
+
+
+@contextlib.contextmanager
+def rollback_time():
+    """Zusatzzeit, um eine misslungene Änderung zurückzunehmen. Sonst bliebe nach Ablauf der Frist ein halber Stand."""
+    old = REQUEST_DEADLINE.get()
+    token = REQUEST_DEADLINE.set(None if old is None else max(old, time.monotonic() + ROLLBACK_TIME))
+    try:
+        yield
+    finally:
+        REQUEST_DEADLINE.reset(token)
+
+
+def new_yaml() -> YAML:
+    y = YAML()
+    y.preserve_quotes = True
+    y.width = 4096
+    y.indent(mapping=2, sequence=4, offset=2)
+    return y
+
+
+yaml_rt = new_yaml()   # nur zum Schreiben. Gelesen wird mit load_yaml, denn ein YAML-Objekt ist nicht threadsicher.
+# Größte YAML-Datei (Review 3c Y2): Das Parsen braucht viel Zeit, 200 kB Daten rund 4,5 s. Schon die Vorlage von
+# Hermes v0.23.4 hat 133735 Bytes (fast nur Kommentare), darum 256 KiB, wie im LLM-Proxy (MAX_CONFIG).
+CONFIG_MAX = 256 << 10
+CONFIG_TIMEOUT = 10.0
+CONFIG_POOL = concurrent.futures.ThreadPoolExecutor(1, "config")   # höchstens ein Lesevorgang zugleich
+
+
+def load_yaml(text: str):
+    """YAML kommentarerhaltend lesen, vor dem Parsen begrenzt."""
+    if len(text) > CONFIG_MAX:
+        raise HTTPException(409, f"Die Datei ist größer als {CONFIG_MAX // 1024} KiB.")
+    return new_yaml().load(text)
 
 
 def now_iso() -> str:
@@ -598,7 +684,7 @@ def sha(s: str) -> str:
 def validate_content(kind: str, text: str) -> None:
     if kind == "yaml":
         try:
-            yaml_rt.load(text)
+            load_yaml(text)
         except YAMLError as e:
             raise HTTPException(400, f"YAML ist ungültig: {e}")
     elif kind == "json":
@@ -688,6 +774,7 @@ def restart_hint(key: str) -> str:
 
 
 @app.post("/api/change/{pid}/apply")
+@offload("write", timeout=120)
 async def change_apply(pid: str, request: Request):
     p = PENDING.pop(pid, None)
     if not p or p["exp"] < time.time():
@@ -750,6 +837,7 @@ async def backups_list():
 
 
 @app.post("/api/backups/{bid}/restore")
+@offload("write")
 async def backups_restore(bid: str):
     d = BACKUPS / bid
     if "/" in bid or ".." in bid or not d.is_dir():
@@ -765,8 +853,21 @@ async def backups_restore(bid: str):
 # ------------------------------------------------------------------ Hermes-Konfiguration (YAML, kommentarerhaltend)
 def load_config_rt() -> CommentedMap:
     text = read_text(FILES["config"][0])
-    data = yaml_rt.load(text) if text.strip() else CommentedMap()
+    data = load_yaml(text) if text.strip() else CommentedMap()
     return data if data is not None else CommentedMap()
+
+
+async def config_plain() -> dict:
+    """config.yaml als einfaches dict, in einem eigenen Thread und mit Frist (Review 3c Y2): Ein langsamer Dateidienst
+    hält so nicht das ganze Panel an. Nur für Wege, die lesen. Wer liest, ändert und schreibt, bleibt beim direkten
+    Aufruf, damit dazwischen keine andere Anfrage schreibt."""
+    if _OFFLOADED.get():                           # schon in einem eigenen Thread mit Frist (offload)
+        return to_plain(load_config_rt())
+    try:
+        return await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(
+            CONFIG_POOL, lambda: to_plain(load_config_rt())), CONFIG_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise HTTPException(503, "config.yaml ist gerade nicht lesbar (Hermes-Dateidienst).") from None
 
 
 def dump_rt(data) -> str:
@@ -775,11 +876,20 @@ def dump_rt(data) -> str:
     return buf.getvalue()
 
 
-def to_plain(o):
+PLAIN_MAX = 200_000   # so viele Werte hat keine echte config.yaml
+
+
+def to_plain(o, _left: list[int] | None = None, _depth: int = 0):
+    """ruamel-Daten in einfache dicts und Listen kopieren. Höchstens PLAIN_MAX Werte und 100 Ebenen: verschachtelte
+    YAML-Aliase vervielfachen sich sonst je Ebene (Review 3b X5), und config.yaml gehört hermes."""
+    left = _left if _left is not None else [PLAIN_MAX]
+    left[0] -= 1
+    if left[0] < 0 or _depth > 100:
+        raise HTTPException(409, "config.yaml ist zu groß oder zu tief verschachtelt (YAML-Aliase?).")
     if isinstance(o, dict):
-        return {str(k): to_plain(v) for k, v in o.items()}
+        return {str(k): to_plain(v, left, _depth + 1) for k, v in o.items()}
     if isinstance(o, list):
-        return [to_plain(x) for x in o]
+        return [to_plain(x, left, _depth + 1) for x in o]
     return o
 
 
@@ -859,12 +969,14 @@ def config_preview(changes: dict, desc: str, effect: str = "Wirkt nach Neustart 
 
 
 @app.get("/api/config")
+@offload("read")
 async def config_get():
-    data = to_plain(load_config_rt())
+    data = await config_plain()
     return {"config": redact_tree(data)}
 
 
 @app.post("/api/config/set")
+@offload("write")
 async def config_set_ep(request: Request):
     """Expertenmodus: einzelner Pfad mit YAML-Wert."""
     d = await body(request)
@@ -883,6 +995,7 @@ async def config_set_ep(request: Request):
 
 
 @app.post("/api/config/multi")
+@offload("write")
 async def config_multi(request: Request):
     """Mehrere Pfade auf einmal (eine Vorschau). Werte kommen als JSON, nicht als YAML."""
     d = await body(request)
@@ -906,9 +1019,11 @@ def ui_ssl_ctx():
     return CA_CTX
 
 
+# trust_env=False bei jedem Client hier (Review 3b X1): Ziele sind Hermes, Oberfläche und das lokale Gehirn, oft mit
+# internem Token oder Schlüssel. Nichts davon geht über HTTP_PROXY und Verwandte, auch nicht ohne Schlüssel.
 async def probe(url: str, timeout: float = 1.5, headers: dict | None = None, verify=True):
     try:
-        async with httpx.AsyncClient(timeout=timeout, verify=verify) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=timeout, verify=verify) as c:
             r = await c.get(url, headers=headers)
             try:
                 return r.status_code < 400, r.json()
@@ -978,15 +1093,41 @@ PAIR_PROBE: dict = {"t": 0.0, "ok": False}
 @contextlib.contextmanager
 def json_lock(p: Path):
     """Sperre über Prozessgrenzen (Oberfläche und Verwaltung schreiben dieselben Dateien): Lesen, Ändern und
-    Schreiben von devices.json und pairing.json als ein Schritt. Sperrdatei <datei>.lock daneben, 0600."""
+    Schreiben von devices.json und pairing.json als ein Schritt. Sperrdatei <datei>.lock daneben, 0600. Wer sie in
+    PAIR_LOCK_S Sekunden nicht bekommt, bricht mit 503 ab."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(p.with_name(p.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = os.open(p.with_name(p.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError:
+        raise HTTPException(503, "Geräteliste gesperrt oder Sperrdatei nicht benutzbar. Nichts geändert.") from None
+    try:
+        end = time.monotonic() + PAIR_LOCK_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if not isinstance(exc, BlockingIOError) or time.monotonic() >= end:
+                    raise HTTPException(503, "Geräteliste gerade belegt. Nichts geändert, ein Gerät hat weiter Zugriff.") from None
+            time.sleep(0.02)
         yield
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        os.close(fd)   # gibt die Sperre frei
+
+
+PAIR_LOCK_S = 5.0
+_PAIR_POOL = concurrent.futures.ThreadPoolExecutor(4, "pairing")
+
+
+async def pair_aside(fn, *args):
+    """Zugriffe auf devices.json und pairing.json: eigene Threads mit Frist, nie in der Ereignisschleife und nie hinter
+    BRAIN_LOCK (Bündel B8). Der Widerruf hängt so nicht an einem Gehirn-Wechsel, json_lock genügt."""
+    try:
+        return await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(_PAIR_POOL, fn, *args), PAIR_LOCK_S + 2)
+    except (asyncio.TimeoutError, OSError) as exc:
+        print(f"[kopplung] nicht sicher gespeichert: {exc.__class__.__name__}", flush=True)
+        raise HTTPException(503, "Nicht sicher gespeichert. Ein Gerät, das du entkoppeln wolltest, hat vielleicht noch "
+                                 "Zugriff. Bitte neu laden und den Stand prüfen.") from None
 
 
 def _json_read(p: Path, default):
@@ -1034,13 +1175,14 @@ async def pairing_link(request: Request):
 async def pairing_new(request: Request):
     if not await ui_pairing_supported():
         return {**pair_payload(request, None), "pairing_supported": False}
-    raw = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
-    async with BRAIN_LOCK:
+    raw, by, exp = "".join(secrets.choice(CODE_ALPHABET) for _ in range(8)), who(request)[:40], time.time() + CODE_TTL
+
+    def speichern() -> None:
         with json_lock(PAIRING_FILE):
             data = {k: v for k, v in _json_read(PAIRING_FILE, {}).items() if v.get("exp", 0) > time.time()}
-            exp = time.time() + CODE_TTL
-            data[hashlib.sha256(raw.encode()).hexdigest()] = {"exp": exp, "by": who(request)[:40], "created": now_iso()}
+            data[hashlib.sha256(raw.encode()).hexdigest()] = {"exp": exp, "by": by, "created": now_iso()}
             _json_write(PAIRING_FILE, data)
+    await pair_aside(speichern)
     audit(who(request), "Kopplungscode erzeugt")
     code = f"{raw[:4]}-{raw[4:]}"
     return {**pair_payload(request, code), "expires": int(exp), "ttl": CODE_TTL, "pairing_supported": True}
@@ -1053,9 +1195,56 @@ def _age_s(iso: str | None) -> float | None:
         return None
 
 
+def devices_read() -> dict:
+    """Ganze Geraeteliste, dazu "_revoked" = {sha256 eines widerrufenen Tokens: {id, at}}. Schluessel mit "_" sind keine
+    Geraete. Fehlt sie (nach der ersten Kopplung, erkennbar an der Sperrdatei), ist sie kaputt, verlinkt oder zu gross:
+    503 statt „keine Geraete“ (im Docker-Image: docker/app/nuorb_devices.py)."""
+    try:
+        try:   # vor der Datei pruefen
+            used = os.lstat(DEVICES_FILE.with_name(DEVICES_FILE.name + ".lock"))
+        except FileNotFoundError:
+            used = None
+        if used and not used.st_mode & stat.S_IWUSR:   # alle Geraete gesperrt (nuorb_devices.lock_all)
+            raise ValueError("gesperrt")
+        try:
+            fd = os.open(DEVICES_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            if used:
+                raise
+            return {}
+        with os.fdopen(fd, "rb") as f:   # dieselben Regeln wie load_devices in nuorb-ui/server.py (Bündel B9)
+            st, parent = os.fstat(fd), os.stat(DEVICES_FILE.parent)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or st.st_mode & 0o022 \
+                    or st.st_uid not in (os.geteuid(), parent.st_uid):
+                raise ValueError("keine sichere Datei")
+            raw = f.read((1 << 20) + 1)
+        if len(raw) > 1 << 20:
+            raise ValueError("zu gross")
+
+        def eindeutig(pairs):
+            out = dict(pairs)
+            if len(out) != len(pairs):   # der zweite Eintrag wuerde den ersten still ersetzen
+                raise ValueError("doppelter Schluessel")
+            return out
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=eindeutig)
+        if not isinstance(data, dict) or not all(
+                all(re.fullmatch(r"[0-9a-f]{64}", h) and isinstance(x, dict) for h, x in v.items()) if k == "_revoked" and isinstance(v, dict)
+                else k != "_revoked" and (k.startswith("_") or isinstance(v, dict) and isinstance(v.get("token"), str) and v["token"])
+                for k, v in data.items()):
+            raise ValueError("falsche Form")
+        return data
+    except (OSError, ValueError, RecursionError):
+        raise HTTPException(503, "Geräteliste nicht lesbar (config/devices.json). Es wurde nichts entkoppelt.") from None
+
+
 def phones_summary() -> dict:
-    """Gekoppelte NuOrb-Apps: Anzahl, davon aktiv (last_seen juenger als PHONE_ONLINE_S), zuletzt gesehenes Geraet."""
-    devs = sorted(_json_read(DEVICES_FILE, {}).values(), key=lambda v: v.get("last_seen") or "", reverse=True)
+    """Gekoppelte NuOrb-Apps: Anzahl, davon aktiv (last_seen juenger als PHONE_ONLINE_S), zuletzt gesehenes Geraet.
+    error: Geraeteliste nicht lesbar, die Zahlen sagen dann nichts."""
+    try:
+        alle = [v for k, v in devices_read().items() if not k.startswith("_")]
+    except HTTPException:
+        return {"paired": 0, "online": 0, "last": None, "online_s": PHONE_ONLINE_S, "error": "device_store_unavailable"}
+    devs = sorted(alle, key=lambda v: v.get("last_seen") or "", reverse=True)
     online = sum(1 for v in devs if (a := _age_s(v.get("last_seen"))) is not None and a < PHONE_ONLINE_S)
     last = {"name": devs[0].get("name"), "last_seen": devs[0].get("last_seen")} if devs else None
     return {"paired": len(devs), "online": online, "last": last, "online_s": PHONE_ONLINE_S}
@@ -1064,7 +1253,7 @@ def phones_summary() -> dict:
 @app.get("/api/pairing/devices")
 async def pairing_devices():
     out = [{"id": k, **{x: v.get(x) for x in ("name", "platform", "created", "last_seen", "ip")}}
-           for k, v in _json_read(DEVICES_FILE, {}).items()]
+           for k, v in devices_read().items() if not k.startswith("_")]
     out.sort(key=lambda x: x.get("last_seen") or "", reverse=True)
     return {"devices": out, "pairing_supported": await ui_pairing_supported(), "fingerprint": ca_fingerprint()}
 
@@ -1073,13 +1262,21 @@ async def pairing_devices():
 async def pairing_revoke(request: Request):
     d = await body(request)
     did = str(d.get("id", ""))
-    async with BRAIN_LOCK:
+
+    def widerrufen() -> str:
+        if did.startswith("_") or did not in devices_read():   # vor der Sperre: ihre Datei heisst „es gab eine Liste“
+            raise HTTPException(404, "Gerät nicht gefunden.")
         with json_lock(DEVICES_FILE):
-            devs = _json_read(DEVICES_FILE, {})
+            devs = devices_read()
             if did not in devs:
                 raise HTTPException(404, "Gerät nicht gefunden.")
-            name = devs.pop(did).get("name", did)
+            dev = devs.pop(did)
+            for h in (dev.get("token"), (dev.get("rotation") or {}).get("next")):   # im selben Schritt als widerrufen merken
+                if isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h):
+                    devs.setdefault("_revoked", {})[h] = {"id": did, "at": now_iso()}
             _json_write(DEVICES_FILE, devs)
+            return dev.get("name", did)
+    name = await pair_aside(widerrufen)
     audit(who(request), f"Gerät entkoppelt: {name}")
     return {"ok": True}
 
@@ -1215,7 +1412,7 @@ async def llm_detect(typ: str, base: str, key: str = "", prefer_ip: str = "") ->
     Erkennung nie am Feld `models` (liefert llama.cpp auch). Aendert nichts."""
     out = {"ok": False, "base": base, "type": typ, "server": "Ollama" if typ == "ollama" else "OpenAI-kompatibel",
            "version": None, "models": [], "sizes": {}, "ctx": None, "warn": "", "error": ""}
-    async with httpx.AsyncClient(timeout=5, headers=llm_headers(key)) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=5, headers=llm_headers(key)) as c:
         async def get(path: str, t: float = 5):
             try:
                 r = await c.get(base + path, timeout=t)
@@ -1327,7 +1524,7 @@ async def llm_tools_probe(base: str, key: str, model: str) -> dict:
                                                           "parameters": {"type": "object", "properties": {}}}}],
              "tool_choice": "auto", "max_tokens": 400}
     try:
-        async with httpx.AsyncClient(timeout=120, headers=llm_headers(key)) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=120, headers=llm_headers(key)) as c:
             r = await c.post(f"{base}/v1/chat/completions", json=body_)
     except httpx.HTTPError:
         return {"ok": False, "error": "Keine Antwort vom Server."}
@@ -1358,8 +1555,9 @@ def ollama_base(cfg: dict | None = None) -> str:
 
 
 @app.get("/api/status")
+@offload("read")
 async def status():
-    cfg = to_plain(load_config_rt())
+    cfg = await config_plain()
     model = cfg.get("model", {}) or {}
     ollama, typ = ollama_base(cfg), llm_type()
     async def nothing():
@@ -1398,8 +1596,9 @@ async def status():
 
 # ------------------------------------------------------------------ Modell & Fallback
 @app.get("/api/models")
+@offload("read")
 async def models():
-    cfg = to_plain(load_config_rt())
+    cfg = await config_plain()
     model = cfg.get("model", {}) or {}
     ollama, typ = ollama_base(cfg), llm_type()
     if typ == "openai":
@@ -1421,6 +1620,7 @@ async def models():
 
 
 @app.post("/api/models/save")
+@offload("write")
 async def models_save(request: Request):
     d = await body(request)
     ch = {}
@@ -1502,6 +1702,7 @@ async def models_save(request: Request):
 
 
 @app.post("/api/llm/test")
+@offload("slow")
 async def llm_test(request: Request):
     """Vertrag §1.4: {type, url, api_key} -> {ok, base, server, version, models, ctx, warn, error}. Aendert nichts.
     Leerer api_key = gespeicherten Key nehmen (nie zurueckgeben)."""
@@ -1517,6 +1718,7 @@ async def llm_test(request: Request):
 
 
 @app.post("/api/llm/tools")
+@offload("slow")
 async def llm_tools(request: Request):
     d = await body(request)
     typ = str(d.get("type") or "ollama")
@@ -1529,6 +1731,7 @@ async def llm_tools(request: Request):
 
 
 @app.post("/api/ollama/test")
+@offload("slow")
 async def ollama_test(request: Request):
     """Kompatibilitaet: Ollama-Test im alten Format (Docker-Einrichtung)."""
     d = await body(request)
@@ -1569,6 +1772,7 @@ def explain_check(out: str, mode: str) -> tuple[str, list[str]]:
 
 
 @app.post("/api/models/check")
+@offload("slow")
 async def models_check(request: Request):
     d = await body(request)
     live = bool(d.get("live"))
@@ -1584,16 +1788,17 @@ async def models_check(request: Request):
 
 
 @app.post("/api/models/unload")
+@offload("slow")
 async def models_unload(request: Request):
     d = await body(request)
     name = str(d.get("name", ""))
-    cfg = to_plain(load_config_rt())
+    cfg = await config_plain()
     ollama = ollama_base(cfg)
     if not ollama:
         raise HTTPException(400, "Keine Ollama-Adresse eingestellt.")
     if llm_type() != "ollama":
         raise HTTPException(400, "Entladen gibt es nur bei Ollama.")
-    async with httpx.AsyncClient(timeout=10) as c:
+    async with httpx.AsyncClient(trust_env=False, timeout=10) as c:
         r = await c.post(f"{ollama}/api/generate", json={"model": name, "keep_alive": 0})
     audit(who(request), f"Modell entladen: {name}")
     return {"ok": r.status_code < 400}
@@ -1608,9 +1813,16 @@ import providers as prov  # noqa: E402
 ROUTING_FILE = DATA / "routing.json"
 
 
+def prov_confirmed() -> dict | None:
+    """Haken für die Docker-Hülle (Review 3b X2): bestätigte Zieladressen des LLM-Proxys. None: nicht lesbar, dann
+    gilt jedes Ziel als Cloud. Ohne Docker gibt es keinen LLM-Proxy und keine Bestätigungen."""
+    return {}
+
+
 def prov_targets(cfg: dict | None = None) -> dict:
     cfg = cfg if cfg is not None else to_plain(load_config_rt())
-    return prov.targets(cfg.get("providers") or {}, LOCAL_PROVIDER)
+    confirmed = prov_confirmed()
+    return prov.targets(cfg.get("providers"), LOCAL_PROVIDER, confirmed, unsure=confirmed is None)
 
 
 def prov_key_env(tid: str, tg: dict) -> str | None:
@@ -1648,8 +1860,9 @@ def env_change_preview(name: str, value: str, remove: bool, desc: str) -> dict:
 
 
 @app.get("/api/providers")
+@offload("read")
 async def providers_get():
-    cfg = to_plain(load_config_rt())
+    cfg = await config_plain()
     tg = prov_targets(cfg)
     rt = prov_routing(tg)
     catalog = [{"id": pid, "label": c["label"], "hermes": c["hermes"], "access": c["access"], "native": c["native"],
@@ -1665,10 +1878,11 @@ async def providers_get():
 
 
 @app.post("/api/providers/key")
+@offload("write")
 async def providers_key(request: Request):
     d = await body(request)
     tid = str(d.get("provider", ""))
-    tg = prov_targets()
+    tg = prov_targets(await config_plain())
     name = prov_key_env(tid, tg)
     if not name:
         raise HTTPException(400, "Für dieses Ziel gibt es kein Schlüsselfeld.")
@@ -1684,10 +1898,11 @@ async def providers_key(request: Request):
 
 
 @app.post("/api/providers/models")
+@offload("slow")
 async def providers_models(request: Request):
     d = await body(request)
     tid = str(d.get("target", ""))
-    cfg = to_plain(load_config_rt())
+    cfg = await config_plain()
     tg = prov_targets(cfg)
     if tid not in tg:
         raise HTTPException(404, "Ziel unbekannt.")
@@ -1705,6 +1920,7 @@ async def providers_models(request: Request):
 
 
 @app.post("/api/providers/endpoint")
+@offload("write")
 async def providers_endpoint(request: Request):
     """Eigenen OpenAI-kompatiblen Endpunkt eintragen, ändern oder austragen (config.yaml, Vorschau)."""
     d = await body(request)
@@ -1712,7 +1928,7 @@ async def providers_endpoint(request: Request):
         name = prov.check_endpoint_name(d.get("name"))
     except prov.ProviderError as exc:
         raise HTTPException(400, str(exc)) from None
-    cfg = to_plain(load_config_rt())
+    cfg = await config_plain()
     existing = (cfg.get("providers") or {})
     if name == LOCAL_PROVIDER:
         raise HTTPException(400, "Das lokale Gehirn wird unter „Modell & Fallback“ eingestellt.")
@@ -1739,11 +1955,12 @@ async def providers_endpoint(request: Request):
 
 
 @app.post("/api/providers/routing")
+@offload("write")
 async def providers_routing(request: Request):
     """Routing-Regeln speichern; für den in Hermes wirksamen Teil eine Vorschau von config.yaml. Cloud-Ziele nur
     mit confirm_cloud: true (nie automatisch)."""
     d = await body(request)
-    cfg = to_plain(load_config_rt())
+    cfg = await config_plain()
     tg = prov_targets(cfg)
     try:
         rt = prov.check_routing({"roles": d.get("roles") or {}, "fallback": d.get("fallback") or []}, tg)
@@ -1811,7 +2028,7 @@ def brain_state() -> dict:
     """Ist-Zustand. Remote- und Fallback-Modell werden getrennt gefuehrt (data/brain.json merkt das jeweils
     nicht aktive), damit z. B. Remote = Sonnet und Fallback = Haiku unabhaengig waehlbar sind."""
     text = read_text(FILES["config"][0])
-    cfg = to_plain(yaml_rt.load(text) or {})
+    cfg = to_plain(load_yaml(text) or {})
     model = cfg.get("model") or {}
     fb = fb_block_model(text)
     remote = str(model.get("provider", "")).startswith("anthropic")
@@ -1843,14 +2060,14 @@ def build_brain_change(mode: str, remote_model: str | None, fallback_model: str 
     if mode != "local" and not env_value("ANTHROPIC_API_KEY"):
         raise HTTPException(400, "Für Claude fehlt der ANTHROPIC_API_KEY (in der Verwaltung unter Schlüssel eintragen).")
     text = read_text(FILES["config"][0])
-    cur = to_plain(yaml_rt.load(text) or {}).get("model") or {}
+    cur = to_plain(load_yaml(text) or {}).get("model") or {}
     saved = load_brain_saved()
     if not str(cur.get("provider", "")).startswith("anthropic"):  # lokale Einstellung merken
         saved["local"] = {**(saved.get("local") or {}), **{k: cur.get(k) for k in ("provider", "base_url", "default")}}
     saved["remote_model"], saved["fallback_model"] = remote_model, fallback_model
     local = {**LOCAL_DEFAULT, **{k: v for k, v in (saved.get("local") or {}).items() if v}}
     text = fb_block_set(text, fallback_model if mode == "auto" else None)
-    data = yaml_rt.load(text)
+    data = load_yaml(text)
     if mode == "remote":
         cfg_set(data, "model.provider", "anthropic")
         cfg_set(data, "model.default", remote_model)
@@ -1885,7 +2102,7 @@ async def unload_local_model() -> bool:
     if not ollama or not local["default"] or llm_type() != "ollama":
         return False  # Vertrag §1.6: bei openai nichts entladen
     try:
-        async with httpx.AsyncClient(timeout=5) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=5) as c:
             r = await c.post(f"{ollama}/api/generate", json={"model": local["default"], "keep_alive": 0})
         return r.status_code < 400
     except httpx.HTTPError:
@@ -1904,11 +2121,13 @@ def write_ui_fields(fields: dict, reason: str) -> None:
 
 
 @app.get("/api/brain")
+@offload("read")
 async def brain_get():
     return brain_state()
 
 
 @app.post("/api/brain/save")
+@offload("write")
 async def brain_save(request: Request):
     d = await body(request)
     ch = build_brain_change(d.get("mode"), d.get("remote_model") or (d.get("claude") if d.get("mode") == "remote" else None),
@@ -1951,6 +2170,7 @@ BRAIN_LOCK = asyncio.Lock()
 
 
 @app.get("/internal/brain")
+@offload("read")
 async def internal_brain_get():
     st = brain_state()
     st["anthropic_key"] = bool(env_value("ANTHROPIC_API_KEY"))
@@ -1958,6 +2178,7 @@ async def internal_brain_get():
 
 
 @app.post("/internal/brain")
+@offload("write", timeout=120)
 async def internal_brain_set(request: Request):
     """Nur Gehirn-Modus und Claude-Modell. Gleiche Logik wie im Admin-UI, aber ohne Vorschau (der Nutzer hat am
     Smartphone bestaetigt): Sicherung, atomar schreiben, `hermes config check`, bei Fehler automatisch zurueck."""
@@ -1977,7 +2198,8 @@ async def internal_brain_set(request: Request):
         atomic_write(path, ch["text"])
         code, out = await run_hermes("config", "check", timeout=60)
         if code != 0:
-            atomic_write(path, old)
+            with rollback_time():
+                atomic_write(path, old)
             audit(f"internal:{src}", f"Gehirn-Wechsel zurückgenommen (config check fehlgeschlagen): {ch['desc']}")
             raise HTTPException(500, "Umschalten fehlgeschlagen, alte Einstellung wiederhergestellt.")
         save_brain_saved(ch["saved"])
@@ -1991,6 +2213,7 @@ async def internal_brain_set(request: Request):
 
 
 @app.post("/api/brain/projekt")
+@offload("write")
 async def brain_projekt(request: Request):
     d = await body(request)
     model = d.get("model")
@@ -2015,6 +2238,7 @@ def read_ui_settings() -> dict:
 
 
 @app.get("/api/persona")
+@offload("read")
 async def persona_get():
     ui = read_ui_settings()
     return {"soul": read_text(FILES["soul"][0]), "ui_persona": ui.get("persona"),
@@ -2024,6 +2248,7 @@ async def persona_get():
 
 
 @app.post("/api/persona/save")
+@offload("write")
 async def persona_save(request: Request):
     d = await body(request)
     if "soul" in d:
@@ -2066,8 +2291,9 @@ MEM_SEP = "\n§\n"
 
 
 @app.get("/api/memory")
+@offload("read")
 async def memory_get():
-    cfg = to_plain(load_config_rt()).get("memory") or {}
+    cfg = (await config_plain()).get("memory") or {}
 
     def entries(key):
         t = read_text(FILES[key][0]).strip()
@@ -2079,6 +2305,7 @@ async def memory_get():
 
 
 @app.post("/api/memory/save")
+@offload("write")
 async def memory_save(request: Request):
     d = await body(request)
     key = d.get("which")
@@ -2091,12 +2318,14 @@ async def memory_save(request: Request):
 
 
 @app.get("/api/ui-settings")
+@offload("read")
 async def ui_settings_get():
     voices = sorted(p.stem for p in (HERMES_HOME / "cache/piper-voices").glob("*.onnx"))
     return {"settings": read_ui_settings(), "exists": UI_SETTINGS.exists(), "voices": voices, "wake_phrase": WAKE_PHRASE}
 
 
 @app.post("/api/ui-settings/save")
+@offload("write")
 async def ui_settings_save(request: Request):
     d = await body(request)
     ui = read_ui_settings()
@@ -2171,6 +2400,7 @@ async def internal_ui_get():
 
 
 @app.post("/internal/ui")
+@offload("write")
 async def internal_ui_set(request: Request):
     d = await body(request)
     src = re.sub(r"[^a-z0-9\-]", "", str(d.get("source") or "handy"))[:20] or "handy"
@@ -2194,6 +2424,7 @@ async def internal_ui_set(request: Request):
 
 
 @app.post("/api/tts-test")
+@offload("slow")
 async def tts_test(request: Request):
     d = await body(request)
     text = str(d.get("text", "Guten Tag. Alle Systeme sind bereit."))[:300]
@@ -2213,7 +2444,7 @@ async def tts_test(request: Request):
             raise HTTPException(400, "Sprechtempo zwischen 0,6 und 1,6.")
         payload["length_scale"] = ls
     try:
-        async with httpx.AsyncClient(timeout=20, verify=ui_ssl_ctx()) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=20, verify=ui_ssl_ctx()) as c:
             r = await c.post(f"{UI_URL}/api/tts", json=payload)
         if r.status_code >= 400:
             raise HTTPException(502, "Sprachausgabe nicht erreichbar.")
@@ -2224,13 +2455,14 @@ async def tts_test(request: Request):
 
 # ------------------------------------------------------------------ Skills
 def parse_frontmatter(text: str) -> dict:
-    m = re.match(r"^---\s*\n(.*?)\n---\s*(\n|$)", text, re.S)
+    """Kopf einer SKILL.md. Die Datei gehört hermes: zu groß, zu tief oder mit vervielfachten Aliasen heißt leer."""
+    m = re.match(r"^---\s*\n(.*?)\n---\s*(\n|$)", text[:FRONTMATTER_MAX], re.S)
     if not m:
         return {}
     try:
         d = YAML(typ="safe").load(m.group(1))
-        return d if isinstance(d, dict) else {}
-    except YAMLError:
+        return to_plain(d, [2000]) if isinstance(d, dict) else {}
+    except (YAMLError, HTTPException, RecursionError, ValueError):
         return {}
 
 
@@ -2260,16 +2492,32 @@ def skill_access_ok(name: str) -> bool | None:
     return all(vals.get(k, "").strip("'\"") for k in keys)
 
 
+SKILLS_MAX = 500            # wie viele Skills es gibt, bestimmt hermes (Review 3d Z9)
+SKILL_FILE_MAX = 1 << 20
+FRONTMATTER_MAX = 64 << 10
+
+
 def scan_skills() -> list[dict]:
+    return scan_skills_max()[0]
+
+
+def scan_skills_max() -> tuple[list[dict], bool]:
+    """(Skills, gekürzt?): höchstens SKILLS_MAX, in der Reihenfolge der Pfade."""
     root = HERMES_HOME / "skills"
     cfg_text = read_text(FILES["config"][0])
-    disabled = set((to_plain(yaml_rt.load(cfg_text) or {}).get("skills") or {}).get("disabled") or [])
+    disabled = set((to_plain(load_yaml(cfg_text) or {}).get("skills") or {}).get("disabled") or [])
     out = []
     for f in sorted(root.glob("**/SKILL.md")):
         rel = f.parent.relative_to(root)
         if any(p.startswith(".") for p in rel.parts):
             continue
-        fm = parse_frontmatter(read_text(f))
+        if len(out) >= SKILLS_MAX:
+            return out, True
+        try:
+            size = f.stat().st_size
+        except FileNotFoundError:                  # inzwischen gelöscht
+            continue
+        fm = parse_frontmatter(read_text(f)) if size <= SKILL_FILE_MAX else {}
         name = str(fm.get("name") or f.parent.name)
         cat = rel.parts[0] if len(rel.parts) > 1 else ""
         meta = (fm.get("metadata") or {}).get("hermes") or {} if isinstance(fm.get("metadata"), dict) else {}
@@ -2277,22 +2525,24 @@ def scan_skills() -> list[dict]:
                     "author": fm.get("author"), "version": fm.get("version"),
                     "tags": meta.get("tags") or [], "enabled": name not in disabled and f.parent.name not in disabled,
                     "own": (f.parent / ".nuorb-admin").exists(),
-                    "editable": len(rel.parts) == 2, "size": f.stat().st_size,
+                    "editable": len(rel.parts) == 2, "size": size,
                     "mcp": SKILL_MCP.get(name), "mcp_enabled": skill_mcp_state(cfg_text, SKILL_MCP[name]) if name in SKILL_MCP else None,
                     "mcp_present": [n for n in SKILL_MCP.get(name, []) if mcp_enabled_in(cfg_text, n) is not None],
                     "probe": SKILL_PROBE[name][1] if name in SKILL_PROBE else None,
                     "access": skill_access_ok(name)})
-    return out
+    return out, False
 
 
 @app.get("/api/skills")
+@offload("read")
 async def skills_list():
-    items = scan_skills()
+    items, truncated = scan_skills_max()
     cats = sorted({s["category"] for s in items if s["category"]})
-    return {"items": items, "categories": cats}
+    return {"items": items, "categories": cats, "truncated": truncated}
 
 
 @app.get("/api/skills/content")
+@offload("read")
 async def skill_content(dir: str):
     root = HERMES_HOME / "skills"
     p = (root / dir / "SKILL.md").resolve()
@@ -2302,6 +2552,7 @@ async def skill_content(dir: str):
 
 
 @app.post("/api/skills/toggle")
+@offload("write")
 async def skills_toggle(request: Request):
     d = await body(request)
     name = str(d.get("name", ""))
@@ -2326,6 +2577,7 @@ async def skills_toggle(request: Request):
 
 
 @app.post("/api/skills/probe")
+@offload("slow")
 async def skills_probe(request: Request):
     """Nur lesender Funktionstest eines Skills mit Werkzeug (z. B. Wetterstation: aktueller Satz + Rohwerte)."""
     d = await body(request)
@@ -2359,6 +2611,7 @@ def slug(s: str) -> str:
 
 
 @app.post("/api/skills/save")
+@offload("write")
 async def skills_save(request: Request):
     """Neuen Skill anlegen oder bestehenden SKILL.md-Text ersetzen."""
     d = await body(request)
@@ -2390,6 +2643,7 @@ async def skills_save(request: Request):
 
 
 @app.post("/api/skills/delete")
+@offload("write")
 async def skills_delete(request: Request):
     d = await body(request)
     parts = str(d.get("dir", "")).split("/")
@@ -2407,13 +2661,15 @@ async def skills_delete(request: Request):
 
 # ------------------------------------------------------------------ Bestätigungsregeln
 @app.get("/api/approvals")
+@offload("read")
 async def approvals_get():
-    a = to_plain(load_config_rt()).get("approvals") or {}
+    a = (await config_plain()).get("approvals") or {}
     return {"mode": a.get("mode", "smart"), "timeout": a.get("timeout", 300), "cron_mode": a.get("cron_mode", "deny"),
             "unattended_mode": a.get("unattended_mode", "deny"), "deny": a.get("deny") or []}
 
 
 @app.post("/api/approvals/save")
+@offload("write")
 async def approvals_save(request: Request):
     d = await body(request)
     ch = {}
@@ -2527,10 +2783,11 @@ def sh_insert(text: str, block: str) -> str:
 
 
 @app.get("/api/smarthome")
+@offload("read")
 async def smarthome_get():
     text = read_text(FILES["config"][0])
     v, on = sh_read()
-    cfg = to_plain(yaml_rt.load(text) or {})
+    cfg = to_plain(load_yaml(text) or {})
     ts = ((cfg.get("tools") or {}).get("tool_search") or {}).get("enabled")
     return {"installed": sh_script() is not None, "block": bool(SH_BLOCK.search(text)),
             "servers": {n: mcp_enabled_in(text, n) for n in SH_SERVERS}, "enabled": skill_mcp_state(text, SH_SERVERS),
@@ -2543,6 +2800,7 @@ async def smarthome_get():
 
 
 @app.post("/api/smarthome/access")
+@offload("write")
 async def smarthome_access(request: Request):
     d = await body(request)
     old, on = sh_read()
@@ -2579,6 +2837,7 @@ async def smarthome_access(request: Request):
 
 
 @app.post("/api/smarthome/test")
+@offload("slow")
 async def smarthome_test(request: Request):
     ok, text = await sh_probe()
     audit(who(request), f"Smart Home: Verbindungstest {'ok' if ok else 'fehlgeschlagen'}")
@@ -2586,6 +2845,7 @@ async def smarthome_test(request: Request):
 
 
 @app.post("/api/smarthome/toggle")
+@offload("write")
 async def smarthome_toggle(request: Request):
     d = await body(request)
     enable = bool(d.get("enabled"))
@@ -2608,8 +2868,9 @@ async def smarthome_toggle(request: Request):
 
 
 @app.get("/api/mcp")
+@offload("read")
 async def mcp_get():
-    servers = to_plain(load_config_rt()).get("mcp_servers") or {}
+    servers = (await config_plain()).get("mcp_servers") or {}
     out = []
     for name, s in servers.items():
         s = s or {}
@@ -2695,11 +2956,12 @@ def mcp_marked_by(lines: list[str], s: int) -> str | None:
 
 
 def mcp_enabled_in(text: str, name: str) -> bool | None:
-    entry = (to_plain(yaml_rt.load(text) or {}).get("mcp_servers") or {}).get(name)
+    entry = (to_plain(load_yaml(text) or {}).get("mcp_servers") or {}).get(name)
     return None if entry is None else entry.get("enabled", True) is not False
 
 
 @app.post("/api/mcp/save")
+@offload("write")
 async def mcp_save(request: Request):
     d = await body(request)
     name = str(d.get("name", "")).strip()
@@ -2719,7 +2981,7 @@ async def mcp_save(request: Request):
     if action == "toggle":
         return make_preview("config", mcp_set_enabled(text, name, bool(d.get("enabled"))), f"MCP-Server {name} {'aktivieren' if d.get('enabled') else 'deaktivieren'}",
                             "Hermes übernimmt das innerhalb ~1 Minute.")
-    if name in (to_plain(load_config_rt()).get("mcp_servers") or {}):
+    if name in ((await config_plain()).get("mcp_servers") or {}):
         raise HTTPException(409, f"Es gibt schon einen MCP-Server namens {name}.")
     entry = {}
     if d.get("url"):
@@ -2746,6 +3008,7 @@ async def mcp_save(request: Request):
 
 # ------------------------------------------------------------------ Schlüssel (.env)
 @app.get("/api/env")
+@offload("read")
 async def env_get():
     out = []
     for n, v, _ in read_env():
@@ -2757,6 +3020,7 @@ async def env_get():
 
 
 @app.post("/api/env/save")
+@offload("write")
 async def env_save(request: Request):
     d = await body(request)
     name = str(d.get("name", "")).strip().upper()
@@ -2795,7 +3059,7 @@ def hermes_auth() -> dict:
 
 async def hermes_api(method: str, path: str, js: dict | None = None):
     try:
-        async with httpx.AsyncClient(timeout=15) as c:
+        async with httpx.AsyncClient(trust_env=False, timeout=15) as c:
             r = await c.request(method, f"{HERMES_URL}{path}", json=js, headers=hermes_auth())
     except httpx.HTTPError:
         raise HTTPException(502, "Hermes ist nicht erreichbar.")
@@ -2812,11 +3076,13 @@ async def hermes_api(method: str, path: str, js: dict | None = None):
 
 
 @app.get("/api/jobs")
+@offload("read")
 async def jobs_list():
     return await hermes_api("GET", "/api/jobs")
 
 
 @app.post("/api/jobs")
+@offload("slow")
 async def jobs_create(request: Request):
     d = await body(request)
     js = {k: d[k] for k in ("name", "prompt", "schedule", "skills", "deliver") if d.get(k)}
@@ -2827,6 +3093,7 @@ async def jobs_create(request: Request):
 
 
 @app.post("/api/jobs/{job_id}/{action}")
+@offload("slow")
 async def jobs_action(job_id: str, action: str, request: Request):
     if not re.fullmatch(r"[A-Za-z0-9_\-]{1,80}", job_id) or action not in ("pause", "resume", "run", "delete", "update"):
         raise HTTPException(400, "Ungültig.")
@@ -2842,6 +3109,7 @@ async def jobs_action(job_id: str, action: str, request: Request):
 
 # ------------------------------------------------------------------ Sitzungen (Verlauf, nur lesend)
 @app.get("/api/sessions")
+@offload("read")
 async def sessions_list():
     try:
         return await hermes_api("GET", "/api/sessions?limit=40")
@@ -2876,6 +3144,7 @@ async def service_restart(name: str, request: Request):
 
 
 @app.get("/api/services")
+@offload("read")
 async def services():
     return {"units": await asyncio.gather(*(unit_state(n) for n in UNITS)), "ctl": CTL_DIR.is_dir(),
             "last": ctl_result()}
@@ -2908,6 +3177,7 @@ def tail(path: Path, lines: int) -> list[str]:
 
 
 @app.get("/api/logs")
+@offload("read")
 async def logs(source: str = "agent", lines: int = 300, level: str = "", q: str = ""):
     if source not in LOG_SOURCES:
         raise HTTPException(404, "Unbekannte Quelle.")
@@ -3036,6 +3306,7 @@ async def phone_action(action: str, request: Request):
 
 # ------------------------------------------------------------------ Prüfungen, Export
 @app.post("/api/doctor")
+@offload("slow")
 async def doctor(request: Request):
     d = await body(request)
     which = d.get("which", "config")
@@ -3048,6 +3319,7 @@ async def doctor(request: Request):
 
 
 @app.get("/api/export")
+@offload("slow")
 async def export(request: Request):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:

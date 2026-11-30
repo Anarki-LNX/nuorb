@@ -87,6 +87,16 @@ class Vorlage(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not readable"):
             co.read_token(str(T / "gibt-es-nicht"))
 
+    def test_rundengrenze_je_lauf(self):
+        """Security-Review Bündel B7: Ohne agent.max_turns hat ein Lauf bei Hermes keine Rundengrenze."""
+        self.assertEqual(co.render_config()["agent"].get("max_turns"), 200)
+        alt = co.render_config()
+        alt["agent"].pop("max_turns", None)      # Profil eines früheren Stands: wird beim Start neu geschrieben
+        self.assertEqual(co.config_problems(co.render_config(alt)), [])
+        self.schlecht(lambda c: c["agent"].pop("max_turns", None), "agent.max_turns")
+        for wert in (201, 0, -1, None, True, 200.0, "200", "unlimited", [200]):
+            self.schlecht(lambda c, wert=wert: c["agent"].update(max_turns=wert), "agent.max_turns")
+
     def schlecht(self, change, text):
         cfg = copy.deepcopy(co.render_config())
         change(cfg)

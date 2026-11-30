@@ -22,6 +22,7 @@ import datetime as dt
 import json
 import os
 import re
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -121,11 +122,23 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+# Feste CA-Datei aus dem Paket ca-certificates (im Grundimage von Hermes, Debian), nie aus der Umgebung (SSL_CERT_FILE)
+CA_FILE = "/etc/ssl/certs/ca-certificates.crt"
+
+
+def _key_opener() -> urllib.request.OpenerDirector:
+    """Für Abrufe mit Schlüssel (Review 3c Y8): kein Proxy aus der Umgebung, keine Weiterleitung, nur die feste CA-Datei.
+    Nicht create_default_context(), das liest SSL_CERT_FILE und SSLKEYLOGFILE. Fehlt die Datei: OSError, nichts senden.
+    Abrufe ohne Schlüssel (_OPENER) dürfen weiter einen Proxy nutzen, sonst gäbe es hinter einem Proxy kein Wetter."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cafile=CA_FILE)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx), _NoRedirect)
 
 
 def _http_get(url: str, headers: dict[str, str]) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json", **headers})
-    with _OPENER.open(req, timeout=TIMEOUT) as r:  # noqa: S310 (feste https-Adressen oder Mock)
+    opener = _key_opener() if "apikey" in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query) else _OPENER
+    with opener.open(req, timeout=TIMEOUT) as r:  # noqa: S310 (feste https-Adressen oder Mock)
         return json.loads(r.read().decode("utf-8"))
 
 

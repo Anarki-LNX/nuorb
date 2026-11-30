@@ -5,7 +5,7 @@
  "unveraendert": ["tests/", "lager/konstanten.py"],
  "muss_aendern": ["lager/preise.py", "lager/warenkorb.py"],
  "darf_aendern": ["lager/"],
- "pruefbefehle": [],
+ "statisch": [["brutto an seinem Platz, genau einmal", "funktionen", "lager/preise.py", ["brutto"]], ["Warenkorb nutzt brutto und positionspreis", "ruft", "lager/warenkorb.py", {"positionspreis": ["brutto"], "summe": ["positionspreis"]}]],
  "mock": [
   ["terminal", {"command": "cd {repo} && {venv}/bin/python -m pytest -q -p no:cacheprovider 2>&1 | tail -20"}],
   ["patch", {"mode": "replace", "path": "{repo}/lager/preise.py", "old_string": "netto * MWST_SATZ", "new_string": "netto * (1 + MWST_SATZ)"}],

@@ -33,6 +33,7 @@ import ipaddress
 import json
 import re
 import time
+import unicodedata
 import urllib.parse
 from typing import Any
 
@@ -218,10 +219,23 @@ def endpoint_entry(name: str, label: str, url: str, with_key: bool) -> dict:
 
 
 # ------------------------------------------------------------------ Ziele (Anbieter + Endpunkte)
+def clean_label(value, fallback: str) -> str:
+    """Anzeigename aus config.yaml (gehört hermes, Review 3b X4): höchstens 60 Zeichen in einer Zeile, ohne Steuer-,
+    Format- und Bidi-Zeichen. Kein Text oder nichts übrig: fallback."""
+    if not isinstance(value, str):
+        return fallback
+    t = "".join(" " if c.isspace() else c for c in value[:1000])
+    t = "".join(c for c in t if not unicodedata.category(c).startswith("C"))
+    return " ".join(t.split())[:60] or fallback
+
+
 def _entry_cloud(tid: str, e: dict, confirmed: dict) -> tuple[str, bool]:
     """(Adresse, Cloud?) eines Eintrags aus config.yaml. Fehlende oder unklare Adresse heißt Cloud. Hat der Admin
-    genau diese Adresse im LLM-Proxy bestätigt, gilt die dabei geprüfte Einstufung."""
-    urls = [str(e[k]) for k in ("api", "base_url") if e.get(k)]
+    genau diese Adresse im LLM-Proxy bestätigt, gilt die dabei geprüfte Einstufung. Nur begrenzte Zeichenketten
+    (Review 3b X5: str() auf verschachtelte YAML-Aliase wächst unbegrenzt), sonst fehlt die Adresse."""
+    urls = [e[k] for k in ("api", "base_url") if e.get(k)]
+    if not all(isinstance(x, str) and len(x) <= 2048 for x in urls):
+        return "", True
     url = urls[0] if urls else ""
     c = confirmed.get(tid)
     if c and urls and all(x.strip().rstrip("/") == c["url"] for x in urls):
@@ -229,27 +243,34 @@ def _entry_cloud(tid: str, e: dict, confirmed: dict) -> tuple[str, bool]:
     return url, not (urls and all(is_local_url(x) for x in urls))
 
 
-def targets(providers_cfg: dict, local_provider: str, confirmed: dict | None = None) -> dict[str, dict]:
+def targets(providers_cfg, local_provider: str, confirmed: dict | None = None, *,
+            unsure: bool = False) -> dict[str, dict]:
     """Alle wählbaren Ziele: Katalog, lokales Gehirn, eigene Endpunkte aus config.yaml providers. Auch das lokale
     Gehirn wird nach seiner Adresse eingestuft (Review W1), denn config.yaml gehört hermes. confirmed: bestätigte
-    Zieladressen des LLM-Proxys ({id: {url, cloud, …}})."""
+    Zieladressen des LLM-Proxys ({id: {url, cloud, …}}). Panel und Proxy übergeben dieselben (Review 3b X2). unsure:
+    Sie waren nicht lesbar, dann gilt jedes Ziel als Cloud."""
     out: dict[str, dict] = {}
     confirmed = confirmed or {}
+    providers_cfg = providers_cfg if isinstance(providers_cfg, dict) else {}
     for pid, c in CATALOG.items():
-        out[pid] = {"id": pid, "label": c["label"], "hermes": c["hermes"], "cloud": True, "kind": "catalog"}
-    e = (providers_cfg or {}).get(local_provider)
+        out[pid] = {"id": pid, "label": c["label"], "hermes": c["hermes"], "cloud": True, "kind": "catalog",
+                    "url": c["base_url"], "key_env": c["key_env"]}
+    e = providers_cfg.get(local_provider)
     url, cloud = _entry_cloud("local", e if isinstance(e, dict) else {}, confirmed)
     out["local"] = {"id": "local", "label": "Lokales Gehirn", "hermes": f"custom:{local_provider}", "cloud": cloud,
                     "kind": "local", "url": url}
-    for name, e in (providers_cfg or {}).items():
+    for name, e in providers_cfg.items():
         if name == local_provider or name in RESERVED or not isinstance(e, dict) or not _EP_RE.fullmatch(str(name)):
             continue
         url, cloud = _entry_cloud(f"ep:{name}", e, confirmed)
-        out[f"ep:{name}"] = {"id": f"ep:{name}", "label": str(e.get("name") or name), "hermes": f"custom:{name}",
+        out[f"ep:{name}"] = {"id": f"ep:{name}", "label": clean_label(e.get("name"), name), "hermes": f"custom:{name}",
                              "cloud": cloud, "kind": "endpoint", "url": url,
                              # P1: Schlüsselname nur aus dem Eintragsnamen, nie aus dem Eintrag; steht dort ein
                              # anderer (nicht gebundener) Name, gibt es keinen Schlüssel
                              "key_env": endpoint_key_env(name) if e.get("key_env") == endpoint_key_env(name) else None}
+    if unsure:
+        for t in out.values():
+            t["cloud"] = True
     return out
 
 
@@ -337,9 +358,10 @@ async def list_models(target: dict, key: str, *, refresh: bool = False, transpor
         return {**hit[1], "cached": True}
     shown = url.split("?", 1)[0]
     try:
-        # W4: Adressen aus config.yaml nie über einen Proxy aus der Umgebung (HTTP_PROXY, ALL_PROXY)
+        # W4/X1: nie über einen Proxy oder eine CA aus der Umgebung (HTTP_PROXY, SSL_CERT_FILE), wie im LLM-Proxy. Auch
+        # bei festen Anbietern, denn hier geht ihr Schlüssel mit.
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport,
-                                     trust_env=tid in CATALOG) as c:
+                                     trust_env=False) as c:
             r = await c.get(url, headers=headers)
     except httpx.TimeoutException:
         return {"ok": False, "models": [], "error": f"Zeitüberschreitung nach {timeout:g} s ({shown})", "cached": False}

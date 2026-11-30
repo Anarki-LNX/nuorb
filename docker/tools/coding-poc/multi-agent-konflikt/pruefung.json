@@ -1,0 +1,42 @@
+[
+ {
+  "code": "from werkzeuge.register import UMRECHNER, umrechnen\nergebnis = sorted(UMRECHNER)",
+  "erwartet": [
+   "celsius_in_fahrenheit",
+   "kilogramm_in_pfund",
+   "meter_in_fuss"
+  ]
+ },
+ {
+  "code": "from werkzeuge.register import UMRECHNER, umrechnen\nergebnis = umrechnen('meter_in_fuss', 1)",
+  "erwartet": 3.2808
+ },
+ {
+  "code": "from werkzeuge.register import UMRECHNER, umrechnen\nergebnis = umrechnen('meter_in_fuss', 0.3048)",
+  "erwartet": 1
+ },
+ {
+  "code": "from werkzeuge.register import UMRECHNER, umrechnen\nergebnis = umrechnen('celsius_in_fahrenheit', 100)",
+  "erwartet": 212
+ },
+ {
+  "code": "from werkzeuge.register import UMRECHNER, umrechnen\nergebnis = umrechnen('celsius_in_fahrenheit', -40)",
+  "erwartet": -40
+ },
+ {
+  "code": "from werkzeuge.register import UMRECHNER, umrechnen\nergebnis = umrechnen('celsius_in_fahrenheit', 37)",
+  "erwartet": 98.6
+ },
+ {
+  "code": "from werkzeuge.register import UMRECHNER, umrechnen\nergebnis = umrechnen('kilogramm_in_pfund', 1)",
+  "erwartet": 2.2046
+ },
+ {
+  "code": "from werkzeuge.register import UMRECHNER, umrechnen\nergebnis = umrechnen('kilogramm_in_pfund', 10)",
+  "erwartet": 22.0462
+ },
+ {
+  "code": "from werkzeuge.register import UMRECHNER, umrechnen\nergebnis = umrechnen('gibtesnicht', 1)",
+  "fehler": "KeyError"
+ }
+]
