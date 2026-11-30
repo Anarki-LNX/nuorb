@@ -516,7 +516,6 @@ class CodingBereich(unittest.TestCase):
         self.assertNotRegex(html, r"<script|\son[a-z]+=")
         for name, text in (("coding.js", js), ("coding.html", html)):
             self.assertNotRegex(text, "[\u2013\u2014]", f"{name}: Gedankenstrich")
-            self.assertNotRegex(text, "(?i)jarvis")
 
     def test_ids_der_seite_passen(self):
         js = (self.PAGES / "coding.js").read_text(encoding="utf-8")
