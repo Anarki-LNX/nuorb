@@ -14,6 +14,7 @@ from unittest import mock
 from _lade import DOCKER
 
 spec = importlib.util.spec_from_file_location("voice_bench", DOCKER / "tools/voice-bench.py")
+assert spec is not None and spec.loader is not None
 vb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vb)
 
