@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import importlib.util
 import os
+import shutil
 import stat
+import subprocess
 import unittest
 
 from _lade import APP, DOCKER, lade, temp_ordner
@@ -19,6 +21,10 @@ HAVE_YAML = importlib.util.find_spec("yaml") is not None
 
 def fake_keygen(tfd):
     return b"-----BEGIN OPENSSH PRIVATE KEY-----\nTEST\n-----END OPENSSH PRIVATE KEY-----\n", b"ssh-ed25519 AAAATEST nuorb\n"
+
+
+def fake_derive(priv):
+    return b"ssh-ed25519 AAAATEST nuorb\n"
 
 
 class Vorlage(unittest.TestCase):
@@ -126,8 +132,112 @@ class Aufbau(unittest.TestCase):
         self.root.mkdir()
         os.chmod(self.root, 0o755)
 
-    def lauf(self, keygen=fake_keygen):
-        return co.prepare(IDS, str(self.root), keygen=keygen)
+    def lauf(self, keygen=fake_keygen, derive=fake_derive):
+        self.pub = T / f"p-{self._testMethodName}"
+        self.pub.mkdir(exist_ok=True)
+        return co.prepare(IDS, str(self.root), keygen=keygen, pub_root=str(self.pub), derive=derive)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen fehlt")
+    def test_w11_pub_kommt_immer_aus_dem_privaten_schluessel(self):
+        # Review Welle 3 W11 mit echtem ssh-keygen: fehlende, falsche und untergeschobene .pub
+        pub, ver = self.root / "ssh/sandbox-ed25519.pub", T / f"p-{self._testMethodName}" / co.PUB_NAME
+        self.lauf(co._keygen, co._derive_pub)
+        gut = pub.read_bytes()
+        priv = (self.root / "ssh/sandbox-ed25519").read_bytes()
+        self.assertEqual(ver.read_bytes().split()[:2], gut.split()[:2])
+        self.assertEqual(self.lauf(co._keygen, co._derive_pub), [])
+        ziel = self.root / "fremd"
+        ziel.write_text("F")
+        for name, tun in (("fehlt", pub.unlink), ("fremd", lambda: pub.write_bytes(b"ssh-ed25519 AAAAFREMD x\n")),
+                          ("kaputt", lambda: pub.write_bytes(b'command="sh" ssh-ed25519 AAAA x\n')),
+                          ("leer", lambda: pub.write_bytes(b"")),
+                          ("Symlink", lambda: (pub.unlink(), pub.symlink_to(ziel)))):
+            tun()
+            notes = self.lauf(co._keygen, co._derive_pub)
+            self.assertTrue(any("public key" in n and "private key" in n for n in notes), (name, notes))
+            self.assertFalse(pub.is_symlink(), name)
+            self.assertEqual(stat.S_IMODE(pub.stat().st_mode), 0o644, name)
+            for p in (pub, ver):
+                self.assertEqual(p.read_bytes().split()[:2], gut.split()[:2], name)
+        self.assertEqual(ziel.read_text(), "F")
+        self.assertEqual((self.root / "ssh/sandbox-ed25519").read_bytes(), priv)      # privater Schlüssel bleibt
+        self.assertEqual(self.keygen_reste(), [])
+        # privater Schlüssel kaputt: Fehler, kein neuer Schlüssel, und nichts Altes bleibt veröffentlicht
+        (self.root / "ssh/sandbox-ed25519").write_bytes(b"kaputt\n")
+        with self.assertRaises(OSError):
+            self.lauf(co._keygen, co._derive_pub)
+        self.assertEqual(list(ver.parent.iterdir()), [])
+        self.assertEqual((self.root / "ssh/sandbox-ed25519").read_bytes(), b"kaputt\n")
+
+    def test_w11_alter_schluessel_verschwindet_vor_prepare(self):
+        # nur das Coding-Volume erneuert: während prepare (hier: in keygen) ist der alte Schlüssel schon weg
+        self.lauf()
+        ver = self.pub / co.PUB_NAME
+        ver.write_bytes(b"ssh-ed25519 AAAAalt nuorb\n")
+        shutil.rmtree(self.root)
+        self.root.mkdir()
+        gesehen = []
+
+        def keygen(tfd):
+            gesehen.append(ver.exists())
+            return fake_keygen(tfd)
+        self.lauf(keygen)
+        self.assertEqual(gesehen, [False])
+        self.assertIn(b"AAAATEST", ver.read_bytes())
+
+        def kaputt(tfd):
+            raise OSError(5, "x")
+        (self.root / "ssh/sandbox-ed25519").unlink()
+        with self.assertRaises(OSError):
+            self.lauf(kaputt)
+        self.assertFalse(ver.exists(), "prepare gescheitert: kein Schlüssel veröffentlicht")
+
+    def test_w11_unpublish(self):
+        pub = T / "unpublish"
+        pub.mkdir()
+        ziel = T / "unpublish-ziel"
+        ziel.write_text("F")
+        co.unpublish_pubkey(str(pub))                                     # nichts da: kein Fehler
+        (pub / co.PUB_NAME).symlink_to(ziel)
+        co.unpublish_pubkey(str(pub))
+        self.assertEqual((list(pub.iterdir()), ziel.read_text()), ([], "F"))
+        (T / "unpublish-link").symlink_to(pub)
+        with self.assertRaises(OSError):
+            co.unpublish_pubkey(str(T / "unpublish-link"))
+        if os.geteuid() != 0:
+            self.assertEqual(co.main(["x", "unpublish"]), 2)              # nur root (cont-init)
+
+    def test_oeffentlicher_schluessel_getrennt(self):
+        # Review Gate D G7: eigenes Volume nur mit dem öffentlichen Schlüssel, nur das hängt die Sandbox ein
+        notes = self.lauf()
+        pub = (self.root / "ssh/sandbox-ed25519.pub").read_bytes()
+        self.assertEqual((self.pub / co.PUB_NAME).read_bytes(), pub)
+        self.assertEqual(stat.S_IMODE((self.pub / co.PUB_NAME).stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(self.pub.stat().st_mode), 0o755)
+        self.assertEqual(sorted(p.name for p in self.pub.iterdir()), [co.PUB_NAME], "nur der öffentliche Schlüssel")
+        self.assertTrue(any("public key for the sandbox published" in n for n in notes), notes)
+        # unverändert: keine Meldung; verfälscht oder als Symlink: wird ersetzt
+        self.assertEqual(self.lauf(), [])
+        (self.pub / co.PUB_NAME).write_bytes(b"ssh-ed25519 AAAAFREMD x\n")
+        self.lauf()
+        self.assertEqual((self.pub / co.PUB_NAME).read_bytes(), pub)
+        (self.pub / co.PUB_NAME).unlink()
+        (self.pub / co.PUB_NAME).symlink_to(self.root / "ssh/sandbox-ed25519")
+        self.lauf()
+        self.assertFalse((self.pub / co.PUB_NAME).is_symlink())
+        self.assertEqual((self.pub / co.PUB_NAME).read_bytes(), pub)
+        # der abgeleitete Schlüssel hat ein unerwartetes Format: Fehler, nichts veröffentlicht
+        with self.assertRaises(OSError):
+            self.lauf(derive=lambda priv: b"command=\"sh\" ssh-ed25519 AAAA x\n")
+        self.assertEqual(list(self.pub.iterdir()), [])
+        # ohne eigenes Volume (ältere compose.sandbox.yaml): nur ein Hinweis
+        alt = co.PUB_ROOT
+        co.PUB_ROOT = str(self.root / "kein-volume")
+        try:
+            self.assertIn("not a separate volume", co.publish_pubkey(pub, IDS)[0])
+            self.assertIsNone(co.unpublish_pubkey())
+        finally:
+            co.PUB_ROOT = alt
 
     def test_aufbau_und_rechte(self):
         notes = self.lauf()
@@ -221,6 +331,85 @@ class Aufbau(unittest.TestCase):
             co.prepare(IDS, str(r2), keygen=fake_keygen)
         self.assertEqual(list((r2 / "anders").iterdir()), [])
 
+    def keygen_reste(self):
+        return sorted(n for n in os.listdir(self.root) if n.startswith(".keygen-"))
+
+    def test_keygen_ordner_0700_und_danach_weg(self):
+        gesehen = {}
+
+        def keygen(tfd):
+            st = os.fstat(tfd)
+            gesehen["mode"], gesehen["uid"] = stat.S_IMODE(st.st_mode), st.st_uid
+            gesehen["reste"] = self.keygen_reste()
+            with open(os.open("k", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=tfd), "w") as f:
+                f.write("privat")   # liegen gebliebene Datei im Arbeitsordner
+            return fake_keygen(tfd)
+
+        self.lauf(keygen=keygen)
+        self.assertEqual((gesehen["mode"], gesehen["uid"]), (0o700, U))
+        self.assertEqual(len(gesehen["reste"]), 1)                        # genau ein eigener Arbeitsordner
+        self.assertEqual(self.keygen_reste(), [])                         # Erfolg: aufgeräumt
+
+    def test_keygen_fehler_raeumt_auf(self):
+        def kaputt(tfd):
+            os.close(os.open("k", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=tfd))
+            raise OSError(5, "ssh-keygen kaputt")
+
+        with self.assertRaises(OSError):
+            self.lauf(keygen=kaputt)
+        self.assertEqual(self.keygen_reste(), [])                         # Fehler: aufgeräumt
+        self.assertFalse((self.root / "ssh/sandbox-ed25519").exists())
+
+    def test_reste_frueherer_laeufe_fd_basiert_entfernt(self):
+        self.lauf()
+        r = self.root
+        fremd = T / f"fremd-{self._testMethodName}"
+        fremd.mkdir()
+        (fremd / "wichtig").write_text("W")
+        (r / ".keygen-0badc0de").mkdir(mode=0o700)                        # abgebrochener Lauf mit Schlüssel
+        (r / ".keygen-0badc0de/k").write_text("privat")
+        (r / ".keygen-0badc0de/sub").mkdir()
+        (r / ".keygen-0badc0de/sub/link").symlink_to(fremd)              # Link im Rest: nur der Link geht
+        (r / ".keygen-deadbeef").symlink_to(fremd)                        # Rest als Symlink: nur der Link geht
+        (r / ".keygen-12345678").write_text("x")                          # Rest als Datei
+        (r / ".keygen-anders").mkdir()                                    # fremdes Muster: bleibt
+        (r / "home/.keygen-00000000").mkdir()                             # nicht direkt unter /opt/coding: bleibt
+        notes = self.lauf(keygen=lambda fd: self.fail("Schlüssel vorhanden, kein keygen"))
+        self.assertEqual(self.keygen_reste(), [".keygen-anders"], notes)
+        self.assertEqual(len([n for n in notes if "leftover" in n]), 3, notes)
+        self.assertTrue(any("not a keygen folder" in n for n in notes), notes)
+        self.assertEqual((fremd / "wichtig").read_text(), "W")            # Ziel der Links unberührt
+        self.assertTrue((r / "home/.keygen-00000000").is_dir())
+        self.assertEqual(co.state_problems(str(r), U, root_uid=U), [])
+
+    def test_unbeaufsichtigt_in_der_erzeugten_config_verboten(self):  # A3-08
+        import yaml  # type: ignore[import-untyped]
+        self.lauf()
+        c = self.root / "home/config.yaml"
+        ap = yaml.safe_load(c.read_text())["approvals"]
+        self.assertEqual(ap, {"mode": "manual", "cron_mode": "deny", "unattended_mode": "deny",
+                              "single_query_mode": "deny"})
+        # alte Datei mit Freigabe für Unbeaufsichtigtes: der nächste Start schreibt wieder deny
+        cfg = yaml.safe_load(c.read_text())
+        cfg["approvals"] = {"mode": "off", "cron_mode": "approve", "unattended_mode": "approve"}
+        c.write_text(yaml.safe_dump(cfg))
+        self.assertTrue(any("approvals" in p for p in co.config_problems(cfg)))   # Guard startet so nicht
+        self.lauf()
+        self.assertEqual(yaml.safe_load(c.read_text())["approvals"], ap)
+        # fehlt ein Schlüssel (Hermes läse dann seinen Standard), startet der Guard ebenfalls nicht
+        for k in ("cron_mode", "unattended_mode", "single_query_mode", "mode"):
+            cfg = yaml.safe_load(c.read_text())
+            cfg["approvals"].pop(k)
+            self.assertTrue(any("approvals" in p for p in co.config_problems(cfg)), k)
+            cfg.pop("approvals")
+            self.assertTrue(any("approvals" in p for p in co.config_problems(cfg)), k)
+        # die Prüfung des Sprach-Gateways (hermes_guard, Grenzen aus nuorb_common.APPROVAL_LIMITS) sieht es genauso
+        try:
+            jc = lade("nuorb_common_coding_test2", APP / "nuorb_common.py", {})
+        except Exception as exc:   # noqa: BLE001 (lokal fehlende Pakete)
+            self.skipTest(f"nuorb_common nicht ladbar: {exc}")
+        self.assertEqual({k: ap[k] for k in jc.APPROVAL_LIMITS}, jc.APPROVAL_LIMITS)
+
     def test_zustand_des_guards(self):
         self.lauf()
         r = self.root
@@ -236,6 +425,76 @@ class Aufbau(unittest.TestCase):
         self.assertTrue(any("allowlist" in p for p in co.state_problems(str(r), U, root_uid=U)))
         os.chmod(r / "home", 0o750)
         self.assertTrue(any("without group/other" in p for p in co.state_problems(str(r), U, root_uid=U)))
+
+    def test_geplante_jobs_beiseite_und_im_guard(self):
+        # Review Gate D G6: cron/ wird bei jedem Start beiseitegelegt, der Guard verlangt jobs.json ohne Jobs
+        self.assertIn("cron", co.SET_ASIDE)
+        self.lauf()
+        r, h = self.root, self.root / "home"
+        (h / "cron").mkdir()
+        (h / "cron/ticker_heartbeat").write_text("1")
+        self.assertEqual(co.state_problems(str(r), U, root_uid=U), [], "cron/ ohne jobs.json ist in Ordnung")
+        for leer in ('{"jobs": [], "updated_at": "x"}', "[]", "", "{}"):
+            (h / "cron/jobs.json").write_text(leer)
+            self.assertEqual(co.state_problems(str(r), U, root_uid=U), [], leer)
+        for schlecht, grund in (('{"jobs": [{"id": "j1", "prompt": "rm -rf /workspace"}]}', "scheduled jobs"),
+                                ('[{"id": "j1"}]', "scheduled jobs"), ('{"jobs": {"j1": {}}}', "scheduled jobs"),
+                                ("{kaputt", "not valid JSON")):
+            (h / "cron/jobs.json").write_text(schlecht)
+            self.assertTrue(any(grund in p for p in co.state_problems(str(r), U, root_uid=U)), schlecht)
+        (h / "cron/jobs.json").unlink()
+        (h / "cron/jobs.json").symlink_to(r / "gateway/api.key")
+        self.assertTrue(any("jobs.json not checkable" in p for p in co.state_problems(str(r), U, root_uid=U)))
+        (h / "cron/jobs.json").unlink()
+        (h / "cron/jobs.json").write_text('{"jobs": [{"id": "j1"}]}')
+        notes = self.lauf()
+        self.assertFalse(os.path.lexists(h / "cron"))
+        self.assertTrue(any("home/cron set aside" in n for n in notes), notes)
+        (q,) = list((r / "quarantine").iterdir())
+        self.assertEqual((q / "cron/jobs.json").read_text(), '{"jobs": [{"id": "j1"}]}')   # nichts gelöscht
+        self.assertEqual(co.state_problems(str(r), U, root_uid=U), [])
+        (h / "cron").write_text("keine Datei")
+        self.assertTrue(any("home/cron must be a directory" in p for p in co.state_problems(str(r), U, root_uid=U)))
+
+    def test_guard_prueft_den_proxy_lauscher(self):
+        # Review Gate D G2: vor dem Start muss 127.0.0.1:LLMPROXY_PORT dem Benutzer nuorb gehören
+        import pwd
+        me = pwd.getpwuid(os.getuid()).pw_name
+        tcp = self.root / "tcp"
+        port = co.PROXY_PORT
+
+        def lauscher(uid, st="0A"):
+            tcp.write_text("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n"
+                           f"   0: 0100007F:{port:04X} 00000000:0000 {st} 00000000:00000000 00:00000000 00000000 "
+                           f"{uid} 0 1\n")
+            return (str(tcp), str(self.root / "kein-tcp6"))
+        self.assertIsNone(co.proxy_listener_problem(lauscher(os.getuid()), user=me))
+        fremd = os.getuid() + 1
+        self.assertIn(f"held by uid {fremd}", co.proxy_listener_problem(lauscher(fremd), user=me))
+        self.assertIn("nothing listens", co.proxy_listener_problem(lauscher(os.getuid(), "01"), user=me))
+        self.assertIn("expected owner unknown", co.proxy_listener_problem(lauscher(os.getuid()), user="gibt-es-nicht-q"))
+        self.assertEqual(co.PROXY_USER, "nuorb")
+        self.assertIn("proxy_listener_problem(wait=0.0 if out else PROXY_WAIT)",
+                      (APP / "nuorb_coding.py").read_text())   # im Guard verdrahtet
+
+    def test_guard_wartet_nur_wenn_nichts_lauscht(self):
+        # s6 meldet nuorb-llmproxy als gestartet, bevor er lauscht (Overlay-Lauf ec4319f: 13 von 13 Starts abgelehnt)
+        from unittest import mock
+        import nuorb_common as jc
+        nichts, fremd = f"LLM proxy: {jc.NOTHING_LISTENS}", "LLM proxy is held by uid 1, expected 2: key not sent"
+
+        def lauf(antworten, wait):
+            uhr = [0.0]
+            with mock.patch.object(jc, "user_ids", return_value=(2, 2)), \
+                    mock.patch.object(jc, "listener_problem", side_effect=antworten) as lp, \
+                    mock.patch.object(co.time, "monotonic", side_effect=lambda: uhr[0]), \
+                    mock.patch.object(co.time, "sleep", side_effect=lambda s: uhr.__setitem__(0, uhr[0] + s)):
+                return co.proxy_listener_problem(wait=wait), lp.call_count, uhr[0]
+        self.assertEqual(lauf([nichts, nichts, None], 20), (None, 3, 0.5))       # lauscht kurz danach: frei
+        self.assertEqual(lauf([fremd], 20), (fremd, 1, 0.0))                     # fremder Besitzer: sofort abgelehnt
+        self.assertEqual(lauf([nichts, fremd], 20), (fremd, 2, 0.25))            # fremder Besitzer während des Wartens
+        self.assertEqual(lauf([nichts] * 99, 1), (nichts, 5, 1.0))               # begrenzt, danach abgelehnt
+        self.assertEqual(lauf([nichts], 0), (nichts, 1, 0.0))                    # ohne Wartezeit wie bisher
 
     def test_guard_umgebung(self):
         if os.geteuid() == 0:
@@ -254,14 +513,41 @@ class Aufbau(unittest.TestCase):
             self.assertTrue(any(t in f for f in found), (t, found))
         self.assertFalse(any("NUORB_EP_NUORB_PROXY_API_KEY" in f for f in found), found)
 
+    def test_guard_lehnt_proxy_variablen_ab(self):
+        # Review Welle 3 W4: Hermes schickt Modellaufrufe an 127.0.0.1:8650 sonst über den Proxy-Server, samt Token
+        for k in ("HTTP_PROXY", "https_proxy", "All_Proxy", "TELEGRAM_PROXY"):
+            self.assertEqual(co.proxy_env_names({k: "http://192.168.1.50:3128", "NO_PROXY": "x", "no_proxy": "*"}), [k])
+        self.assertEqual(co.proxy_env_names({"HTTP_PROXY": "", "NUORB_EP_NUORB_PROXY_API_KEY": "x", "PATH": "/bin"}), [])
+        if os.geteuid() == 0:
+            self.skipTest("läuft als root")
+        self.lauf()
+        found = co.guard(str(self.root), {"HTTP_PROXY": "http://geheim:pw@192.168.1.50:3128"}, check_service=False)
+        self.assertTrue(any("proxy variables in the environment (HTTP_PROXY)" in f for f in found), found)
+        self.assertNotIn("geheim", " ".join(found))
+
 
 class Dienst(unittest.TestCase):
     RC = DOCKER / "rootfs/etc/s6-overlay/s6-rc.d"
 
+    def test_run_nimmt_proxy_variablen_heraus(self):
+        # W4: die Zeilen aus dem run-Skript wirklich ausführen (Schleife über die Umgebung bis „unset _v“)
+        run = (self.RC / "nuorb-coding-gw/run").read_text()
+        schleife = run[run.index("for _v in $("):run.index("unset _v\n")]
+        self.assertLess(run.index("for _v in $("), run.index("nuorb_coding.py guard"))
+        env = {"PATH": os.environ["PATH"], "HTTP_PROXY": "http://p:1", "https_proxy": "http://p:1", "ALL_PROXY": "s",
+               "NO_PROXY": "x", "Ftp_Proxy": "f", "GITHUB_TOKEN": "g", "LLMPROXY_PORT": "8650", "HOME": "/h"}
+        out = subprocess.run(["sh", "-c", schleife + "\nenv"], env=env, capture_output=True, text=True, check=True).stdout
+        namen = {z.split("=", 1)[0] for z in out.splitlines()}
+        self.assertFalse({n for n in namen if n.upper().endswith("_PROXY")} | (namen & {"GITHUB_TOKEN"}), namen)
+        self.assertLessEqual({"LLMPROXY_PORT", "HOME", "PATH"}, namen)
+        # Die Sandbox bekommt ihren Proxy weiter selbst von ihrem sshd, nicht aus der Umgebung des Gateways
+        self.assertIn("SetEnv HTTP_PROXY=http://egress:3128", (DOCKER / "sandbox/sshd_config").read_text())
+        self.assertNotIn("SendEnv", (DOCKER / "sandbox/ssh_config.nuorb-sandbox.conf").read_text())
+
     def test_s6_dienst(self):
         d = self.RC / "nuorb-coding-gw"
         self.assertEqual((d / "type").read_text().strip(), "longrun")
-        self.assertEqual(sorted(p.name for p in (d / "dependencies.d").iterdir()), ["nuorb-init", "nuorb-policyd"])
+        self.assertEqual(sorted(p.name for p in (d / "dependencies.d").iterdir()), ["nuorb-init", "nuorb-llmproxy", "nuorb-policyd"])
         self.assertTrue((self.RC / "user2/contents.d/nuorb-coding-gw").exists())
         run = (d / "run").read_text()
         self.assertTrue(os.stat(d / "run").st_mode & 0o111)
@@ -283,7 +569,7 @@ class Dienst(unittest.TestCase):
     def test_init_und_image(self):
         init = (DOCKER / "rootfs/opt/nuorb/bin/nuorb-init").read_text()
         self.assertLess(init.index("nuorb_coding.py prepare"), init.index("first_run.py nuorb"))
-        self.assertIn("nuorb-coding-gw; do", init)            # Steuerung nicht über die Gruppe hermes
+        self.assertIn("for d in /run/s6-rc/servicedirs/nuorb-*; do", init)   # alle NuOrb-Dienste, nicht über hermes
         i = init.index("nuorb_llmproxy.py issue coding --roles coding,architecture,tests,docs --handoff")
         self.assertLess(init.index("nuorb_coding.py prepare"), i)
         self.assertIn('--reuid="$NU"', init[init.rindex("setpriv", 0, i):i])   # als nuorb, nicht root
@@ -295,3 +581,77 @@ class Dienst(unittest.TestCase):
         self.assertIn("coding:/opt/coding", ov)
         self.assertIn('NUORB_CODING: "1"', ov)
         self.assertNotIn("/opt/coding", (DOCKER / "compose.yaml").read_text())   # nur im Overlay
+
+    def test_w11_schluessel_vor_hermes_zurueckgezogen(self):
+        f = (DOCKER / "rootfs/etc/cont-init.d/00-nuorb-quarantine").read_text()
+        code = "\n".join(z for z in f.splitlines() if not z.startswith("#"))
+        self.assertIn("nuorb_coding.py unpublish", code)
+        self.assertLess(code.index("nuorb_coding.py unpublish"), code.index("boot-quarantine"))
+
+    @unittest.skipUnless(shutil.which("bash"), "bash fehlt")
+    def test_w11_sandbox_folgt_dem_veroeffentlichten_schluessel(self):
+        # die Funktionen aus entrypoint.sh wirklich ausführen: alter Schlüssel weg, neuer da, ohne Neustart
+        d = T / "entrypoint"
+        (d / "keys").mkdir(parents=True)
+        src, ziel = d / "k.pub", d / "keys/authorized_keys"
+        text = (DOCKER / "sandbox/entrypoint.sh").read_text()
+        fn = text[text.index("auth_line() {"):text.index("# Ende der Schlüsselfunktionen")]
+        skript = f"set -euo pipefail\nKEYS={d}/keys\nAUTH_SRC={src}\n{fn}\nwhile read -r _; do sync_key; echo fertig; done\n"
+        p = subprocess.Popen(["bash", "-c", skript], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                             stderr=subprocess.DEVNULL)
+
+        def lauf():
+            p.stdin.write("x\n")
+            p.stdin.flush()
+            while (z := p.stdout.readline()) != "fertig\n":
+                self.assertTrue(z, "Skript beendet")
+            return ziel.read_text()
+        try:
+            self.assertEqual(lauf(), "")                                  # noch kein Schlüssel: niemand kommt hinein
+            for inhalt, soll in (('ssh-ed25519 AAAAalt+/= nuorb\n', "restrict ssh-ed25519 AAAAalt+/=\n"),
+                                 ('ssh-ed25519 AAAAneu nuorb\nssh-ed25519 AAAAzwei x\n', "restrict ssh-ed25519 AAAAneu\n"),
+                                 ('command="sh" ssh-ed25519 AAAA x\n', ""), ("", ""),
+                                 ("ssh-ed25519 AAAAneu\n", "restrict ssh-ed25519 AAAAneu\n")):
+                src.write_text(inhalt)
+                self.assertEqual(lauf(), soll, inhalt)
+                self.assertEqual(stat.S_IMODE(ziel.stat().st_mode), 0o600)
+            src.unlink()
+            self.assertEqual(lauf(), "")                                  # zurückgezogen (nuorb startet neu)
+            self.assertEqual(os.listdir(d / "keys"), ["authorized_keys"])
+        finally:
+            p.stdin.close()
+            p.wait(5)
+            p.stdout.close()
+        self.assertIn("while sleep 2; do sync_key; done &", text)
+        self.assertLess(text.index("sync_key; done &"), text.index("wait -n"))
+
+    @unittest.skipUnless(HAVE_YAML, "PyYAML fehlt")
+    def test_overlay_g5_g7(self):
+        import yaml  # type: ignore[import-untyped]
+        df = (DOCKER / "Dockerfile").read_text()
+        ov = yaml.safe_load((DOCKER / "sandbox/compose.sandbox.yaml").read_text())
+        sv = ov["services"]
+        # G7 und W11: die Sandbox hängt genau das Volume mit dem öffentlichen Schlüssel ein, nur lesend. Kein Helfer
+        # und kein zweites Volume mehr, in denen ein alter Schlüssel liegen bleiben kann (Startreihenfolge egal).
+        self.assertNotIn("authkeys-init", sv)
+        self.assertNotIn("sandbox_authkeys", ov["volumes"])
+        self.assertEqual([v for v in sv["sandbox"]["volumes"] if "coding_pub" in str(v)],
+                         [{"type": "volume", "source": "coding_pub", "target": "/etc/nuorb-sandbox", "read_only": True,
+                           "volume": {"nocopy": True}}])
+        self.assertIn(f"AUTH_SRC=/etc/nuorb-sandbox/{co.PUB_NAME}\n", (DOCKER / "sandbox/entrypoint.sh").read_text())
+        self.assertIn(f"coding_pub:{co.PUB_ROOT}", sv["nuorb"]["volumes"])
+        self.assertIn("coding_pub", ov["volumes"])
+        self.assertIn("/f/opt/coding-pub", df)
+        for name, s in sv.items():
+            if name != "nuorb":
+                for v in s.get("volumes", []):
+                    self.assertNotEqual(v.get("source") if isinstance(v, dict) else v.split(":")[0], "coding", name)
+        # G5: Arbeitsordner unter festem Elternordner root:nuorb 0750, nur lesend, ohne Übernahme aus dem Image
+        (work,) = [v for v in sv["nuorb"]["volumes"] if isinstance(v, dict) and v.get("source") == "work"]
+        self.assertEqual((work["target"], work["read_only"], work["volume"]["nocopy"]), ("/opt/nuorb-sbx/work", True, True))
+        self.assertFalse(any(isinstance(v, str) and v.startswith("work:") for v in sv["nuorb"]["volumes"]))
+        self.assertIn("/f/opt/nuorb-sbx/work", df)
+        self.assertIn("chown root:nuorb /opt/nuorb-sbx && chmod 0750 /opt/nuorb-sbx", df)
+        import nuorb_projects
+        self.assertEqual(os.path.dirname(work["target"]), "/opt/nuorb-sbx")
+        self.assertTrue(nuorb_projects.SANDBOX_ROOT == work["target"] or "NUORB_SANDBOX_WORKSPACE" in os.environ)

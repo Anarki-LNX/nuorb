@@ -1,0 +1,47 @@
+#!/command/with-contenv sh
+# shellcheck shell=sh
+# NuOrb-Server (v0.7.8, Review Welle 3 W10): ersetzt das gleichnamige Skript aus dem Hermes-Image (Hermes v0.23.4,
+# docker/cont-init.d/015-supervise-perms, MIT). Einziger Unterschied im Verhalten: die Dienste nuorb-* werden
+# übersprungen. Hermes gibt der Gruppe hermes sonst supervise/ und die FIFO supervise/control ALLER statischen
+# s6-Dienste, und nuorb-init nahm das für nuorb-* erst danach zurück.
+#
+# Warum überspringen statt früher zurücknehmen: chmod und chown wirken nur auf neues Öffnen. Wer die FIFO in dem
+# Fenster geöffnet hat, steuert den Dienst über diesen Deskriptor weiter (stoppen, Port übernehmen). Die FIFO neu
+# anzulegen hilft nicht, s6-supervise liest weiter die alte. Vor diesem Skript läuft schon 01-hermes-setup mit Teilen
+# als hermes (im erweiterten Modus auch mit Paketen aus /opt/data), danach 02-reconcile-profiles als hermes.
+#
+# Ob supervise/ hier schon existiert (laut Hermes ja: s6-rc-init hat alle s6-supervise gestartet), ist für nuorb-*
+# egal: s6-supervise legt supervise/ mit 0700 und control mit 0600 an (root). Dabei bleibt es, bis nuorb-init beides
+# der Gruppe nuorb gibt (Funktion supervise_perms, zweite Sicherung, falls Hermes sein Skript umbenennt).
+set -eu
+
+SVC_ROOT=/run/s6-rc/servicedirs
+
+if [ ! -d "$SVC_ROOT" ]; then
+  echo "[supervise-perms] $SVC_ROOT not present; skipping"
+  exit 0
+fi
+
+for svc in "$SVC_ROOT"/*; do
+  [ -d "$svc" ] || continue
+  case "${svc##*/}" in
+    s6rc-* | s6-linux-*) continue ;;   # Innereien von s6-overlay bleiben bei root
+    nuorb-*) continue ;;               # nie hermes, auch nicht kurz
+  esac
+  sup="$svc/supervise"
+  [ -d "$sup" ] && [ ! -L "$sup" ] || continue
+  chown root:hermes "$sup" 2>/dev/null || echo "[supervise-perms] could not chgrp $sup"
+  chmod 0750 "$sup" 2>/dev/null || true
+  if [ -p "$sup/control" ]; then
+    chown root:hermes "$sup/control" 2>/dev/null || true
+    chmod 0660 "$sup/control" 2>/dev/null || true
+  fi
+  for f in lock status; do
+    if [ -f "$sup/$f" ] && [ ! -L "$sup/$f" ]; then
+      chown root:hermes "$sup/$f" 2>/dev/null || true
+      chmod 0640 "$sup/$f" 2>/dev/null || true
+    fi
+  done
+done
+
+echo "[supervise-perms] static s6-rc services of Hermes: supervise/ for group hermes (nuorb-* left out)"

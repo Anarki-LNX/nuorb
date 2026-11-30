@@ -962,14 +962,15 @@ PROJECT_ROUTES = [   # Reihenfolge: feste Pfade vor {pid}
 
 # ------------------------------------------------------------------ KI-Zugänge (LLM-Proxy, nuorb-llmproxy)
 # Nur neue Routen unter /api/llm-clients. Panel und Proxy laufen als nuorb und teilen sich den Zustand
-# /opt/nuorb-state/nuorb/llmproxy (clients.json mit Token-Hashes, usage.jsonl). Logik in nuorb_llmproxy.panel_api.
+# /opt/nuorb-state/nuorb/llmproxy (clients.json mit Token-Hashes, usage.jsonl, routes.json mit dem Routing je
+# Rolle samt Fallback, Preisen und Parallelgrenzen, targets.json mit den bestätigten Zieladressen). Logik in nuorb_llmproxy.panel_api.
 import nuorb_llmproxy  # noqa: E402
 
 
-async def _llm_clients_call(request: Request, op: str, ref: str | None = None) -> dict:
+async def _llm_clients_call(request: Request, op: str, ref: str | None = None, targets: dict | None = None) -> dict:
     body = await adm.body(request) if request.method == "POST" else {}
     try:
-        res = await asyncio.to_thread(nuorb_llmproxy.panel_api, op, body, ref)
+        res = await asyncio.to_thread(nuorb_llmproxy.panel_api, op, body, ref, None, targets)
     except nuorb_llmproxy.PanelError as exc:
         raise HTTPException(400, str(exc)[:300]) from None
     except nuorb_llmproxy.ProxyError as exc:
@@ -981,9 +982,18 @@ async def _llm_clients_call(request: Request, op: str, ref: str | None = None) -
         raise HTTPException(500, jc.tr("KI-Zugänge: Dateifehler.", "AI access: file error.")) from None
     if op == "create":
         adm.audit(adm.who(request), f"LLM client created: {res['id']} ({str(body.get('name'))[:40]}, "
-                                    f"cloud={body.get('allow_cloud') is True}, handoff={bool(res.get('handoff'))})")
+                                    f"cloud={body.get('allow_cloud') is True}, sensitive={body.get('sensitive') is True}, "
+                                    f"handoff={bool(res.get('handoff'))})")
     elif op == "revoke":
         adm.audit(adm.who(request), f"LLM client revoked: {ref}")
+    elif op == "routing_set":
+        adm.audit(adm.who(request), f"LLM proxy routing saved: roles={','.join(sorted(res['routes']['roles']))}, "
+                                    f"cloud={','.join(res['cloud_roles']) or '-'}")
+    elif op == "target_confirm":
+        adm.audit(adm.who(request), f"LLM proxy target confirmed: {res['target']} {res['url']} (cloud={res['cloud']}, "
+                                    f"listener uids={res['owner']})")
+    elif op == "target_remove":
+        adm.audit(adm.who(request), f"LLM proxy target confirmation removed: {res['removed']}")
     return res
 
 
@@ -999,9 +1009,41 @@ async def llm_clients_revoke(request: Request):
     return await _llm_clients_call(request, "revoke", request.path_params["cid"])
 
 
+async def llm_routing_get(request: Request):
+    return await _llm_clients_call(request, "routing")
+
+
+async def llm_routing_set(request: Request):
+    """Routing je Rolle (M13-01) speichern. Ziele gegen die im Panel eingerichteten Anbieter geprüft; Cloud für
+    eine Rolle nur mit confirm_cloud: true. Wirkt sofort (der Proxy liest routes.json bei jeder Anfrage)."""
+    tg = await asyncio.to_thread(adm.prov_targets)
+    return await _llm_clients_call(request, "routing_set", targets=tg)
+
+
+async def llm_targets_get(request: Request):
+    """Zieladressen des LLM-Proxys (Review W1): eingestellte und bestätigte Adresse je Ziel."""
+    tg = await asyncio.to_thread(adm.prov_targets)
+    return await _llm_clients_call(request, "targets", targets=tg)
+
+
+async def llm_targets_set(request: Request):
+    """Eine Zieladresse bestätigen: {target, url, confirm: true, confirm_cloud?}. url muss die eingestellte sein."""
+    tg = await asyncio.to_thread(adm.prov_targets)
+    return await _llm_clients_call(request, "target_confirm", targets=tg)
+
+
+async def llm_targets_remove(request: Request):
+    return await _llm_clients_call(request, "target_remove", request.path_params["tid"])
+
+
 LLM_CLIENT_ROUTES = [
     APIRoute("/api/llm-clients", llm_clients_get, methods=["GET"]),
     APIRoute("/api/llm-clients/create", llm_clients_create, methods=["POST"]),
+    APIRoute("/api/llm-clients/routing", llm_routing_get, methods=["GET"]),
+    APIRoute("/api/llm-clients/routing", llm_routing_set, methods=["POST"]),
+    APIRoute("/api/llm-clients/targets", llm_targets_get, methods=["GET"]),
+    APIRoute("/api/llm-clients/targets", llm_targets_set, methods=["POST"]),
+    APIRoute("/api/llm-clients/targets/{tid}/remove", llm_targets_remove, methods=["POST"]),
     APIRoute("/api/llm-clients/{cid}/revoke", llm_clients_revoke, methods=["POST"]),
 ]
 

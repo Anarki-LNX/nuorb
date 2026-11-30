@@ -61,6 +61,218 @@ def user_ids(name: str) -> tuple[int, int] | None:
     return pw.pw_uid, pw.pw_gid
 
 
+# ------------------------------------------------------------------ Wer lauscht auf einem lokalen Port? (Review Gate D G2)
+# Clients mit Schlüssel (Aufgabenverwaltung -> Coding-Gateway 8643, Coding-Gateway -> LLM-Proxy 8650) prüfen vor dem
+# Senden, dass der lauschende Socket der erwarteten uid gehört. Sonst ginge der Bearer an jeden, der den Port gerade
+# hält (Neustart, Absturz, Start des Containers). /proc/net/tcp gilt für den Netz-Namespace des Containers.
+# Zwei Prüfungen (Review Welle 3 W9):
+#   listener_problem  vor dem Verbinden: wer könnte eine Verbindung an 127.0.0.1:<Port> annehmen? Dazwischen kann der
+#                     Lauscher wechseln. Reicht allein nur, wo NuOrb die Verbindung nicht selbst aufbaut (Guard, 8650).
+#   peer_problem      nach dem Verbinden, vor dem Schlüssel: wer HAT genau diese Verbindung angenommen? (HttpTransport)
+PROC_NET_TCP = ("/proc/net/tcp", "/proc/net/tcp6")
+
+
+NOTHING_LISTENS = "nothing listens, key not sent"   # einziger Grund, bei dem Warten erlaubt ist (nuorb_coding)
+# Lokale Adressen, deren Lauscher eine Verbindung an 127.0.0.1 annehmen kann (IPv4-mapped vorher aufgelöst). [::]
+# nur ohne V6ONLY (v6only_inodes). Andere (127.0.0.2, [::1], Netzadressen) können es nicht: sie sind weder ein Grund
+# zum Ablehnen (sonst legt hermes den Coding-Weg lahm) noch je der erwartete Lauscher.
+_LOOPBACK_ACCEPT = frozenset({"127.0.0.1", "0.0.0.0", "::"})  # noqa: S104 (Vergleich, kein bind)
+
+
+def _proc_addr(text: str) -> tuple[str, int]:
+    """'0100007F:21C3' aus /proc/net/tcp(6) -> ('127.0.0.1', 8643); ::ffff:a.b.c.d wird a.b.c.d. ValueError bei
+    anderem Format. Der Kern schreibt jedes 32-Bit-Wort in der Byte-Reihenfolge der CPU."""
+    host, sep, port = text.rpartition(":")
+    if not sep or len(host) not in (8, 32):
+        raise ValueError(text)
+    raw = b"".join(int(host[i:i + 8], 16).to_bytes(4, sys.byteorder) for i in range(0, len(host), 8))
+    ip = ipaddress.ip_address(raw)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return str(ip), int(port, 16)
+
+
+def _proc_rows(files: tuple[str, ...]) -> list[list[str]]:
+    """Zeilen aus tcp und tcp6, in Felder zerlegt. Die erste Datei (tcp) muss lesbar sein (sonst OSError), weitere
+    (tcp6) dürfen fehlen. Zu kurze Zeilen werden übergangen."""
+    out: list[list[str]] = []
+    for i, path in enumerate(files):
+        try:
+            with open(path, encoding="ascii", errors="replace") as f:
+                lines = f.read(1 << 24).splitlines()[1:]
+        except FileNotFoundError:
+            if i == 0:
+                raise
+            continue
+        out += [p for p in map(str.split, lines) if len(p) >= 8 and ":" in p[1]]
+    return out
+
+
+def v6only_inodes(port: int) -> set[int]:
+    """Inodes der IPv6-Lauscher auf diesem Port, die sicher V6ONLY sind (sie nehmen nichts an 127.0.0.1 an). Steht
+    nicht in /proc/net/tcp6, darum über sock_diag (Netlink, ohne Rechte, linux/inet_diag.h). V6ONLY lässt sich nach
+    dem bind nicht mehr ändern. Nicht verfügbar oder unklare Antwort: OSError."""
+    import socket
+    import struct
+    out: set[int] = set()
+    family = getattr(socket, "AF_NETLINK", None)
+    if family is None:
+        raise OSError("no netlink")
+    with socket.socket(family, socket.SOCK_RAW, 4) as s:   # 4 = NETLINK_SOCK_DIAG
+        s.settimeout(2)
+        s.bind((0, 0))
+        # inet_diag_req_v2: Familie, TCP, keine Zusatzfelder, nur LISTEN (1 << 10), Quellport; alles andere offen
+        req = struct.pack("=BBBBI", socket.AF_INET6, socket.IPPROTO_TCP, 0, 0, 1 << 10) + struct.pack(">HH", port, 0) \
+            + bytes(36) + b"\xff" * 8
+        # nlmsghdr: SOCK_DIAG_BY_FAMILY (20), NLM_F_REQUEST | NLM_F_DUMP
+        s.sendto(struct.pack("=IHHII", 16 + len(req), 20, 0x301, 1, 0) + req, (0, 0))
+        while True:
+            data, (sender, _groups) = s.recvfrom(1 << 17)
+            if sender != 0:   # nur Antworten des Kerns (pid 0)
+                continue
+            while data:
+                if len(data) < 16:
+                    raise OSError("short netlink message")
+                length, typ = struct.unpack_from("=IH", data)
+                if length < 16 or length > len(data) or typ == 2:   # NLMSG_ERROR
+                    raise OSError("sock_diag failed")
+                if typ == 3:   # NLMSG_DONE
+                    return out
+                # inet_diag_msg (72 Byte): Familie, Zustand, …, Quellport ab 4, Inode ab 68, danach Attribute
+                if typ == 20 and length >= 16 + 72 and data[17] == 10 \
+                        and struct.unpack_from(">H", data, 20)[0] == port:
+                    inode = struct.unpack_from("=I", data, 16 + 68)[0]
+                    pos = 16 + 72
+                    while pos + 4 <= length:
+                        alen, atyp = struct.unpack_from("=HH", data, pos)
+                        if alen < 4 or pos + alen > length:
+                            raise OSError("bad sock_diag attribute")
+                        if atyp == 11 and alen >= 5 and data[pos + 4] == 1 and inode:   # INET_DIAG_SKV6ONLY
+                            out.add(inode)
+                        pos += (alen + 3) & ~3
+                data = data[(length + 3) & ~3:]
+
+
+def listener_uids(port: int, files: tuple[str, ...] = PROC_NET_TCP) -> set[int]:
+    """uids ALLER Lauscher (Zustand 0A) auf diesem Port, jede Adresse, IPv4 und IPv6. Für Ziele, die auf irgendeiner
+    eigenen Adresse liegen können (nuorb_llmproxy.check_listener): dort darf kein Lauscher wegfallen. Für Verbindungen
+    an 127.0.0.1 siehe loopback_listener_uids. Unlesbare Zeilen werden übergangen, /proc nicht lesbar: OSError."""
+    out: set[int] = set()
+    for parts in _proc_rows(files):
+        if parts[3] != "0A":
+            continue
+        try:
+            if int(parts[1].rsplit(":", 1)[1], 16) == port:
+                out.add(int(parts[7]))
+        except ValueError:
+            continue
+    return out
+
+
+def loopback_listener_uids(port: int, files: tuple[str, ...] = PROC_NET_TCP) -> set[int]:
+    """uids aller Sockets im Zustand LISTEN (0A) auf diesem Port, die eine Verbindung an 127.0.0.1 annehmen können:
+    127.0.0.1, 0.0.0.0 (auch als ::ffff:…) und [::] ohne V6ONLY. Lässt sich V6ONLY nicht feststellen, zählt [::]
+    mit (fail closed), ebenso eine nicht lesbare Adresse. OSError, wenn /proc nicht lesbar ist."""
+    out: set[int] = set()
+    v6only: set[int] | None = None
+    for parts in _proc_rows(files):
+        if parts[3] != "0A":
+            continue
+        try:
+            if int(parts[1].rsplit(":", 1)[1], 16) != port:
+                continue
+            uid = int(parts[7])
+        except ValueError:
+            continue
+        try:
+            host = _proc_addr(parts[1])[0]
+        except ValueError:
+            host = "::ffff:0.0.0.0"   # unklar: wie jede Adresse behandeln
+        else:
+            if host not in _LOOPBACK_ACCEPT:
+                continue
+        if host == "::":
+            if v6only is None:
+                try:
+                    v6only = v6only_inodes(port)
+                except OSError:
+                    v6only = set()
+            if len(parts) > 9 and parts[9].isdigit() and int(parts[9]) in v6only:
+                continue
+        out.add(uid)
+    return out
+
+
+def peer_problem(sock: Any, expect_uid: int | None, what: str = "", files: tuple[str, ...] = PROC_NET_TCP,
+                 wait: float = 10.0) -> str | None:
+    """None, wenn die Gegenstelle GENAU dieser bestehenden Verbindung ein angenommener Socket der uid expect_uid ist.
+    Vor dem Senden eines Schlüssels auf demselben Socket aufrufen (Review Welle 3 W9, kein Fenster mehr zwischen
+    Prüfung und Verbindung).
+
+    Was /proc/net/tcp für die Gegenstelle zeigt (Adressen vertauscht, Versuch mit getrennten uids auf Kernel 7.3):
+      * angenommen: inode != 0 und die uid des Prozesses, der accept() aufgerufen hat (nicht des Lauschers),
+      * noch nicht angenommen: inode 0, uid des Lauschers. Ältere Kernel liefern ohne Socket-Inode uid 0 (laut
+        Kernelquelle, hier nicht nachgestellt).
+    Darum zählt nur eine angenommene Verbindung (Zustand 01, inode != 0). Vorher wird höchstens wait Sekunden
+    gewartet, ohne etwas zu senden; uid 0 gilt als Übergang. Eine fremde uid lehnt sofort ab. Keine Zeile, Zeit
+    abgelaufen, Socket zu, /proc nicht lesbar, erwarteter Benutzer unbekannt: abgelehnt (fail closed)."""
+    name = what or "peer"
+    if expect_uid is None:
+        return f"{name}: expected owner unknown, key not sent"
+    end = time.monotonic() + wait
+    pause = 0.002
+    try:
+        peer, own = [(str(getattr(ip, "ipv4_mapped", None) or ip), int(a[1]))
+                     for a in (sock.getpeername(), sock.getsockname())
+                     for ip in (ipaddress.ip_address(a[0]),)]
+        name = f"{name} ({peer[0]}:{peer[1]})"
+        while True:
+            uids: set[int] = set()
+            pending = False
+            for parts in _proc_rows(files):
+                try:
+                    if parts[3] != "01" or _proc_addr(parts[1]) != peer or _proc_addr(parts[2]) != own:
+                        continue
+                    uid, inode = int(parts[7]), int(parts[9])
+                except (ValueError, IndexError):
+                    continue
+                if inode == 0 or (uid == 0 and expect_uid != 0):
+                    pending = True
+                else:
+                    uids.add(uid)
+            if uids - {expect_uid}:
+                return (f"{name}: connection accepted by uid {','.join(str(u) for u in sorted(uids))}, expected "
+                        f"{expect_uid}: key not sent (port taken over?)")
+            if uids and not pending:
+                return None
+            if time.monotonic() >= end:
+                return f"{name}: owner of the connection not checkable (not accepted in time), key not sent"
+            time.sleep(pause)
+            pause = min(pause * 2, 0.05)
+    except (OSError, ValueError) as exc:
+        return f"{name}: owner of the connection not checkable ({exc.__class__.__name__}), key not sent"
+
+
+def listener_problem(port: int, expect_uid: int | None, what: str = "",
+                     files: tuple[str, ...] = PROC_NET_TCP) -> str | None:
+    """None, wenn alle Lauscher, die eine Verbindung an 127.0.0.1:port annehmen können (loopback_listener_uids), der uid
+    expect_uid gehören. Sonst der Grund (fail closed: nichts lauscht, fremde uid, gemischte uids, /proc nicht lesbar,
+    erwarteter Benutzer unbekannt). Gilt nur für diesen Augenblick, siehe peer_problem."""
+    name = f"{what} (127.0.0.1:{port})" if what else f"127.0.0.1:{port}"
+    if expect_uid is None:
+        return f"{name}: expected owner unknown, key not sent"
+    try:
+        uids = loopback_listener_uids(int(port), files)
+    except OSError as exc:
+        return f"{name}: listener not checkable ({exc.__class__.__name__}), key not sent"
+    if not uids:
+        return f"{name}: {NOTHING_LISTENS}"
+    if uids != {expect_uid}:
+        return (f"{name} is held by uid {','.join(str(u) for u in sorted(uids))}, expected {expect_uid}: "
+                "key not sent (port taken over?)")
+    return None
+
+
 def separated() -> bool:
     """True, wenn dieser Prozess als nuorb läuft (Image ab v0.7.4). In Tests und alten Images: False."""
     ids = user_ids(NUORB_USER)
@@ -2060,9 +2272,17 @@ def llm_detect(base: str, api_key: str = "", timeout: float = 5) -> dict:
     base = base.rstrip("/").removesuffix("/v1")
     hdr = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):   # urllib nähme den Schlüssel mit
+            return None
+    # Review Welle 3 W4: http nie über einen Proxy-Server (der sähe den Schlüssel im Klartext). https darf über den
+    # eingestellten Proxy, das ist nur ein CONNECT-Tunnel.
+    proxies = {k: v for k, v in urllib.request.getproxies().items() if k == "https"}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), NoRedirect)
+
     def get(path: str):
         try:
-            with urllib.request.urlopen(urllib.request.Request(base + path, headers=hdr), timeout=timeout) as r:
+            with opener.open(urllib.request.Request(base + path, headers=hdr), timeout=timeout) as r:
                 return r.status, json.loads(r.read() or b"{}")
         except urllib.error.HTTPError as e:
             return e.code, {}

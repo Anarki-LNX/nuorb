@@ -1366,27 +1366,71 @@ def parse_sse(lines: Iterable[bytes]) -> Iterator[dict]:
 
 
 class HttpTransport:
-    """Echter Transport (urllib, Bearer API_SERVER_KEY, nur 127.0.0.1). In Unit-Tests nie benutzt."""
+    """Echter Transport (http.client, Bearer API_SERVER_KEY, nur die lokale Schnittstelle).
 
-    def __init__(self, base: str = "http://127.0.0.1:8642", key: str | Callable[[], str] = "", timeout: float = 30.0):
-        if not re.fullmatch(r"http://(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}", base):
+    Bewusst http.client und nicht urllib.request (Review Welle 3 W4): http.client liest keine Proxy-Variablen aus der
+    Umgebung und folgt keiner Weiterleitung. Der Bearer geht so nur an die Adresse aus base, über genau eine
+    Verbindung je Anfrage (kein automatischer Neuaufbau). 3xx ist ein Fehler wie jeder andere Status außer 2xx.
+
+    listener_check (Review Gate D G2): vor JEDER Anfrage mit dem Port aufgerufen, noch vor dem Verbinden.
+    peer_check (Review Welle 3 W9): nach dem Verbinden mit dem verbundenen Socket aufgerufen, bevor der Schlüssel
+    gelesen und auf GENAU diesem Socket gesendet wird. Nur sie schließt das Fenster zwischen Prüfung und Verbindung.
+    Gibt eine der beiden einen Grund zurück (fremde uid, nichts lauscht, nicht prüfbar) oder scheitert sie, geht der
+    Schlüssel nicht raus (TransportError, definite=False wie bei einem Netzfehler: nichts wurde gesendet, die Aufgabe
+    bleibt fortsetzbar)."""
+
+    def __init__(self, base: str = "http://127.0.0.1:8642", key: str | Callable[[], str] = "", timeout: float = 30.0,
+                 listener_check: Callable[[int], str | None] | None = None,
+                 peer_check: Callable[[Any], str | None] | None = None):
+        m = re.fullmatch(r"http://(127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})", base)
+        if not m:
             raise ValueError("Hermes-API nur über die lokale Schnittstelle")
         self.base, self.key, self.timeout = base, key, timeout
+        # localhost ohne Namensauflösung: immer 127.0.0.1 (darauf bezieht sich auch listener_check)
+        self.host = "::1" if m.group(1) == "[::1]" else "127.0.0.1"
+        self.port, self.listener_check, self.peer_check = int(m.group(2)), listener_check, peer_check
+
+    @staticmethod
+    def _refuse(check: Callable[[Any], str | None] | None, arg: Any) -> None:
+        """Prüfung ausführen; Grund oder Fehler der Prüfung selbst: TransportError (fail closed)."""
+        if check is None:
+            return
+        try:
+            why = check(arg)
+        except Exception as exc:   # noqa: BLE001
+            why = f"check failed ({exc.__class__.__name__})"
+        if why:
+            raise TransportError(f"Schlüssel nicht gesendet: {why}")
 
     def _req(self, method: str, path: str, body: dict | None = None, headers: dict | None = None,
              stream: bool = False):
-        import urllib.error
-        import urllib.request
-        key = self.key() if callable(self.key) else self.key
-        h = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", **(headers or {})}
-        req = urllib.request.Request(self.base + path, method=method, headers=h,
-                                     data=None if body is None else json.dumps(body).encode())
+        import http.client
+        self._refuse(self.listener_check, self.port)
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
         try:
-            resp = urllib.request.urlopen(req, timeout=None if stream else self.timeout)  # noqa: S310 (lokal geprüft)
-        except urllib.error.HTTPError as exc:
-            raise TransportError(f"HTTP {exc.code}", definite=400 <= exc.code < 500, status=exc.code) from None
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            conn.connect()
+            conn.auto_open = 0   # nie still neu verbinden: das wäre eine ungeprüfte Verbindung
+            self._refuse(self.peer_check, conn.sock)
+            conn.sock.settimeout(None if stream else self.timeout)
+            key = self.key() if callable(self.key) else self.key
+            h = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Connection": "close",
+                 **(headers or {})}
+            conn.request(method, path, body=None if body is None else json.dumps(body).encode(), headers=h)
+            resp = conn.getresponse()
+            if not 200 <= resp.status < 300:
+                resp.close()
+                raise TransportError(f"HTTP {resp.status}", definite=400 <= resp.status < 500, status=resp.status)
+        except (OSError, http.client.HTTPException) as exc:
+            conn.close()
             raise TransportError(f"Netzfehler: {exc}") from None
+        except BaseException:
+            conn.close()
+            raise
+        if conn.sock is not None:
+            # Server ohne „Connection: close“: nur den Socket freigeben, nicht conn.close() (schlösse auch resp).
+            # Die Antwort liest über ihren eigenen Deskriptor weiter, bis resp geschlossen wird (wie in urllib).
+            conn.sock.close()
+            conn.sock = None
         if stream:
             return resp
         with resp:

@@ -44,8 +44,8 @@ Entscheidungen des Leads (PK6-Folge, 2026-11-29):
      nuorb_fsops.init an (nuorb 0700), ebenso projects/ und projects/known_hosts/ (Layout). Abweichung vom Vorschlag
      /opt/nuorb-workspace: das Dateisystem des Images ist schreibgeschützt (compose.yaml read_only), darum liegt die
      Wurzel im Zustands-Volume unter /opt/nuorb-state/workspace (gleiche Platte, eigener Ordner, nuorb 0700).
-  2. Das Volume *_sandbox_work ist im NuOrb-Container NUR lesend unter /opt/nuorb-sandbox-work eingehängt
-     (sandbox/compose.sandbox.yaml). Prüfung und Details gehen damit am Deskriptor (verified: true). Ordner in der
+  2. Das Volume *_sandbox_work ist im NuOrb-Container NUR lesend unter /opt/nuorb-sbx/work eingehängt
+     (sandbox/compose.sandbox.yaml; Elternordner im Image root:nuorb 0750, Review Gate D G5). Prüfung und Details gehen damit am Deskriptor (verified: true). Ordner in der
      Sandbox legt später der Coding-Agent über ssh als coder an (PK2); hier entsteht nur der Registereintrag mit dem
      Hinweis „wird beim ersten Lauf angelegt“ (pending). Sobald der Ordner da ist, merkt sich das Register seine Inode.
   3. Rechte für coder auf neu angelegten Ordnern: entfällt vorerst (NuOrb legt in der Sandbox nichts an).
@@ -81,7 +81,7 @@ REG_FILE = "registry.json"
 KH_DIR = "known_hosts"
 _STATE_ROOT = os.environ.get("NUORB_STATE_ROOT", "/opt/nuorb-state")
 LOCAL_ROOT = os.environ.get("NUORB_WORKSPACE_ROOT", _STATE_ROOT + "/workspace")
-SANDBOX_ROOT = os.environ.get("NUORB_SANDBOX_WORKSPACE", "/opt/nuorb-sandbox-work")
+SANDBOX_ROOT = os.environ.get("NUORB_SANDBOX_WORKSPACE", "/opt/nuorb-sbx/work")
 DEFAULT_KIND = "sandbox"
 CODING_HASH = "#coding/{id}"
 

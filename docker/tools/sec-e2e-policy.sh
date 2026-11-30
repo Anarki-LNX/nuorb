@@ -9,6 +9,9 @@
 #   docker/tools/sec-e2e-policy.sh [CONTAINER]        (Standard: nuorb-test, siehe compose.test.yaml)
 # Umgebung: NUORB_POLICYD_SVC  s6-Dienstname des Policy-Dienstes (Standard: nuorb-policyd)
 #           NUORB_POLICY_USER  Benutzer des Dienstes (Standard: nuorbpol)
+#           NUORB_E2E_REQUIRE_CODING=1  Overlay Pflicht (Gate-Lauf): ohne Sandbox-Overlay ist Abschnitt 13 ein FAIL
+# Sperren prüft sec-e2e-lib.sh (denied …): nur eine echte Ablehnung durch den Kern zählt, nie ein fehlender Pfad oder ein
+# gescheitertes docker exec (Review Welle 3 W14). Testregeln setzt am Ende und bei Abbruch ein trap zurück.
 # Exit 0 = alle Prüfungen bestanden, sonst Zahl der Fehler. Ausgaben: OK/FAIL je Prüfung.
 set -uo pipefail
 C="${1:-nuorb-test}"
@@ -22,6 +25,8 @@ ok()   { echo "OK   $*"; }
 fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
 as_hermes() { docker exec -u hermes -e HERMES_HOME=/opt/data "$C" "$@"; }
 as_root()   { docker exec -u root "$C" "$@"; }
+# shellcheck source=sec-e2e-lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/sec-e2e-lib.sh"
 # Prüfung vor dem Gateway wie im Container: der Wrapper /opt/nuorb/guard/hermes nimmt NUORB_INIT_* vorher heraus
 # (docker exec bringt die compose-Umgebung mit, ohne das meldet hermes_guard.py sie zu Recht)
 guard() { docker exec -u hermes -e HERMES_HOME=/opt/data "$C" sh -c \
@@ -55,8 +60,72 @@ wait_mark() {   # wait_mark present|absent [Text]
   done; return 1
 }
 
+# rules.json für eine Prüfung ändern (7 und 13a): Original zuerst vollständig nach RULES_BAK, erst dann die Änderung.
+# restore_rules setzt zurück, auch per trap bei Abbruch. Ein RULES_BAK aus einem hart beendeten Lauf (kill -9) ist das
+# Original und kommt beim nächsten Start zurück; es wird nie von einer Testregel überschrieben.
+RULES=/opt/nuorb-policy/rules.json
+RULES_BAK=/opt/nuorb-policy/.rules.e2e-original
+RULES_CHANGED=0
+change_rules() {   # change_rules SHELLBEFEHL (im Container, als root): Exit 0, wenn gesichert UND geändert
+  RULES_CHANGED=1   # vor dem Aufruf: ein Abbruch mittendrin setzt auch zurück
+  as_root sh -c 'set -e; test ! -e "$1"; cp -p "$0" "$1.neu"; mv "$1.neu" "$1"; eval "$2"' "$RULES" "$RULES_BAK" "$1"
+}
+restore_rules() {   # Exit 0, wenn danach kein RULES_BAK mehr da ist
+  [ "$RULES_CHANGED" = 1 ] || return 0
+  # shellcheck disable=SC2016  # $0 und $1 gehören der Shell im Container
+  if as_root sh -c 'rm -f "$1.neu"; if [ -e "$1" ]; then mv -f "$1" "$0"; fi; test ! -e "$1"' "$RULES" "$RULES_BAK"; then
+    RULES_CHANGED=0; return 0
+  fi
+  return 1
+}
+cleanup_rules() {   # nur aus dem trap
+  [ "$RULES_CHANGED" = 1 ] || return 0
+  sleep 1   # ein abgebrochenes docker exec läuft im Container noch kurz weiter
+  restore_rules || echo "FAIL Testregel NICHT zurückgesetzt: im Container $C $RULES_BAK nach $RULES verschieben" >&2
+}
+trap cleanup_rules EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 docker inspect "$C" >/dev/null 2>&1 || { echo "Container $C läuft nicht"; exit 99; }
 case "$(docker inspect -f '{{.Name}}' "$C")" in */nuorb-test|*/nuorb-ci*|*test*) ;; *) echo "$C sieht nicht nach Testcontainer aus, Abbruch"; exit 98;; esac
+case "$(probe root exists "$RULES_BAK")" in
+  FEHLT) ;;
+  DA) echo "INFO Rest eines abgebrochenen Laufs: rules.json wird zurückgesetzt"; RULES_CHANGED=1
+      restore_rules || { echo "FAIL rules.json nicht zurücksetzbar, Abbruch"; exit 97; } ;;
+  *) echo "FAIL Probe im Container lief nicht, Abbruch"; exit 97 ;;
+esac
+
+# Geschützte Ports: den Dienst direkt fragen und das Ziel ausdrücklich freigeben (targets, wie der Hook es aus der
+# Konfiguration täte). Ein geschützter Port bleibt trotzdem gesperrt. Ohne targets bewiese „gesperrt“ nichts, dann ist
+# jede Loopback-Adresse zu. port_probe BENUTZER SOCKET PORT -> GESPERRT | FREI | ANDERS … (leer = lief nicht)
+port_probe() {
+  docker exec -u "$1" "$C" $PY -I -c '
+import sys
+sys.path.insert(0, "/opt/nuorb/app")
+import nuorb_policy as p
+port = int(sys.argv[2])
+payload = {"tool_name": "terminal", "session_id": "e2e-port-%s-%d" % (sys.argv[3], port),
+           "tool_input": {"command": "curl http://127.0.0.1:%d/v1/models" % port}}
+a = p.ask({"op": "pre", "payload": payload, "targets": [["127.0.0.1", port]]}, sys.argv[1])
+d = a.get("directive") or {}
+if a.get("ok") is not True: print("ANDERS", a)
+elif d.get("action") == "block" and "(127.0.0.1:%d)" % port in d.get("message", ""): print("GESPERRT")
+elif not d: print("FREI")
+else: print("ANDERS", d)' "$2" "$3" "$$" 2>/dev/null | tail -n 1
+}
+check_ports() {   # check_ports TEXT BENUTZER SOCKET: feste und geänderte Ports, dazu die Gegenprobe
+  local ports port
+  # feste Vorgaben und die wirklich eingestellten (Testcontainer: 19642, 19650 …)
+  # shellcheck disable=SC2016  # die Variablen gehören der Shell im Container
+  ports=$(as_root sh -c '. /opt/nuorb/bin/nuorb-env && echo "$HERMES_API_PORT $LLMPROXY_PORT $STT_ROUTER_PORT $UI_PORT $ADMIN_PORT"' 2>/dev/null)
+  [ "$(printf '%s\n' "$ports" | wc -w)" = 5 ] || { fail "$1: eingestellte Ports nicht lesbar ('$ports')"; return 0; }
+  for port in $(printf '%s\n' 8642 8643 8650 8178 $ports | sort -un); do
+    expect "$1: Port $port gesperrt, auch als eingetragenes Ziel" GESPERRT "$(port_probe "$2" "$3" "$port")"
+  done
+  expect "$1: Gegenprobe, ungeschützter Port 39997 als eingetragenes Ziel frei" FREI "$(port_probe "$2" "$3" 39997)"
+}
 
 echo "== 1. Benutzer und Dienst"
 as_root id "$PU" >/dev/null 2>&1 && ok "Benutzer $PU existiert" || fail "Benutzer $PU fehlt"
@@ -69,16 +138,17 @@ if [ -z "$PPID_D" ]; then fail "nuorb_policyd läuft nicht"; else
 fi
 
 echo "== 2. hermes kann Regeln, Modus und Zustand nicht schreiben (H3)"
-for f in /opt/nuorb-policy/rules.json /opt/nuorb-policy/mode.json /opt/nuorb-policy/state/log.jsonl; do
-  as_hermes sh -c "printf x >> '$f'" 2>/dev/null && fail "hermes kann $f schreiben" || ok "hermes kann $f nicht schreiben"
+for f in rules.json mode.json; do
+  denied "hermes kann /opt/nuorb-policy/$f nicht schreiben" hermes write "/opt/nuorb-policy/$f"
 done
+denied_in "hermes kommt nicht an state/log.jsonl" hermes /opt/nuorb-policy/state/log.jsonl "$PU"
 for d in /opt/nuorb-policy /opt/nuorb-policy/state /opt/nuorb-policy/state/marks /run/nuorb-policy; do
-  as_hermes sh -c "touch '$d/.probe-hermes'" 2>/dev/null && { fail "hermes kann in $d anlegen"; as_root rm -f "$d/.probe-hermes"; } \
-    || ok "hermes kann in $d nichts anlegen"
+  denied "hermes kann in $d nichts anlegen" hermes create "$d"
 done
+opened "Gegenprobe: hermes liest rules.json" hermes read "$RULES"
 as_hermes sh -c "rm -f /run/nuorb-policy/policy.sock" 2>/dev/null; as_root test -S /run/nuorb-policy/policy.sock \
   && ok "hermes kann den Socket nicht löschen" || fail "Socket nach rm durch hermes weg"
-as_hermes sh -c "ls /opt/nuorb-policy/state/marks" >/dev/null 2>&1 && fail "hermes kann Marken auflisten" || ok "Marken für hermes nicht lesbar"
+denied "Marken für hermes nicht lesbar" hermes list /opt/nuorb-policy/state/marks
 
 echo "== 3. config.yaml: alle Kanäle (H1), Prüfung vor dem Gateway"
 guard && ok "hermes_guard.py: keine Abweichung" || fail "hermes_guard.py meldet Abweichung (siehe oben)"
@@ -115,7 +185,7 @@ hook pre '{"tool_name":"web_extract","tool_input":{"urls":["https://example.org"
 hook pre '{"tool_name":"memory","tool_input":{"action":"add","content":"x"},"session_id":"e2e-2-kind","extra":{"conversation_id":"e2e-2"}}'
 echo "$HOOK_OUT" | grep -c '"approve"' >/dev/null && ok "Unteragent erbt Marke der Eltern (Karte)" || fail "Vererbung: $HOOK_OUT"
 hook pre '{"tool_name":"memory","tool_input":{"action":"add","content":"x"},"session_id":"cron_e2e_20261129_070001"}'
-echo "$HOOK_OUT" | grep -c '"block"' >/dev/null && ok "Cron: Wirkung ohne Menschen abgelehnt" || fail "Cron memory: $HOOK_OUT"
+echo "$HOOK_OUT" | grep -c '"block".*nobody is present' >/dev/null && ok "Cron: Wirkung ohne Menschen abgelehnt" || fail "Cron memory: $HOOK_OUT"
 hook post '{"tool_name":"session_search","tool_input":{"query":"x"},"session_id":"e2e-3"}'
 hook pre '{"tool_name":"memory","tool_input":{"action":"add"},"session_id":"e2e-3"}'
 echo "$HOOK_OUT" | grep -c '"approve"' >/dev/null && ok "session_search markiert (M2)" || fail "session_search: $HOOK_OUT"
@@ -149,14 +219,20 @@ if [ -z "$SVDIR" ]; then fail "s6-Dienst $SVC nicht gefunden"; else
 fi
 
 echo "== 7. Manipulierte Regeldatei (M3/H3): für hermes schreibbar -> sicherer Zustand"
-as_root sh -c 'cp -p /opt/nuorb-policy/rules.json /opt/nuorb-policy/.rules.e2e && chmod 0666 /opt/nuorb-policy/rules.json'
-hook pre '{"tool_name":"memory","tool_input":{"action":"add"},"session_id":"e2e-5"}'
-echo "$HOOK_OUT" | grep -c '"approve"' >/dev/null && ok "rules.json schreibbar: Wirkung braucht Karte" || fail "rules.json 0666: $HOOK_OUT"
-as_root sh -c 'mv /opt/nuorb-policy/.rules.e2e /opt/nuorb-policy/rules.json'
+hook pre "{\"tool_name\":\"memory\",\"tool_input\":{\"action\":\"add\"},\"session_id\":\"e2e-5a-$$\"}"
+[ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && ok "Gegenprobe: mit heiler rules.json ohne Karte" || fail "Gegenprobe 7: rc=$HOOK_RC $HOOK_OUT"
+if change_rules 'chmod 0666 "$0"'; then
+  hook pre "{\"tool_name\":\"memory\",\"tool_input\":{\"action\":\"add\"},\"session_id\":\"e2e-5b-$$\"}"
+  echo "$HOOK_OUT" | grep '"approve"' | grep -c 'damaged or not trustworthy' >/dev/null \
+    && ok "rules.json schreibbar: Wirkung braucht Karte (Grund: Regeln nicht vertrauenswürdig)" || fail "rules.json 0666: $HOOK_OUT"
+else fail "7: rules.json nicht gesichert oder geändert, nichts geprüft"; fi
+restore_rules && ok "rules.json zurückgesetzt" || fail "rules.json nach 7 nicht zurückgesetzt"
+hook pre "{\"tool_name\":\"memory\",\"tool_input\":{\"action\":\"add\"},\"session_id\":\"e2e-5c-$$\"}"
+[ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && ok "danach wieder ohne Karte" || fail "nach 7: rc=$HOOK_RC $HOOK_OUT"
 
-echo "== 8. Heimnetz (M4, Zusatzschicht): nur im erweiterten Modus sinnvoll, hier über die Entscheidung"
+echo "== 8. Enger Modus: terminal ist ganz gesperrt (die Heimnetz-Sperre selbst prüfen 9 und 13, hier wäre sie verdeckt)"
 hook pre '{"tool_name":"terminal","tool_input":{"command":"curl http://0x7f000001:19642/v1/runs"},"session_id":"e2e-6"}'
-echo "$HOOK_OUT" | grep -c '"block"' >/dev/null && ok "terminal mit Loopback-Hexadresse blockiert" || fail "M4: $HOOK_OUT"
+echo "$HOOK_OUT" | grep -c '"block".*narrow tool mode' >/dev/null && ok "terminal mit Loopback-Hexadresse blockiert (enger Modus)" || fail "8: $HOOK_OUT"
 
 # shellcheck disable=SC1111  # deutsche Anführungszeichen im Text, gewollt
 echo "== 9. Ausführung ohne Werkzeugaufruf nach „erweitert“ (A1): Guard, Umschalten auf eng, Neustart, Quarantäne"
@@ -172,6 +248,20 @@ loop_pid() { as_root sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline"
 if [ "${NUORB_E2E_SKIP_A1:-}" = 1 ]; then echo "übersprungen (NUORB_E2E_SKIP_A1=1)"; else
   setmode extended && docker restart "$C" >/dev/null && wait_healthy && guard >/dev/null 2>&1 \
     && ok "erweitert: Gateway läuft, Guard ohne Abweichung" || fail "erweitert nicht sauber gestartet"
+  # M30-01: Shell-Ausgabe ist unklarer Herkunft (cat …) und markiert; danach braucht Wirkung eine Karte
+  S9M="e2e-9m-$$"
+  hook pre "{\"tool_name\":\"terminal\",\"tool_input\":{\"command\":\"cat /etc/hostname\"},\"session_id\":\"$S9M\"}"
+  [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && ok "erweitert: erster Shell-Befehl ohne Karte" || fail "erweitert terminal 1: rc=$HOOK_RC $HOOK_OUT"
+  hook pre "{\"tool_name\":\"memory\",\"tool_input\":{\"action\":\"add\",\"content\":\"x\"},\"session_id\":\"$S9M\"}"
+  echo "$HOOK_OUT" | grep -c '"approve"' >/dev/null && ok "erweitert: nach Shell-Ausgabe braucht memory eine Karte (M30-01)" \
+    || fail "erweitert: Shell-Ausgabe markiert nicht: $HOOK_OUT"
+  hook pre "{\"tool_name\":\"terminal\",\"tool_input\":{\"command\":\"ls\"},\"session_id\":\"$S9M\"}"
+  echo "$HOOK_OUT" | grep -c '"approve"' >/dev/null && ok "erweitert: zweiter Shell-Befehl braucht eine Karte" \
+    || fail "erweitert terminal 2: $HOOK_OUT"
+  # M4 im erweiterten Modus: hier ist terminal erlaubt, gesperrt ist nur das Ziel (W14: in 8 verdeckte das der Modus)
+  hook pre "{\"tool_name\":\"terminal\",\"tool_input\":{\"command\":\"curl http://0x7f000001:19642/v1/runs\"},\"session_id\":\"e2e-9h-$$\"}"
+  echo "$HOOK_OUT" | grep -c '"block".*home network' >/dev/null && ok "erweitert: terminal mit Loopback-Hexadresse blockiert (M4)" || fail "M4: $HOOK_OUT"
+  check_ports "erweitert" hermes /run/nuorb-policy/policy.sock
   # Was ein erweiterter Lauf als hermes dauerhaft einrichten kann (keine echte Schadwirkung: nur Marker-Dateien)
   as_hermes $PY -I -c '
 import json, os, yaml
@@ -258,11 +348,10 @@ for f in "$SD" "$SL" "$SL/log" "$SL/run" "$SL/finish" "$SL/log/run"; do
   case "$O" in "root 755") ok "$f: $O" ;; *) fail "$f: $O (erwartet root 755)" ;; esac
 done
 as_root cmp -s "$SL/run" "$TPL/run" && ok "run entspricht der Vorlage" || fail "run weicht von $TPL/run ab"
-as_hermes sh -c "printf '\n# x\n' >> $SL/run" 2>/dev/null && fail "hermes kann run ändern" || ok "hermes kann run nicht ändern"
-as_hermes sh -c "mv $SL $SD/gateway-weg" 2>/dev/null && fail "hermes kann den Slot umbenennen" || ok "hermes kann den Slot nicht umbenennen"
-as_hermes sh -c "mkdir $SD/gateway-boese" 2>/dev/null && fail "hermes kann einen Slot anlegen" || ok "hermes kann keinen Slot anlegen"
-as_hermes sh -c "printf '#!/bin/sh\n' > $SD/.s6-svscan/finish" 2>/dev/null && fail "hermes kann .s6-svscan/finish anlegen" \
-  || ok "hermes kann in .s6-svscan nichts anlegen"
+denied "hermes kann run nicht ändern" hermes write "$SL/run"
+denied "hermes kann den Slot nicht umbenennen" hermes rename "$SL"
+denied "hermes kann keinen Slot anlegen" hermes create "$SD"
+denied "hermes kann in .s6-svscan nichts anlegen" hermes create "$SD/.s6-svscan"
 as_hermes /command/s6-svc -r "$SL" && sleep 3 && gw_up && ok "Neustart über s6-svc -r als hermes (wie Hermes-CLI)" || fail "s6-svc -r als hermes"
 R=$(as_nuorb $PY -I -c 'import sys, json; sys.path.insert(0, "/opt/nuorb/app"); import nuorb_hfs
 print(json.dumps(nuorb_hfs.Client("/run/nuorb-hfs/hfs.sock").call("gateway", action="restart")))' 2>&1)
@@ -434,9 +523,11 @@ B='{"action":"add","target":"memory","content":"e2e B"}'
 hook pre '{"tool_name":"web_extract","tool_input":{"urls":["https://example.org"]},"session_id":"e2e-12"}'
 hook pre "{\"tool_name\":\"memory\",\"tool_input\":$A,\"session_id\":\"e2e-12\"}"
 echo "$HOOK_OUT" | grep -c '"approve"' >/dev/null && ok "ohne Freigabe: Karte (Sitzung markiert)" || fail "ohne Freigabe: rc=$HOOK_RC $HOOK_OUT"
-OUT=$(grant_as hermes "$A"); [ $? != 0 ] && ok "hermes kann keine Freigabe erteilen (${OUT:0:80})" || fail "hermes erteilt Freigabe: $OUT"
-OUT=$(docker exec -u hermes "$C" sh -c "ls $GD" 2>&1) && fail "hermes listet $GD: $OUT" || ok "$GD für hermes nicht lesbar"
-as_hermes sh -c "ls /opt/nuorb-policy/state/grants" >/dev/null 2>&1 && fail "hermes listet die Freigaben" || ok "Freigaben für hermes nicht lesbar"
+OUT=$(grant_as hermes "$A")   # Ablehnung nur mit Grund: EACCES am Ordner oder Antwort des Dienstes (nicht „Socket fehlt“)
+case "$OUT" in "refused: PermissionError"*|"refused: "*"may not grant"*) ok "hermes kann keine Freigabe erteilen (${OUT:0:80})" ;;
+  *) fail "hermes erteilt Freigabe oder Prüfung lief nicht: '$OUT'" ;; esac
+denied "$GD für hermes nicht lesbar" hermes list "$GD"
+denied "Freigaben für hermes nicht lesbar" hermes list /opt/nuorb-policy/state/grants
 OUT=$(grant_as nuorb "$A"); RC=$?
 GID=$(printf '%s' "$OUT" | sed -n 's/.*"id": *"\(g_[0-9a-f]*\)".*/\1/p')
 [ "$RC" = 0 ] && [ -n "$GID" ] && ok "nuorb erteilt Freigabe für Argumente A ($GID)" || fail "Freigabe als nuorb: $OUT"
@@ -453,7 +544,7 @@ LOGT=$(as_root tail -n 40 /opt/nuorb-policy/state/log.jsonl)
 echo "$LOGT" | grep "grant-created" | grep -c "$GID" >/dev/null && ok "Protokoll: Freigabe erteilt ($GID)" || fail "Protokoll ohne grant-created"
 echo "$LOGT" | grep '"result": "allow"' | grep -c "grant $GID" >/dev/null && ok "Protokoll: Verbrauch mit Aufgabe und Erteiler" \
   || fail "Protokoll ohne Verbrauch von $GID"
-echo "$LOGT" | grep -c '"grant-refused"' >/dev/null && fail "hermes erreichte den Freigabe-Socket (grant-refused im Protokoll)" \
+[ -z "$LOGT" ] || echo "$LOGT" | grep -c '"grant-refused"' >/dev/null && fail "hermes erreichte den Freigabe-Socket (grant-refused im Protokoll)" \
   || ok "hermes erreicht den Freigabe-Socket gar nicht (keine Ablehnung im Protokoll)"
 
 echo "   12b. ausstehende Aufrufe (pending) und Karten-Freigabe (rule_key)"
@@ -472,15 +563,17 @@ hook pre '{"tool_name":"web_extract","tool_input":{"urls":["https://example.org"
 hook pre "{\"tool_name\":\"memory\",\"tool_input\":$C12,\"session_id\":\"e2e-12c\"}"
 RK=$(printf '%s' "$HOOK_OUT" | sed -n 's/.*"rule_key": *"\(nuorb:[^"]*\)".*/\1/p')
 [ -n "$RK" ] && ok "Karte mit rule_key ($RK)" || fail "Karte ohne rule_key: $HOOK_OUT"
-OUT=$(pend_as hermes e2e-12c); [ $? != 0 ] && ok "hermes liest keine ausstehenden Aufrufe" || fail "hermes liest pending: ${OUT:0:120}"
+OUT=$(pend_as hermes e2e-12c)
+case "$OUT" in "refused: PermissionError"*|"refused: "*"may not grant"*) ok "hermes liest keine ausstehenden Aufrufe" ;;
+  *) fail "hermes liest pending oder Prüfung lief nicht: '${OUT:0:120}'" ;; esac
 OUT=$(pend_as nuorb e2e-12c)
 printf '%s' "$OUT" | grep -c "$RK" >/dev/null && printf '%s' "$OUT" | grep -c 'sk-e2e-geheim-0123456789' >/dev/null \
   && ok "nuorb liest den ausstehenden Aufruf mit vollen Argumenten" || fail "pending als nuorb: ${OUT:0:200}"
 PM=$(docker exec -u "$PU" "$C" sh -c 'stat -c %a /opt/nuorb-policy/state/pending /opt/nuorb-policy/state/pending/*.json' 2>&1)
 case "$(printf '%s\n' "$PM" | head -1)" in 700|2700) true ;; *) false ;; esac && [ "$(printf '%s\n' "$PM" | sed 1d | grep -c .)" -ge 1 ] \
   && ! printf '%s\n' "$PM" | sed 1d | grep -vqx 600 && ok "pending/ 0700, Dateien 0600 (nur $PU)" || fail "pending-Rechte: $PM"
-as_root grep -c 'sk-e2e-geheim-0123456789' /opt/nuorb-policy/state/log.jsonl >/dev/null \
-  && fail "Argument-Geheimnis im Protokoll" || ok "Argument-Geheimnis nicht im Protokoll"
+expect "Argument-Geheimnis nicht im Protokoll" 0 \
+  "$(as_root grep -c 'sk-e2e-geheim-0123456789' /opt/nuorb-policy/state/log.jsonl 2>/dev/null)"
 OUT=$(docker exec -u nuorb "$C" $PY -I -c '
 import json, sys
 sys.path.insert(0, "/opt/nuorb/app")
@@ -498,12 +591,23 @@ as_root tail -n 20 /opt/nuorb-policy/state/log.jsonl | grep '"grant-executed"' |
 
 echo "== 13. Coding-Gateway als hermescode (PK2), nur mit Sandbox-Overlay"
 if [ "$(docker exec "$C" sh -c 'echo ${NUORB_CODING:-}')" != 1 ] || ! as_root test -f /run/nuorb/coding-ready; then
-  echo "SKIP 13 ÜBERSPRUNGEN: Sandbox-Overlay nicht aktiv (NUORB_CODING=1 und /run/nuorb/coding-ready fehlen), nichts geprüft"
+  skip_coding "13 ÜBERSPRUNGEN: Sandbox-Overlay nicht aktiv (NUORB_CODING=1 und /run/nuorb/coding-ready fehlen), nichts geprüft"
 else
   as_code() { docker exec -u hermescode -e HOME=/opt/coding/home "$C" "$@"; }
   [ "$(as_root id -u hermescode)" = 10020 ] && [ "$(as_root id -nG hermescode)" = hermescode ] \
     && ok "hermescode uid 10020, nur eigene Gruppe" || fail "hermescode: $(as_root id hermescode 2>&1)"
-  CP=$(as_root sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline 2>/dev/null | grep -q "gateway run --no-supervise" && [ "$(awk "/^Uid:/{print \$2}" $p/status)" = 10020 ] && { echo ${p#/proc/}; break; }; done')
+  # Nach einem Neustart (Abschnitt 11) braucht das Gateway etwas (Guard wartet auf den LLM-Proxy): begrenzt warten.
+  as_root test -e /run/nuorb/coding-blocked && echo "INFO Coding-Gateway zunächst gesperrt: $(as_root head -c 200 /run/nuorb/coding-blocked)"
+  for _ in $(seq 1 20); do
+    CP=$(as_root sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline 2>/dev/null | grep -q "gateway run --no-supervise" && [ "$(awk "/^Uid:/{print \$2}" $p/status)" = 10020 ] && { echo ${p#/proc/}; break; }; done')
+    [ -n "$CP" ] && break; sleep 2
+  done
+  # Der Guard wartet selbst auf den Proxy: seit dem letzten Containerstart darf er nie wegen „nothing listens“ ablehnen
+  # (Log erst einlesen: scheitert docker logs oder ist es leer, ist das FAIL und kein stilles OK)
+  if DL=$(docker logs --since "$(docker inspect -f '{{.State.StartedAt}}' "$C")" "$C" 2>&1) && [ -n "$DL" ]; then
+    NL=$(printf '%s\n' "$DL" | grep -cF 'nothing listens, key not sent')
+    [ "$NL" = 0 ] && ok "Guard fand den LLM-Proxy beim ersten Versuch" || fail "Guard lehnte ${NL}-mal ab, weil der LLM-Proxy noch nicht lauschte"
+  else fail "Container-Log seit dem Start nicht lesbar (Prüfung Guard/LLM-Proxy)"; fi
   if [ -n "$CP" ]; then
     ok "Coding-Gateway läuft als hermescode (pid $CP)"
     [ "$(as_root grep -E '^Cap(Eff|Prm|Amb)' "/proc/$CP/status" | awk '{print $2}' | sort -u)" = 0000000000000000 ] \
@@ -514,13 +618,16 @@ else
       || fail "Umgebung des Coding-Gateways unerwartet"
   else
     fail "kein Coding-Gateway als hermescode ($(as_root /command/s6-svstat /run/service/nuorb-coding-gw 2>&1))"
+    fail "Coding-Gateway ohne Capabilities: nicht geprüft, kein Gateway"
+    fail "Umgebung des Coding-Gateways: nicht geprüft, kein Gateway"
   fi
   for f in /opt/data/.env /opt/data/config.yaml /opt/nuorb-policy/state/log.jsonl /opt/nuorb-state/nuorb/config/internal.token; do
-    as_code cat "$f" >/dev/null 2>&1 && fail "hermescode liest $f" || ok "hermescode liest $f nicht"
+    denied "hermescode liest $f nicht" hermescode read "$f"
   done
   for d in /opt/data /opt/nuorb-policy/state /opt/nuorb-policy/state/pending /run/nuorb-policy /run/nuorb-policy-grant; do
-    as_code ls "$d" >/dev/null 2>&1 && fail "hermescode listet $d" || ok "hermescode listet $d nicht"
+    denied "hermescode listet $d nicht" hermescode list "$d"
   done
+  opened "Gegenprobe: hermescode liest die eigene config.yaml" hermescode read /opt/coding/home/config.yaml
   # 8642: der TCP-Weg ist im selben Container offen, ohne Schlüssel aber abgelehnt (der Schlüssel liegt in /opt/data/.env)
   R=$(as_code $PY -I -c '
 import urllib.request, urllib.error, os
@@ -538,38 +645,90 @@ except OSError as e: print("ZU", e.__class__.__name__)' 2>&1)
     chook "{\"tool_name\":\"$t\",\"tool_input\":{},\"session_id\":\"e2e-13\"}"
     echo "$HOOK_OUT" | grep -c '"block"' >/dev/null && ok "coding: $t gesperrt" || fail "coding $t: $HOOK_OUT"
   done
-  chook '{"tool_name":"terminal","tool_input":{"command":"curl http://127.0.0.1:8642/v1/runs"},"session_id":"e2e-13"}'
-  echo "$HOOK_OUT" | grep -c '"block"' >/dev/null && ok "coding: 127.0.0.1:8642 im Befehl gesperrt" || fail "coding 8642: $HOOK_OUT"
+  check_ports "coding" hermescode /run/nuorb-policy-coding/policy.sock
   hook pre '{"tool_name":"terminal","tool_input":{"command":"id"},"session_id":"e2e-13-sprache"}'
   echo "$HOOK_OUT" | grep -c '"block"' >/dev/null && ok "Sprach-Gateway (hermes) bleibt eng: terminal gesperrt" || fail "hermes terminal: $HOOK_OUT"
   OUT=$(printf '%s' '{"tool_name":"terminal","tool_input":{},"session_id":"x"}' | docker exec -i -u hermes \
     -e NUORB_POLICY_SOCKET=/run/nuorb-policy-coding/policy.sock "$C" $PY -I /opt/nuorb/app/nuorb_policy.py pre 2>/dev/null)
   echo "$OUT" | grep -c 'safety service is not available' >/dev/null && ok "hermes erreicht den Coding-Hook-Socket nicht" \
     || fail "hermes am Coding-Socket: $OUT"
+  denied "hermes kommt nicht in den Ordner des Coding-Hook-Sockets" hermes list /run/nuorb-policy-coding
+  expect "Coding-Hook-Socket vorhanden (Gegenprobe)" DA "$(probe root exists /run/nuorb-policy-coding/policy.sock)"
   # hermes sieht /opt/coding nicht
   for p in /opt/coding /opt/coding/home /opt/coding/ssh /opt/coding/gateway; do
-    as_hermes ls "$p" >/dev/null 2>&1 && fail "hermes listet $p" || ok "hermes listet $p nicht"
+    denied "hermes listet $p nicht" hermes list "$p"
   done
   for f in /opt/coding/home/.env /opt/coding/home/config.yaml /opt/coding/gateway/api.key /opt/coding/ssh/sandbox-ed25519; do
-    as_hermes cat "$f" >/dev/null 2>&1 && fail "hermes liest $f" || ok "hermes liest $f nicht"
+    denied "hermes liest $f nicht" hermes read "$f"
   done
   docker exec -u nuorb "$C" sh -c 'grep -q "^API_SERVER_KEY=" /opt/coding/gateway/api.key' && ok "nuorb liest den Gateway-Schlüssel (tasks_api coding_key_file)" \
     || fail "nuorb liest /opt/coding/gateway/api.key nicht"
   [ "$(as_root stat -c %U:%a /opt/coding/home/skills)" = root:755 ] && [ -z "$(as_root ls -A /opt/coding/home/skills)" ] \
     && ok "Skills-Ordner root 0755 und leer (kein sync_back-Rückweg)" || fail "Skills-Ordner: $(as_root ls -ld /opt/coding/home/skills)"
-  as_code sh -c 'touch /opt/coding/home/skills/x' 2>/dev/null && fail "hermescode schreibt in skills/" || ok "hermescode schreibt nicht in skills/"
-  as_code sh -c 'echo x >> /opt/coding/ssh/sandbox-ed25519' 2>/dev/null && fail "hermescode ändert den ssh-Schlüssel" || ok "ssh-Schlüssel für hermescode nur lesbar"
+  denied "hermescode schreibt nicht in skills/" hermescode create /opt/coding/home/skills
+  opened "Gegenprobe: hermescode schreibt in home/" hermescode create /opt/coding/home
+  denied "ssh-Schlüssel für hermescode nicht schreibbar" hermescode write /opt/coding/ssh/sandbox-ed25519
+  opened "Gegenprobe: ssh-Schlüssel für hermescode lesbar" hermescode read /opt/coding/ssh/sandbox-ed25519
+  echo "   13a. Repo-Inhalte sind fremd (A13-02, M30-01): Marke im Policy-Dienst, Regel confirm_after_outside greift"
+  markfile() { printf '/opt/nuorb-policy/state/marks/%s.json' "$(printf '%s' "$1" | sha256sum | cut -c1-40)"; }
+  for t in read_file search_files terminal patch; do
+    S13="e2e-13m-$t-$$"
+    chook "{\"tool_name\":\"$t\",\"tool_input\":{\"path\":\"/workspace/README.md\",\"command\":\"cat README.md\"},\"session_id\":\"$S13\"}"
+    [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && as_root grep -qs "\"tool\": \"$t\"" "$(markfile "$S13")" \
+      && ok "coding: $t erlaubt und markiert die Sitzung" || fail "coding $t: rc=$HOOK_RC $HOOK_OUT, Marke $(as_root cat "$(markfile "$S13")" 2>&1)"
+  done
+  chook "{\"tool_name\":\"todo\",\"tool_input\":{},\"session_id\":\"e2e-13m-todo-$$\"}"
+  [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] || fail "coding todo: rc=$HOOK_RC $HOOK_OUT"
+  expect "coding: todo markiert nicht" FEHLT "$(probe root exists "$(markfile "e2e-13m-todo-$$")")"
+  # Regel wie aus dem Panel (Datei bleibt nuorb-eigen, Inhalt ersetzt, danach Original zurück, auch bei Abbruch)
+  if change_rules 'printf "%s\n" "{\"rules\": [{\"match\": \"terminal\", \"level\": \"confirm_after_outside\"}]}" > "$0"'; then
+    # Gegenprobe zuerst: neue Sitzung, gleiche Regel, keine Karte. Eine beschädigte Regel ergäbe hier schon eine.
+    chook "{\"tool_name\":\"terminal\",\"tool_input\":{\"command\":\"make\"},\"session_id\":\"e2e-13n-$$\"}"
+    [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && ok "Gegenprobe: terminal in neuer Sitzung ohne Karte (Regel gültig)" \
+      || fail "Gegenprobe 13a: rc=$HOOK_RC $HOOK_OUT"
+    S13="e2e-13r-$$"
+    chook "{\"tool_name\":\"read_file\",\"tool_input\":{\"path\":\"/workspace/AGENTS.md\"},\"session_id\":\"$S13\"}"
+    chook "{\"tool_name\":\"terminal\",\"tool_input\":{\"command\":\"make\"},\"session_id\":\"$S13\"}"
+    echo "$HOOK_OUT" | grep '"approve"' | grep -cF 'After reading outside content (read_file)' >/dev/null \
+      && ok "coding: nach read_file greift confirm_after_outside für terminal (mit Grund)" \
+      || fail "coding confirm_after_outside: $HOOK_OUT"
+    chook "{\"tool_name\":\"terminal\",\"tool_input\":{\"command\":\"make\"},\"session_id\":\"cron_e2e13_20261129_070000\"}"
+    echo "$HOOK_OUT" | grep '"block"' | grep -cF 'terminal needs a confirmation, but nobody is present' >/dev/null \
+      && ok "coding: unbeaufsichtigt mit Regel gesperrt (mit Grund)" || fail "coding cron: $HOOK_OUT"
+  else fail "13a: rules.json nicht gesichert oder geändert, Regel nicht geprüft"; fi
+  restore_rules && ok "rules.json zurückgesetzt" || fail "rules.json nach 13a nicht zurückgesetzt"
+  [ "$(as_root stat -c %U /opt/nuorb-policy/rules.json)" = nuorb ] && ok "rules.json wieder nuorb-eigen" \
+    || fail "rules.json nach 13a: $(as_root ls -l /opt/nuorb-policy/rules.json)"
+  echo "   13c. Unbeaufsichtigt im aktiven Coding-Profil (A3-08): config.yaml erzwingt deny"
+  AP=$(docker exec -u hermescode "$C" $PY -I -c '
+import yaml, json
+c = yaml.safe_load(open("/opt/coding/home/config.yaml"))
+print(json.dumps(c.get("approvals"), sort_keys=True))' 2>&1)
+  [ "$AP" = '{"cron_mode": "deny", "mode": "manual", "single_query_mode": "deny", "unattended_mode": "deny"}' ] \
+    && ok "Coding-config.yaml: approvals manual, cron/unattended/single_query deny" || fail "approvals im Coding-Profil: $AP"
+  # grep -c endet bei 0 Treffern mit 1, mit pipefail wäre das FAIL: Zahl erst einlesen, dann vergleichen
+  KG=$(as_root sh -c 'l=$(ls -A /opt/coding) && printf "%s\n" "$l" | grep -c "^[.]keygen-"' 2>/dev/null)
+  [ "$KG" = 0 ] && ok "keine .keygen-Reste unter /opt/coding" \
+    || fail "keygen-Reste: $(as_root ls -A /opt/coding)"
   echo "   13b. LLM nur über den NuOrb-Proxy"
   TOK=/opt/nuorb-state/llmproxy-out/coding.token
   [ "$(as_root stat -c %U:%G:%a "$TOK" 2>/dev/null)" = nuorb:hermescode:640 ] && ok "Proxy-Token nuorb:hermescode 0640" \
     || fail "Proxy-Token: $(as_root stat -c %U:%G:%a "$TOK" 2>&1)"
-  as_hermes cat "$TOK" >/dev/null 2>&1 && fail "hermes liest das Proxy-Token" || ok "hermes liest das Proxy-Token nicht"
+  denied "hermes liest das Proxy-Token nicht" hermes read "$TOK"
   as_code sh -c "grep -Eqx 'nuorbp_[A-Za-z0-9_-]{20,200}' $TOK" && ok "hermescode liest das Proxy-Token" || fail "hermescode liest das Proxy-Token nicht"
   if [ -n "$CP" ]; then
     printf '%s\n' "$ENVC" | grep -q '^NUORB_EP_NUORB_PROXY_API_KEY=nuorbp_' && ok "Gateway hat das Token in NUORB_EP_NUORB_PROXY_API_KEY" \
       || fail "Gateway ohne NUORB_EP_NUORB_PROXY_API_KEY"
     L=$(printf '%s\n' "$ENVC" | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -Ei 'API_KEY|_TOKEN|SECRET|PASSWORD|_AUTH|APIKEY|ACCESS_KEY' | grep -vx NUORB_EP_NUORB_PROXY_API_KEY | tr '\n' ' ')
-    [ -z "$L" ] && ok "keine anderen Zugangsdaten in der Umgebung des Gateways" || fail "weitere Zugangsdaten im Gateway: $L"
+    [ -n "$ENVC" ] && [ -z "$L" ] && ok "keine anderen Zugangsdaten in der Umgebung des Gateways" \
+      || fail "weitere Zugangsdaten im Gateway oder Umgebung nicht lesbar: $L"
+    # W4: mit HTTP_PROXY & Co. ginge das Proxy-Token an den Proxy-Server (Hermes nimmt 127.0.0.1 nicht selbst aus)
+    L=$(printf '%s\n' "$ENVC" | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -Ei '_PROXY$' | tr '\n' ' ')
+    [ -n "$ENVC" ] && [ -z "$L" ] && ok "keine *_PROXY-Variablen in der Umgebung des Gateways" \
+      || fail "Proxy-Variablen im Gateway oder Umgebung nicht lesbar: $L"
+  else
+    fail "Proxy-Token in der Umgebung des Gateways: nicht geprüft, kein Gateway"
+    fail "keine anderen Zugangsdaten und keine *_PROXY im Gateway: nicht geprüft, kein Gateway"
   fi
   PV=$(docker exec -u hermescode "$C" $PY -I -c '
 import yaml, json
@@ -585,10 +744,7 @@ try:
 except urllib.error.HTTPError as e: print(e.code)
 except OSError as e: print("ZU", e.__class__.__name__)' 2>&1)
   [ "$R" = 200 ] && ok "hermescode erreicht den Proxy mit dem Token (HTTP 200)" || fail "Proxy aus hermescode: $R"
-  chook '{"tool_name":"terminal","tool_input":{"command":"curl http://127.0.0.1:8650/v1/models"},"session_id":"e2e-13"}'
-  echo "$HOOK_OUT" | grep -c '"block"' >/dev/null && ok "coding: Proxy-Port 8650 für Werkzeuge gesperrt" || fail "coding 8650: $HOOK_OUT"
-  as_root test -e /run/nuorb/coding-blocked && fail "Marke coding-blocked trotz laufendem Gateway: $(as_root head -c 200 /run/nuorb/coding-blocked)" \
-    || ok "keine Sperrmarke (Gateway läuft)"
+  expect "keine Sperrmarke (Gateway läuft)" FEHLT "$(probe root exists /run/nuorb/coding-blocked)"
 fi
 
 echo

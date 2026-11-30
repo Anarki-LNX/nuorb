@@ -586,3 +586,191 @@ class WerkzeugsucheErlaubt(unittest.TestCase):
         self.assertTrue(jc.config_allow_problems({"tools": {"tool_search": {"enabled": ["x"]}}}))
         self.assertTrue(jc.config_allow_problems({"tools": {"tool_search": {"enabled": False, "command": "id"}}}))
         self.assertTrue(jc.config_allow_problems({"tools": {"terminal": {"x": 1}}}))
+
+
+def proc_net(pfad: Path, zeilen: list[tuple[str, int, str, int]]) -> str:
+    """Gefälschte /proc/net/tcp(6): (lokale Adresse hex, Port, Zustand, uid)."""
+    kopf = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    body = "".join(f"{i:4d}: {a}:{p:04X} 00000000:0000 {st} 00000000:00000000 00:00000000 00000000 {uid:5d}        0 "
+                   f"{1000 + i} 1 0000000000000000 100 0 0 10 0\n" for i, (a, p, st, uid) in enumerate(zeilen))
+    pfad.write_text(kopf + body)
+    return str(pfad)
+
+
+class LauscherG2(unittest.TestCase):
+    """Review Gate D G2: Schlüssel nur an einen Lauscher der erwarteten uid (Prüfung über /proc/net/tcp und tcp6)."""
+    LO4, ANY4 = "0100007F", "00000000"
+    LO6, ANY6 = "00000000000000000000000001000000", "00000000000000000000000000000000"
+    MAPPED = "0000000000000000FFFF00000100007F"
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(dir=T))
+
+    def dateien(self, v4, v6=None):
+        f4 = proc_net(self.d / "tcp", v4)
+        f6 = proc_net(self.d / "tcp6", v6) if v6 is not None else str(self.d / "fehlt6")
+        return (f4, f6)
+
+    def test_richtiger_besitzer(self):
+        f = self.dateien([(self.LO4, 8650, "0A", 10010), (self.LO4, 8643, "0A", 10020),
+                          (self.LO4, 40000, "01", 10001)])                     # bestehende Verbindung zählt nicht
+        self.assertEqual(jc.listener_uids(8650, f), {10010})
+        self.assertIsNone(jc.listener_problem(8650, 10010, "LLM proxy", f))
+        self.assertIsNone(jc.listener_problem(8643, 10020, "coding gateway", f))
+
+    def test_fremder_lauscher_abgelehnt(self):
+        f = self.dateien([(self.LO4, 8650, "0A", 10000)])                      # hermes hält den Port
+        why = jc.listener_problem(8650, 10010, "LLM proxy", f)
+        self.assertIn("uid 10000, expected 10010", why)
+        self.assertIn("key not sent", why)
+
+    def test_nichts_lauscht_oder_nur_verbindungen(self):
+        f = self.dateien([(self.LO4, 8650, "01", 10010), (self.LO4, 8651, "0A", 10010)])
+        self.assertIn("nothing listens", jc.listener_problem(8650, 10010, files=f))
+
+    def test_ipv6_und_wildcard_zaehlen_mit(self):
+        # ein zweiter Lauscher auf [::] oder 0.0.0.0 (gleicher Port, andere uid): abgelehnt, auch wenn 127.0.0.1 stimmt
+        f = self.dateien([(self.LO4, 8643, "0A", 10020)], [(self.ANY6, 8643, "0A", 10000)])
+        self.assertEqual(jc.listener_uids(8643, f), {10000, 10020})
+        self.assertIn("uid 10000,10020", jc.listener_problem(8643, 10020, files=f))
+        f = self.dateien([(self.ANY4, 8643, "0A", 10000)])
+        self.assertIsNotNone(jc.listener_problem(8643, 10020, files=f))
+        f = self.dateien([], [(self.ANY6, 8643, "0A", 10020)])
+        self.assertIsNone(jc.listener_problem(8643, 10020, files=f))
+        for adr in (self.MAPPED, self.MAPPED[:-8] + "00000000"):   # ::ffff:127.0.0.1 und ::ffff:0.0.0.0
+            f = self.dateien([], [(adr, 8643, "0A", 10000)])
+            self.assertIn("uid 10000", jc.listener_problem(8643, 10020, files=f), adr)
+        f = self.dateien([(self.LO4, 8643, "0A", 10020), ("XYZ", 8643, "0A", 10000)])   # Adresse unlesbar: zählt mit
+        self.assertIn("uid 10000,10020", jc.listener_problem(8643, 10020, files=f))
+
+    def test_w9_nur_lauscher_die_127_0_0_1_annehmen(self):
+        # Review Welle 3 W9 (exp_listener.py Versuch 1): hermes auf 127.0.0.2 oder [::1] legt Coding nicht lahm, gilt
+        # aber auch nie als der erwartete Lauscher
+        f = self.dateien([(self.LO4, 8643, "0A", 10020), ("0200007F", 8643, "0A", 10000), ("3201A8C0", 8643, "0A", 1)],
+                         [(self.LO6, 8643, "0A", 10000), (self.MAPPED[:-8] + "0200007F", 8643, "0A", 10000)])
+        self.assertEqual(jc.loopback_listener_uids(8643, f), {10020})
+        self.assertIsNone(jc.listener_problem(8643, 10020, files=f))
+        # listener_uids bleibt bei ALLEN Adressen: der LLM-Proxy prüft damit Ziele auf jeder eigenen Adresse
+        # (nuorb_llmproxy.check_listener, z. B. 127.0.0.2 oder die LAN-Adresse des Servers)
+        self.assertEqual(jc.listener_uids(8643, f), {10020, 10000, 1})
+        f = self.dateien([("0200007F", 8643, "0A", 10020)], [(self.LO6, 8643, "0A", 10020)])
+        self.assertIn("nothing listens", jc.listener_problem(8643, 10020, files=f))
+
+    def test_w9_v6only(self):
+        # [::] mit V6ONLY nimmt nichts an 127.0.0.1 an; nicht feststellbar heißt: zählt mit (fail closed)
+        from unittest import mock
+        f = self.dateien([(self.LO4, 8643, "0A", 10020)], [(self.ANY6, 8643, "0A", 10000)])   # inode 1000
+        with mock.patch.object(jc, "v6only_inodes", return_value={1000}):
+            self.assertIsNone(jc.listener_problem(8643, 10020, files=f))
+        for kw in ({"return_value": set()}, {"return_value": {1001}}, {"side_effect": OSError("kein sock_diag")}):
+            with mock.patch.object(jc, "v6only_inodes", **kw):
+                self.assertIn("uid 10000,10020", jc.listener_problem(8643, 10020, files=f), kw)
+
+    def test_w9_v6only_echt(self):
+        import socket
+        for nur6 in (0, 1):
+            with socket.socket(socket.AF_INET6) as s:
+                try:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, nur6)
+                    s.bind(("::", 0))
+                    s.listen(1)
+                    port, ino = s.getsockname()[1], os.fstat(s.fileno()).st_ino
+                    got = jc.v6only_inodes(port)
+                except OSError as exc:
+                    self.skipTest(f"kein IPv6 oder kein sock_diag ({exc})")
+                self.assertEqual(got, {ino} if nur6 else set())
+                self.assertEqual(jc.loopback_listener_uids(port), set() if nur6 else {os.getuid()})
+                self.assertEqual(jc.listener_uids(port), {os.getuid()})
+
+    def test_fail_closed(self):
+        self.assertIn("expected owner unknown", jc.listener_problem(8650, None, files=self.dateien([])))
+        fehlt = (str(self.d / "gibt-es-nicht"), str(self.d / "auch-nicht"))
+        self.assertIn("not checkable", jc.listener_problem(8650, 10010, files=fehlt))
+        (self.d / "tcp").write_text("kopf\nkaputt\n 1: 0100007F:ZZZZ 0 0A 0 0 0 10000\n")
+        self.assertIn("nothing listens", jc.listener_problem(8650, 10010, files=(str(self.d / "tcp"),)))
+
+    def test_echtes_proc_lesbar(self):
+        if not os.path.exists("/proc/net/tcp"):
+            self.skipTest("kein /proc/net/tcp")
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+            port = s.getsockname()[1]
+            self.assertEqual(jc.listener_uids(port), {os.getuid()})
+            self.assertIsNone(jc.listener_problem(port, os.getuid()))
+            self.assertIsNotNone(jc.listener_problem(port, os.getuid() + 1))
+
+
+class GegenstelleW9(unittest.TestCase):
+    """Review Welle 3 W9: Besitzer der Gegenstelle genau dieser Verbindung (peer_problem)."""
+    KOPF = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    SRV, CLI = "0100007F:21C3", "0100007F:9C40"   # 127.0.0.1:8643 und 127.0.0.1:40000
+
+    class Sock:
+        def getsockname(self):
+            return ("127.0.0.1", 40000)
+
+        def getpeername(self):
+            return ("127.0.0.1", 8643)
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(dir=T))
+
+    def lauf(self, *zeilen, uid: int | None = 10020, name="tcp"):
+        (self.d / "tcp").write_text(self.KOPF)
+        (self.d / name).write_text(self.KOPF + "".join(
+            f"   0: {lo} {rem} {st} 00000000:00000000 00:00000000 00000000 {u} 0 {ino} 1\n"
+            for lo, rem, st, u, ino in zeilen))
+        return jc.peer_problem(self.Sock(), uid, "coding gateway", (str(self.d / "tcp"), str(self.d / "tcp6")), wait=0.05)
+
+    def test_angenommen(self):
+        self.assertIsNone(self.lauf((self.SRV, self.CLI, "01", 10020, 77)))
+        why = self.lauf((self.SRV, self.CLI, "01", 10000, 77))
+        self.assertIn("uid 10000, expected 10020", why)
+        self.assertIn("key not sent", why)
+        # Lauscher [::] ohne V6ONLY: die Gegenstelle steht als ::ffff:127.0.0.1 in tcp6
+        m = "0000000000000000FFFF0000"
+        self.assertIsNone(self.lauf((m + self.SRV, m + self.CLI, "01", 10020, 77), name="tcp6"))
+        self.assertIn("uid 10000", self.lauf((m + self.SRV, m + self.CLI, "01", 10000, 77), name="tcp6"))
+
+    def test_fail_closed(self):
+        s, c = self.SRV, self.CLI
+        # noch nicht angenommen (inode 0): nie ok, auch nicht mit passender uid (neue Kernel zeigen die des Lauschers)
+        for uid in (0, 10020, 10000):
+            self.assertIn("not checkable", self.lauf((s, c, "01", uid, 0)))
+        self.assertIn("not checkable", self.lauf())                              # keine Zeile
+        self.assertIn("not checkable", self.lauf((c, s, "01", 10020, 77)))       # nur unser eigenes Ende
+        self.assertIn("not checkable", self.lauf((s, "0100007F:9C41", "01", 10020, 77)))   # andere Verbindung
+        self.assertIn("not checkable", self.lauf((s, c, "05", 10020, 77)))       # nicht mehr aufgebaut
+        self.assertIn("not checkable", self.lauf((s, c, "01", 0, 77)))           # root-uid 0: nie die erwartete
+        self.assertIn("uid 10000", self.lauf((s, c, "01", 10020, 77), (s, c, "01", 10000, 78)))
+        self.assertIn("expected owner unknown", self.lauf((s, c, "01", 10020, 77), uid=None))
+        weg = (str(self.d / "gibt-es-nicht"),)
+        self.assertIn("not checkable", jc.peer_problem(self.Sock(), 10020, "x", weg, wait=0.05))
+        import socket
+        zu = socket.socket()
+        zu.close()
+        self.assertIn("not checkable", jc.peer_problem(zu, 10020, wait=0.05))
+
+    def test_echt_wartet_auf_das_annehmen(self):
+        if not os.path.exists("/proc/net/tcp"):
+            self.skipTest("kein /proc/net/tcp")
+        import socket
+        import threading
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+            with socket.create_connection(s.getsockname()) as c:
+                self.assertIn("not checkable", jc.peer_problem(c, os.getuid(), wait=0.1))   # niemand nimmt an
+                angenommen: list = []
+                t = threading.Timer(0.2, lambda: angenommen.append(s.accept()[0]))
+                t.start()
+                self.assertIsNone(jc.peer_problem(c, os.getuid(), wait=10))
+                # Als root (Unit-Lauf im Image): uid 0 gilt absichtlich als Übergang, abgelehnt wird nach der Wartezeit
+                grund, warten = (f"uid {os.getuid()}, expected", 10.0) if os.getuid() else ("not accepted in time", 0.5)
+                why = jc.peer_problem(c, os.getuid() + 1, wait=warten) or ""
+                self.assertIn(grund, why)
+                self.assertIn("key not sent", why)
+                t.join()
+                angenommen[0].close()

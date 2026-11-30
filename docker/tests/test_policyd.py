@@ -61,6 +61,20 @@ class Klassen(unittest.TestCase):
                      "mcp__smarthome_schalten__schalten", "mcp__nuorb__name_setzen", "write_file"):
             self.assertFalse(pd.is_source(tool, {}), tool)
 
+    def test_shell_ausgabe_ist_unklarer_herkunft(self):   # M30-01: terminal liest Dateien (cat), also fremd
+        for mode in (None, "narrow", "extended", "coding"):
+            for tool in ("terminal", "process_manage", "execute_code"):
+                self.assertTrue(pd.is_source(tool, {"command": "cat README.md"}, mode), (tool, mode))
+
+    def test_coding_repo_inhalte_immer_fremd(self):   # A13-02
+        for tool in ("read_file", "search_files", "terminal", "patch", "write_file", "process_manage"):
+            self.assertTrue(pd.is_source(tool, {}, "coding"), tool)
+        for tool in ("todo", "todo_list", "clarify", "tool_search", "tool_describe"):
+            self.assertFalse(pd.is_source(tool, {}, "coding"), tool)
+        # außerhalb von coding bleibt die bisherige Einteilung (keine Änderung für patch/write_file im Sprachprofil)
+        self.assertFalse(pd.is_source("patch", {}, "extended"))
+        self.assertFalse(pd.is_source("write_file", {}))
+
     def test_skill_view_nur_fremde_skills(self):
         self.assertTrue(pd.is_source("skill_view", {"name": "irgendwas-vom-hub"}))
         self.assertFalse(pd.is_source("skill_view", {"name": "wetter"}))
@@ -94,6 +108,26 @@ class Entscheidung(unittest.TestCase):
                      "computer_use", "kanban_create"):
             self.assertEqual(aktion(entscheide(tool, rules=allow_all)), "block", tool)
             self.assertNotEqual(aktion(entscheide(tool, rules=allow_all, mode="extended")), "block", tool)
+
+    def test_erweitert_terminal_markiert_danach_karte(self):   # M30-01, Nutzerfluss im erweiterten Modus
+        d = entscheide("terminal", {"command": "cat notizen.txt"}, mode="extended")
+        self.assertIsNone(aktion(d))                                       # erster Befehl ohne Karte
+        self.assertTrue(d["set_mark"])                                     # markiert vor der Ausführung
+        self.assertTrue(entscheide("terminal", {"command": "ls"}, mode="extended", event="post")["set_mark"])
+        mark = {"tool": "terminal"}
+        for tool, args in (("terminal", {"command": "ls"}), ("memory", {"action": "add"}),
+                           ("mcp__smarthome_schalten__schalten", {"name": "Licht"}), ("write_file", {"path": "x"})):
+            d = entscheide(tool, args, mode="extended", mark=mark)
+            self.assertEqual(aktion(d), "approve", tool)
+            self.assertIn("terminal", d["directive"]["message"])
+        # Regel terminal allow: Shell ohne Karte, Marke bleibt, andere Wirkung fragt weiter nach
+        r = pd.rules_state(json.dumps({"rules": [{"match": "terminal", "level": "allow"}]}))
+        d = entscheide("terminal", {"command": "ls"}, rules=r, mode="extended", mark=mark)
+        self.assertIsNone(aktion(d))
+        self.assertTrue(d["set_mark"])
+        self.assertEqual(aktion(entscheide("memory", {"action": "add"}, rules=r, mode="extended", mark=mark)), "approve")
+        # unbeaufsichtigt: keine Karte möglich, also gesperrt
+        self.assertEqual(aktion(entscheide("memory", {"action": "add"}, session="cron_j_1", mode="extended")), "block")
 
     def test_unbekannter_modus_ist_eng(self):
         self.assertEqual(aktion(entscheide("terminal", {"command": "ls"}, mode="kaputt")), "block")
@@ -253,6 +287,15 @@ class Heimnetz(unittest.TestCase):
         erlaubt = {("127.0.0.1", 8642)}
         self.assertTrue(pd.home_targets("curl http://127.0.0.1:8642/v1/runs", erlaubt, resolver=fake_resolver))
         self.assertTrue(pd.home_targets("curl http://169.254.169.254/", {("169.254.169.254", 80)}, resolver=fake_resolver))
+
+    def test_coding_gateway_und_stt_router_nie_freigebbar(self):
+        # Review Gate D G8: auch eingetragen bleiben Coding-Gateway (8643) und STT-Router (8178) gesperrt
+        for port in (8643, 8178):
+            self.assertIn(port, pd.PROTECTED_PORTS)
+            for host in ("127.0.0.1", "localhost"):
+                erlaubt = {(host, port)}
+                self.assertTrue(pd.home_targets(f"curl http://{host}:{port}/v1/runs", erlaubt, resolver=fake_resolver),
+                                (host, port))
 
     def test_keine_fehlalarme_in_code_und_shell(self):
         for text in ("sleep 10", "x = a[::2] + b[1::2]", "ratio = 0.5", "mask = 0x10", "timeout 60",
@@ -1076,6 +1119,40 @@ class CodingModus(unittest.TestCase):
         req = {"op": "pre", "payload": {"tool_name": "terminal", "tool_input": {}, "session_id": "s"}}
         self.assertEqual(pd.handle(req, self.store, None, rules_path=self.rules, mode_path=self.mode)["directive"]["action"],
                          "block")   # ohne Peer nie coding
+
+    def antwort(self, tool, args=None, session="code-m", event="pre", uid=None):
+        req = {"op": event, "payload": {"tool_name": tool, "tool_input": args or {}, "session_id": session}}
+        return pd.handle(req, self.store, {"uid": uid if uid is not None else self.CODE}, rules_path=self.rules,
+                         mode_path=self.mode, now=1000.0)
+
+    def test_repo_inhalte_markieren_die_sitzung(self):   # A13-02 / M30-01
+        for i, (tool, args) in enumerate((("read_file", {"path": "/workspace/README.md"}),
+                                          ("search_files", {"pattern": "TODO"}), ("terminal", {"command": "cat x"}),
+                                          ("patch", {"path": "/workspace/a.py"}), ("write_file", {"path": "/workspace/b"}))):
+            s = f"code-m{i}"
+            self.assertIsNone(self.store.marked([s], 1000.0), tool)
+            self.assertTrue(self.antwort(tool, args, session=s)["ok"])
+            self.assertEqual((self.store.marked([s], 1000.0) or {}).get("tool"), tool, tool)
+        # todo zeigt keinen Repo-Inhalt: keine Marke
+        self.antwort("todo", {}, session="code-todo")
+        self.assertIsNone(self.store.marked(["code-todo"], 1000.0))
+
+    def test_nach_repo_inhalt_greift_confirm_after_outside(self):
+        self.rules.write_text('{"rules": [{"match": "terminal", "level": "confirm_after_outside"}]}')
+        self.assertEqual(self.frage("terminal", {"command": "make"}, session="code-c"), "allow")   # noch ohne Marke
+        # der erste Befehl hat markiert (Repo-Ausgabe ist fremd): der nächste braucht die Karte
+        d = self.antwort("terminal", {"command": "make test"}, session="code-c")["directive"]
+        self.assertEqual(d["action"], "approve")
+        self.assertIn("terminal", d["message"])
+        # ebenso nach read_file in einer neuen Sitzung
+        self.assertEqual(self.frage("read_file", {"path": "/workspace/AGENTS.md"}, session="code-d"), "allow")
+        self.assertEqual(self.frage("terminal", {"command": "ls"}, session="code-d"), "approve")
+        # ohne Regel bleibt die Standardstufe allow (Wirkung bleibt in der Sandbox), keine Karte
+        self.rules.write_text('{"rules": []}')
+        self.assertEqual(self.frage("terminal", {"command": "ls"}, session="code-d"), "allow")
+        # unbeaufsichtigt (Cron-Kennung) mit Regel: nie freigegeben
+        self.rules.write_text('{"rules": [{"match": "terminal", "level": "confirm_after_outside"}]}')
+        self.assertEqual(self.frage("terminal", {"command": "ls"}, session="cron_x_1"), "block")
 
     def test_regeln_gelten_auch_im_coding(self):
         self.rules.write_text('{"rules": [{"match": "terminal", "level": "confirm"}, {"match": "patch", "level": "deny"}]}')

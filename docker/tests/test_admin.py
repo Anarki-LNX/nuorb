@@ -527,6 +527,18 @@ class AnbieterPanel(unittest.TestCase):
         self.assertEqual(self.c.post("/api/providers/endpoint", json={"name": "fremd", "remove": True}).status_code, 409)
         self.assertEqual(self.c.post("/api/providers/routing", json={"roles": {"x": {}}}).status_code, 400)
 
+    def test_routing_cloud_bestaetigung_fuer_proxy_rollen(self):
+        """Review W3: coding -> OpenAI (nur im LLM-Proxy wirksam) wurde bisher ohne Bestätigung gespeichert."""
+        for regel in ({"target": "openai", "model": "gpt-x"}, {"target": "local", "model": "gpt-oss:120b-cloud"}):
+            with self.subTest(regel=regel):
+                adm.ROUTING_FILE.unlink(missing_ok=True)
+                rt = {"roles": {"coding": regel}, "fallback": []}
+                r = self.c.post("/api/providers/routing", json=rt)
+                self.assertEqual(r.status_code, 409, r.text)
+                self.assertFalse(adm.ROUTING_FILE.exists())
+                r = self.c.post("/api/providers/routing", json={**rt, "confirm_cloud": True})
+                self.assertEqual(r.status_code, 200, r.text)
+
 
 class PanelLaufzeit(unittest.TestCase):
     """Echte Läufe der Panel-Ergänzungen aus admin_main.py (guard_state, /api/mcp). admin_main bekommt ein eigenes
@@ -713,8 +725,55 @@ class PanelLaufzeit(unittest.TestCase):
             audit = (self.srv.DATA / "audit.log").read_text()
             self.assertIn("LLM client created", audit)
             self.assertNotIn(r["token"], audit)
+            # Routing je Rolle (M13-01): lesen, setzen (Ziele gegen die Anbieter des Panels), Cloud nur bestätigt
+            self.assertTrue({("/api/llm-clients/routing", "GET"), ("/api/llm-clients/routing", "POST")} <= have, have)
+            self.assertEqual(self._ruf(am.llm_routing_get)["routes"]["roles"], {})
+            alt_tg = am.adm.prov_targets
+            am.adm.prov_targets = lambda cfg=None: lp.providers_module().targets(
+                {"pc-ollama": {"api": "http://192.168.1.50:11434/v1"}}, "pc-ollama")
+            try:
+                cloud = {"routes": {"roles": {"coding": {"primary": {"target": "openai", "model": "m"},
+                                                         "fallback": [{"target": "local", "model": "l"}],
+                                                         "allow_cloud": True}}}}
+                self._fehler(am.llm_routing_set, 400, body=cloud)
+                self._fehler(am.llm_routing_set, 400, body={"routes": {"roles": {"coding": {
+                    "primary": {"target": "ep:weg", "model": "m"}}}}})
+                r = self._ruf(am.llm_routing_set, "POST", {**cloud, "confirm_cloud": True})
+                self.assertEqual((r["cloud_roles"], r["cloud_targets"]), (["coding"], ["openai"]))
+            finally:
+                am.adm.prov_targets = alt_tg
+            self.assertIn("LLM proxy routing saved", (self.srv.DATA / "audit.log").read_text())
         finally:
             lp.STATE = alt
+
+    def test_ki_zugaenge_zieladressen(self):
+        """Review W1: Zieladresse im Panel bestätigen und zurücknehmen, beides mit Audit-Eintrag."""
+        am = self.am
+        lp = am.nuorb_llmproxy
+        have = {(r.path, m) for r in am.app.routes if getattr(r, "path", "").startswith("/api/llm-clients")
+                for m in (getattr(r, "methods", None) or ())}
+        self.assertTrue({("/api/llm-clients/targets", "GET"), ("/api/llm-clients/targets", "POST"),
+                         ("/api/llm-clients/targets/{tid}/remove", "POST")} <= have, have)
+        url = "http://192.168.1.50:11434/v1"
+        alt = lp.STATE, lp.own_ip, am.adm.prov_targets
+        lp.STATE = str(self.T / f"llmproxy{len(list(self.T.iterdir()))}")
+        lp.own_ip = lambda ip: False
+        am.adm.prov_targets = lambda cfg=None: lp.providers_module().targets({"pc-ollama": {"api": url}}, "pc-ollama")
+        try:
+            self.assertEqual([(t["id"], t["state"]) for t in self._ruf(am.llm_targets_get)["targets"]],
+                             [("local", "missing")])
+            self._fehler(am.llm_targets_set, 400, body={"target": "local", "url": url})
+            self._fehler(am.llm_targets_set, 400, body={"target": "local", "url": "http://172.16.0.51/v1", "confirm": True})
+            self.assertNotIn("LLM proxy target confirmed", (self.srv.DATA / "audit.log").read_text())
+            self._ruf(am.llm_targets_set, "POST", {"target": "local", "url": url, "confirm": True})
+            self.assertEqual(self._ruf(am.llm_targets_get)["targets"][0]["state"], "ok")
+            self._fehler(am.llm_targets_remove, 400, body={}, tid="local")
+            self._ruf(am.llm_targets_remove, "POST", {"confirm": True}, tid="local")
+            audit = (self.srv.DATA / "audit.log").read_text()
+            self.assertIn(f"LLM proxy target confirmed: local {url}", audit)
+            self.assertIn("LLM proxy target confirmation removed: local", audit)
+        finally:
+            lp.STATE, lp.own_ip, am.adm.prov_targets = alt
 
 
 if __name__ == "__main__":

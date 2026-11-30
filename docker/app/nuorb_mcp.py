@@ -34,6 +34,12 @@ TOOLS = [
 ]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Weiterleitungen nicht folgen: urllib nähme das interne Token zum neuen Ziel mit (Review Welle 3 W4)."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def admin(payload: dict) -> tuple[bool, str]:
     try:
         token = open(TOKEN_FILE, encoding="utf-8").read().strip()
@@ -43,8 +49,10 @@ def admin(payload: dict) -> tuple[bool, str]:
     ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE  # nur Loopback im Container
     req = urllib.request.Request(ADMIN_URL + "/internal/assistant", data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "X-NuOrb-Internal": token})
+    # ProxyHandler({}): nie über HTTP_PROXY und Verwandte, das Token bleibt im Container
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx), _NoRedirect)
     try:
-        with urllib.request.urlopen(req, context=ctx if ADMIN_URL.startswith("https") else None, timeout=10) as r:
+        with opener.open(req, timeout=10) as r:
             d = json.loads(r.read() or b"{}")
             return True, json.dumps(d, ensure_ascii=False)
     except urllib.error.HTTPError as e:

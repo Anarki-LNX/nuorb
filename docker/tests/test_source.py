@@ -11,8 +11,10 @@ Ob docker/src genau aus der privaten Quelle erzeugt ist, prüft der Maintainer v
 """
 from __future__ import annotations
 
+import os
 import py_compile
 import re
+import shutil
 import unittest
 from pathlib import Path
 from typing import Any
@@ -195,6 +197,68 @@ class ComposeHaertung(unittest.TestCase):
             self.assertIn(src, ("data", "models", "state"), f"Host-Mount {v}")
             self.assertNotIn("docker.sock", str(v))
         self.assertNotIn("network_mode", self.svc)
+
+
+class SteuerungDerDienste(unittest.TestCase):
+    """Review Welle 3 W10: hermes bekommt die s6-Steuerung der NuOrb-Dienste nie, auch nicht kurz. Ein vorher
+    geöffneter FIFO-Deskriptor bliebe nach chmod/chown beschreibbar, spätes Zurücknehmen reicht also nicht."""
+    INIT = DOCKER / "rootfs/opt/nuorb/bin/nuorb-init"
+    PERMS = DOCKER / "rootfs/etc/cont-init.d/015-supervise-perms"
+
+    def baum(self):
+        import tempfile
+        d = Path(tempfile.mkdtemp(prefix="nuorb-w10-"))
+        self.addCleanup(shutil.rmtree, d)
+        for name in ("nuorb-llmproxy", "nuorb-kuenftig", "main-hermes", "s6rc-oneshot-runner", "s6-linux-init"):
+            sup = d / "svc" / name / "supervise"
+            sup.mkdir(parents=True, mode=0o700)
+            os.mkfifo(sup / "control", 0o600)
+            (sup / "status").write_text("")
+            (sup / "status").chmod(0o600)
+        (d / "bin").mkdir()
+        (d / "bin/chown").write_text(f'#!/bin/sh\necho "$@" >> {d}/chown.log\n')
+        (d / "bin/chown").chmod(0o755)
+        return d
+
+    def lauf(self, d, text):
+        import subprocess
+        env = {"PATH": f"{d}/bin:{os.environ['PATH']}"}
+        subprocess.run(["sh", "-c", text.replace("/run/s6-rc/servicedirs", str(d / "svc"))], env=env, check=True,
+                       capture_output=True)
+        return (d / "chown.log").read_text().replace(str(d / "svc") + "/", "").splitlines()
+
+    def modus(self, d, rel):
+        return (d / "svc" / rel).stat().st_mode & 0o777
+
+    def test_015_gibt_nuorb_dienste_nie_an_hermes(self):
+        self.assertTrue(self.PERMS.is_file(), "ersetzt Hermes' Skript gleichen Namens im Image")
+        self.assertTrue(self.PERMS.stat().st_mode & 0o111)
+        d = self.baum()
+        log = self.lauf(d, self.PERMS.read_text())
+        self.assertEqual({z.split()[1].split("/")[0] for z in log}, {"main-hermes"})
+        self.assertTrue(all(z.startswith("root:hermes ") for z in log), log)
+        self.assertEqual((self.modus(d, "main-hermes/supervise"), self.modus(d, "main-hermes/supervise/control"),
+                          self.modus(d, "main-hermes/supervise/status")), (0o750, 0o660, 0o640))
+        for n in ("nuorb-llmproxy", "nuorb-kuenftig", "s6rc-oneshot-runner", "s6-linux-init"):
+            self.assertEqual((self.modus(d, f"{n}/supervise"), self.modus(d, f"{n}/supervise/control")), (0o700, 0o600), n)
+
+    def test_init_setzt_nuorb_zuerst_und_spaeter_noch_einmal(self):
+        t = self.INIT.read_text(encoding="utf-8")
+        code = "\n".join(z for z in t.splitlines() if not z.lstrip().startswith("#"))
+        self.assertEqual(code.count("for d in /run/s6-rc/servicedirs/nuorb-*; do"), 1)
+        aufrufe = [i for i, z in enumerate(code.splitlines()) if z == "supervise_perms"]
+        erster = next(i for i, z in enumerate(code.splitlines()) if "$PY" in z or "setpriv" in z)
+        letzter = next(i for i, z in enumerate(code.splitlines()) if "first_run.py nuorb-finish" in z)
+        self.assertEqual(len(aufrufe), 2)
+        self.assertLess(aufrufe[0], erster, "vor jedem Prozess als hermes")
+        self.assertGreater(aufrufe[1], letzter, "zweite Sicherung an der bisherigen Stelle")
+        d = self.baum()
+        fn = code[code.index("supervise_perms() {"):]
+        log = self.lauf(d, "set -e\nNU=nuorb\n" + fn[:fn.index("\n}\n") + 3] + "supervise_perms\n")
+        self.assertEqual({z.split()[1].split("/")[0] for z in log}, {"nuorb-llmproxy", "nuorb-kuenftig"})
+        self.assertTrue(all(z.startswith("root:nuorb ") for z in log), log)
+        self.assertEqual((self.modus(d, "nuorb-kuenftig/supervise"), self.modus(d, "nuorb-kuenftig/supervise/control")),
+                         (0o750, 0o660))
 
 
 class EinrichtungswerteUndKontext(unittest.TestCase):

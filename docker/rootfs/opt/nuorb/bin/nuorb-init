@@ -14,6 +14,24 @@ NU=nuorb
 HE=hermes
 rm -f /run/nuorb/init-failed /run/nuorb/ready
 
+# 0. Die NuOrb-Dienste steuert nuorb (Panel: Neustart, Status), nie hermes. Vor dem ersten Prozess als hermes in diesem
+#    Skript (Review Welle 3 W10). hermes hatte die Rechte zu keinem Zeitpunkt: NuOrbs 015-supervise-perms ersetzt das
+#    Skript aus dem Hermes-Image und lässt nuorb-* aus (ein einmal geöffneter FIFO-Deskriptor überlebte chmod/chown).
+#    Alle nuorb-* ohne feste Liste (Review G1: nuorb-llmproxy fehlte, hermes konnte den Proxy stoppen und 8650 belegen).
+supervise_perms() {
+  for d in /run/s6-rc/servicedirs/nuorb-*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    sup=$d/supervise
+    if [ ! -d "$sup" ] || [ -L "$sup" ]; then continue; fi
+    chown root:"$NU" "$sup" && chmod 0750 "$sup"
+    if [ -p "$sup/control" ]; then chown root:"$NU" "$sup/control" && chmod 0660 "$sup/control"; fi
+    for f in lock status; do
+      if [ -f "$sup/$f" ] && [ ! -L "$sup/$f" ]; then chown root:"$NU" "$sup/$f" && chmod 0640 "$sup/$f"; fi
+    done
+  done
+}
+supervise_perms
+
 # 1. root, nur fd-basiert: Zustands-Volume (Aufbau, einmalige Übernahme aus /opt/data/nuorb, Rechte der festen Ordner),
 #    Ordner für die Sockets in /run, control/request (Update-Hilfe), Modell-Volume an hermes.
 #    Fehlt das Volume (alte compose.yaml), bricht es hier ab, ohne etwas zu ändern (Marke für den Healthcheck).
@@ -76,17 +94,9 @@ for f in /run/s6/container_environment/NUORB_INIT_*; do
   rm -f "$f"
 done
 
-# 5. Die NuOrb-Dienste steuert nuorb (Panel: Neustart, Status), nicht hermes. Das Hermes-Image gibt allen statischen
-#    s6-Diensten die Gruppe hermes (cont-init 015-supervise-perms): für die NuOrb-Dienste zurück auf nuorb.
-for s in nuorb-ui nuorb-ui-log nuorb-admin nuorb-admin-log nuorb-stt nuorb-stt-log nuorb-hfs nuorb-policyd nuorb-coding-gw; do
-  sup=/run/s6-rc/servicedirs/$s/supervise
-  if [ ! -d "$sup" ] || [ -L "$sup" ]; then continue; fi
-  chown root:"$NU" "$sup" && chmod 0750 "$sup"
-  if [ -p "$sup/control" ]; then chown root:"$NU" "$sup/control" && chmod 0660 "$sup/control"; fi
-  for f in lock status; do
-    if [ -f "$sup/$f" ] && [ ! -L "$sup/$f" ]; then chown root:"$NU" "$sup/$f" && chmod 0640 "$sup/$f"; fi
-  done
-done
+# 5. Zweite Sicherung an der bisherigen Stelle: dieselben Rechte noch einmal (z. B. supervise/, das bei Schritt 0 noch
+#    fehlte).
+supervise_perms
 
 # 6. Marken der Policy löschen nur auf Anforderung des Panels (Datei im Policy-Ordner, gehört nuorb) und nur hier beim
 #    Start, als nuorbpol (nie über den Socket, den hermes erreicht). Der Dienst läuft zu diesem Zeitpunkt noch nicht.
