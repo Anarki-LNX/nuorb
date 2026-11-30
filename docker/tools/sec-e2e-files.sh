@@ -541,6 +541,7 @@ w1_check() {
 if [ "$(docker exec "$C" sh -c 'echo ${NUORB_CODING:-}')" != 1 ] || ! dx 'test -f /run/nuorb/coding-ready'; then
   skip_coding 5d "5d übersprungen: Sandbox-Overlay nicht aktiv, nichts geprüft"
 else w1_check; fi
+# shellcheck disable=SC2034  # leert das Test-Token, gelesen wird es in sec-e2e-lib.sh (e2e_w1)
 E2E_TOK=""
 
 echo "== 6. Geheimnisse in Umgebungen"
