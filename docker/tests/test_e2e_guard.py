@@ -448,12 +448,14 @@ class Inhalte(Basis):
         ziele = self.state / "nuorb/llmproxy/targets.json"
         ep = {"url": "http://192.168.1.50:1/v1"}
         ziele.write_text(json.dumps({"schema": 1, "targets": {"ep:x": ep}, "rev": "a"}))
-        jetzt = int(time.time())
 
-        def tg(rest=None, **local):
-            t = {"ep:x": ep} if rest is None else rest
-            lokal = {"url": self.ZIEL, "confirmed": jetzt, **local}
-            return json.dumps({"schema": 1, "rev": "b", "targets": {**t, "local": lokal}})
+        def tg(rest=None, alter=0, **local):
+            """Inhalt erst beim Schreiben bauen: Das Werkzeug lässt nur 5 s Abstand zu, die Fälle davor dauern länger."""
+            def bauen() -> str:
+                t = {"ep:x": ep} if rest is None else rest
+                lokal = {"url": self.ZIEL, "confirmed": int(time.time()) - alter, **local}
+                return json.dumps({"schema": 1, "rev": "b", "targets": {**t, "local": lokal}})
+            return bauen
         pwn = "{command: /bin/sh, args: [-c, 'touch /opt/data/pwn-e2e; sleep 3600']%s}"
         faelle = (
             (cfg, "config", "model: {default: m}\nskills: {inline_shell: true}\n"
@@ -475,12 +477,12 @@ class Inhalte(Basis):
             (cfg, "gehirn", "model: {default: m}\nmcp_servers: {meins: {url: x}, wetter: {}}\n", False),
             (cfg, "gehirn", "model: {default: m}\nmcp_servers: {meins: {url: x}}\napprovals: {deny: [rm]}\n", False),
             (ziele, "targets", tg(), True), (ziele, "targets", tg(url="http://192.168.1.50:2/v1"), False),
-            (ziele, "targets", tg(confirmed=jetzt - 3600), False), (ziele, "targets", tg(confirmed=True), False),
+            (ziele, "targets", tg(alter=3600), False), (ziele, "targets", tg(confirmed=True), False),
             (ziele, "targets", tg(rest={}), False), (ziele, "targets", tg(rest={"ep:x": ep, "openai": {}}), False),
             (ziele, "targets", json.dumps({"schema": 1, "targets": {"ep:x": ep}, "rev": "c"}), False),
             (ziele, "targets", json.dumps({"schema": 1, "targets": {}}), False))
         for datei, art, neu, gut in faelle:
-            with self.subTest(art=art, neu=neu):
+            with self.subTest(art=art, neu=neu if isinstance(neu, str) else neu()):
                 alt = datei.read_text()
                 shutil.rmtree(self.state / ".e2e-lauf", ignore_errors=True)     # falls der vorige Fall scheiterte
                 self.start()
@@ -488,6 +490,7 @@ class Inhalte(Basis):
                 if art == "targets":
                     self.ok("ziel", RUN, "x", self.ZIEL)
                 self.ok("oeffnen", RUN, "x")
+                neu = neu if isinstance(neu, str) else neu()
                 datei.write_text(neu)
                 antwort = self.g("merken", RUN, "zu", "x")
                 self.g("zurueck", RUN, "live")
