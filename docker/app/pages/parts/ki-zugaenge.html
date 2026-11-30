@@ -9,6 +9,14 @@
     <p class="muted" id="proxyInfo"></p>
   </section>
 
+  <section class="panel">
+    <h2 data-t="h_targets">Target addresses</h2>
+    <p class="muted" data-t="targets_intro">The proxy sends only to addresses you have confirmed here. If an address in the configuration changes, it stops until you confirm the new one. Confirm only addresses you entered yourself.</p>
+    <p class="warn" id="targetMsg" hidden></p>
+    <div class="table-wrap"><table><thead><tr><th data-t="th_target">Target</th><th data-t="th_addr">Configured address</th><th data-t="th_confirmed">Confirmed address</th><th data-t="th_state">Status</th><th></th></tr></thead>
+      <tbody id="targetBody"></tbody></table></div>
+  </section>
+
   <section class="panel" id="tokenBox" hidden>
     <h2 data-t="h_token">New token (shown only once)</h2>
     <p class="warn" data-t="token_once">Copy the token now. NuOrb stores only a fingerprint of it and cannot show it again.</p>

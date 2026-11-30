@@ -12,7 +12,7 @@ Bausteine (alle unter `docker/sandbox/`, Prüfskript `docker/tools/sandbox-e2e.s
 | `egress/Dockerfile`, `egress/squid.conf`, `egress/allowlist.txt` | Egress-Proxy: Squid auf Alpine, nur CONNECT auf 443, nur Namen der Allowlist, nie interne Ziele |
 | `compose.sandbox.yaml` | Overlay (nicht in `compose.yaml`): Dienste `sandbox`, `egress`, Netze, Volumes, Mounts im NuOrb-Container |
 | `uds-relay.py`, `ssh_config.nuorb-sandbox.conf` | ssh im NuOrb-Container: ProxyCommand auf den Unix-Socket der Sandbox |
-| `make-keys.sh`, `.gitignore` | Schlüsselpaar für den PoC (nur `ssh-keygen`), `keys/` nie versionieren |
+| (kein Skript) | Schlüsselpaar: seit PK2 erzeugt es `nuorb-init` (`app/nuorb_coding.py prepare`), den öffentlichen Teil liest die Sandbox aus dem Volume `*_coding_pub` (Abschnitt 4). `make-keys.sh` aus dem PoC gibt es nicht mehr |
 | `hermes-coding-profile.example.yaml` | config.yaml des Coding-Profils für den PoC |
 
 ---
@@ -117,15 +117,26 @@ Entscheidungen:
 
 ## 4. Schlüssel
 
-- Ein ed25519-Paar nur für diese Verbindung. **Privat:** nur im NuOrb-Container, Besitzer des Coding-Gateways, 0600
-  (PoC: `/opt/data/coding/ssh/id_ed25519`, hermes). **Öffentlich:** read-only in die Sandbox
-  (`/etc/nuorb-sandbox/authorized_keys`); `entrypoint.sh` übernimmt nur Typ und Base64 und stellt `restrict` voran.
+- Ein ed25519-Paar nur für diese Verbindung. **Privat:** nur im NuOrb-Container, `/opt/coding/ssh/sandbox-ed25519`
+  root:hermescode 0640 (für das Coding-Gateway nur lesbar). **Öffentlich:** read-only in die Sandbox
+  (`/etc/nuorb-sandbox/sandbox-ed25519.pub`, Volume `*_coding_pub`); `entrypoint.sh` übernimmt nur Typ und Base64,
+  stellt `restrict` voran und führt `authorized_keys` alle 2 s nach.
 - Die Sandbox hat **keine** NuOrb-Geheimnisse: keine Volumes, keine Umgebung, keine Upload-Dateien. Ihr eigener
   Host-Schlüssel liegt nur im tmpfs.
 - Kein Bind-Mount des privaten Schlüssels (Rechte und Besitzer passen bei Bind-Mounts selten, ssh lehnt 0644 nur ab,
-  wenn die Datei dem eigenen Benutzer gehört). PoC: `docker exec … install -o hermes -m 0600` (siehe `make-keys.sh`).
-- Phase 1: `nuorb-init` erzeugt das Paar beim ersten Start in einem root-eigenen Ordner des Coding-Volumes und legt den
-  öffentlichen Teil in ein eigenes Volume, das die Sandbox read-only einhängt. Rotation: Paar löschen, neu starten.
+  wenn die Datei dem eigenen Benutzer gehört). Das frühere PoC-Skript `make-keys.sh` gibt es nicht mehr.
+- Seit PK2: `nuorb-init` (`nuorb_coding.py prepare`) erzeugt das Paar beim ersten Start in einem root-eigenen Ordner
+  des Coding-Volumes. Der öffentliche Teil wird bei jedem Start aus dem privaten abgeleitet (`ssh-keygen -y`), eine
+  fehlende oder falsche `.pub` wird ersetzt, und er kommt in das eigene Volume `*_coding_pub`
+  (`/opt/coding-pub/sandbox-ed25519.pub`, root 0644). Nur dieses Volume hängt die Sandbox read-only ein, nie das
+  Coding-Volume mit dem privaten Schlüssel (Review Gate D G7).
+- Kein alter Schlüssel bleibt gültig (Review Welle 3 W11): NuOrb entfernt die Datei in `*_coding_pub` bei jedem Start
+  als Erstes (cont-init 00, noch einmal zu Beginn von `prepare`) und veröffentlicht sie erst am Ende von `prepare`.
+  Scheitert `prepare`, bleibt sie weg. Die Sandbox folgt der Datei und sperrt die Anmeldung, solange sie fehlt; die
+  Startreihenfolge ist damit egal. Den einmaligen Helfer `authkeys-init` und das Volume `*_sandbox_authkeys` gibt es
+  nicht mehr (Begründung in `compose.sandbox.yaml`). Schon offene ssh-Sitzungen enden dadurch nicht. Vom Start des
+  NuOrb-Containers bis zum ersten Nachführen (rund 2 s) gilt noch der Stand davor.
+- Rotation: `ssh/sandbox-ed25519` im Coding-Volume löschen, NuOrb neu starten (`docker restart` reicht).
 - Git- und Registry-Zugangsdaten gehören nie in die Sandbox (Threat Model 5.3 D): später ein Credential-Broker im Kern.
 
 ## 5. Ressourcen und Härtung
@@ -289,27 +300,21 @@ lesend aus `nuorb-test_models`, fertiges NuOrb-Image), Kurzbefehl `sandbox/sbx.s
 
 ```sh
 cd docker
-sandbox/true                                             # 1. Schlüssel: seit PK2 erzeugt nuorb-init sie (Abschnitt 13)
+# 1. Schlüssel: kein eigener Schritt mehr. Seit PK2 erzeugt nuorb-init sie, die Sandbox liest den öffentlichen Teil
+#    aus dem Volume *_coding_pub (Abschnitt 4 und 13; make-keys.sh gibt es nicht mehr)
 sandbox/sbx.sh config -q                                 # 2. Syntax
 nice -n 19 ionice -c3 sandbox/sbx.sh build sandbox egress   # 3. Images (Alpine per Digest gepinnt)
 python3 tools/mock-llm.py 28434 &                        # 4. Mock-Gehirn für den Testaufbau
 sandbox/sbx.sh up -d                                     #    Reihenfolge: egress, sandbox, sshconf-init, nuorb
-# 5. Privaten Schlüssel nach hermes (nicht als Bind-Mount)
-docker exec -u hermes nuorb-sbx mkdir -p -m 0700 /opt/data/coding/ssh
-docker exec -i -u root nuorb-sbx install -o hermes -g hermes -m 0600 /dev/stdin /opt/data/coding/ssh/id_ed25519 < sandbox/keys/id_ed25519
-# 6. Coding-Profil (Mock-Port anpassen), Skills-Ordner root-eigen und leer (Abschnitt 6, sync_back)
-sed 's#127.0.0.1:18434#127.0.0.1:28434#g' sandbox/hermes-coding-profile.example.yaml \
-  | docker exec -i -u hermes nuorb-sbx sh -c 'umask 077; cat > /opt/data/coding/config.yaml'
-docker exec -u root nuorb-sbx sh -c 'rm -rf /opt/data/coding/skills; mkdir -m 0755 /opt/data/coding/skills'
+# 5./6. Schlüssel und Coding-Profil: kein Schritt mehr. Seit PK2 legt nuorb-init beides in /opt/coding an
+#    (privater Schlüssel root:hermescode 0640, HERMES_HOME /opt/coding/home mit config.yaml aus der Vorlage, Skills
+#    root-eigen und leer), Abschnitt 13. Die PoC-Schritte mit /opt/data/coding und sandbox/keys/ entfallen.
 # 7. Abnahme (Exit 0 nur, wenn ALLES geprüft und bestanden ist; 96 = unvollständig)
 NUORB_SANDBOX_CONTAINER=nuorb-sbx-sandbox NUORB_EGRESS_CONTAINER=nuorb-sbx-egress \
 NUORB_REBIND_NAMES="rebind-loop.test rebind-host.test rebind-lan.test rebind-meta.test" \
-NUORB_CODING_HOME=/opt/data/coding tools/sandbox-e2e.sh nuorb-sbx
-# 8. Hermes-Run (manuell): eigene .env im Coding-Profil (API_SERVER_PORT=29643, eigener Schlüssel),
-#    shell-hooks-allowlist.json aus /opt/data kopieren, Policy-Modus im TESTcontainer auf extended, dann
-docker exec -d -u hermes -e HERMES_HOME=/opt/data/coding -e HERMES_WRITE_SAFE_ROOT=/workspace nuorb-sbx \
-  sh -c 'exec /opt/nuorb/guard/hermes gateway run --no-supervise > /opt/data/coding/gw.log 2>&1'
-#    und Runs über /v1/runs mit [[tool:write_file …]] bzw. [[tool:terminal …]] schicken (Abschnitt 11).
+NUORB_CODING_HOME=/opt/coding/home tools/sandbox-e2e.sh nuorb-sbx
+# 8. Hermes-Run: das Coding-Gateway läuft als s6-Dienst nuorb-coding-gw (hermescode, 127.0.0.1:8643, Schlüssel in
+#    /opt/coding/gateway/api.key für nuorb); Runs über die Aufgabenverwaltung oder /v1/runs (Abschnitt 11 und 13).
 # 9. Aufräumen, ohne Volumes zu löschen; Mock-LLM beenden
 sandbox/sbx.sh down
 ```
@@ -519,8 +524,11 @@ Modus coding (PK2) ist das ohne Bedeutung, dort gibt es für Arbeit in der Sandb
 eigener Guard, HERMES_HOME `/opt/coding/home`, Policy-Modus coding je uid, LLM über den NuOrb-Proxy (Rolle coding auf
 das lokale Gehirn, Ollama gemma4). Schlüssel: nuorb-init erzeugt `/opt/coding/ssh/sandbox-ed25519` (root:hermescode
 0640), `authkeys-init` legt nur den öffentlichen Teil in das Volume `*_sandbox_authkeys`, das die Sandbox read-only
-einhängt. `/workspace` 2750 coder:10010, umask 027 in den ssh-Sitzungen: im NuOrb-Container liest nur nuorb den
-Projektcode, hermes und hermescode nicht (geprüft). Ergebnis Aufgabe `median`: **gelöst in 120 s, 6 Schritte, Tests
+einhängt (seit Review Gate D G7 aus dem eigenen Volume `*_coding_pub` statt aus dem Coding-Volume; seit Review
+Welle 3 W11 ohne `authkeys-init`, die Sandbox liest `*_coding_pub` direkt, Abschnitt 4). `/workspace` 2750 coder:10010, umask 027 in den ssh-Sitzungen: im NuOrb-Container liest nur nuorb den
+Projektcode, hermes und hermescode nicht (geprüft). Nachtrag Review Gate D G5: das hing an Rechten, die coder selbst
+setzen kann; seitdem liegt der Einhängepunkt unter `/opt/nuorb-sbx` (im Image root:nuorb 0750, Mount
+`/opt/nuorb-sbx/work`, `nocopy`), `sandbox-e2e.sh` prüft das mit einer Gegenprobe (coder öffnet `/workspace`). Ergebnis Aufgabe `median`: **gelöst in 120 s, 6 Schritte, Tests
 6/6**, Policy-Protokoll mit Peer uid 10020, LLM-Proxy zählt die Aufrufe (Rolle coding, Ziel local, Modell gemma4).
 `sandbox-e2e.sh` gegen diesen Aufbau: 131 OK, 0 FAIL, 0 SKIP. Der erste Versuch auf dem echten Weg (Lauf
 `…204345-median-ollama-real-1`) war ein Einrichtungsfehler des Harness: das lokale Gehirn zeigte noch auf den Mock

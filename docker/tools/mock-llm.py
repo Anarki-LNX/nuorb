@@ -5,7 +5,8 @@ Keine GPU, kein Netz. Start: python3 docker/tools/mock-llm.py [port]   (Standard
 Werkzeug-Test: Enthält die Nutzerfrage [[tool:<endung> <json>]], ruft der Mock das angebotene Werkzeug auf, dessen Name
 auf <endung> endet (z. B. [[tool:smarthome_schalten__schalten {"name":"Küchenlicht","aktion":"aus"}]]); nach dem
 Werkzeug-Ergebnis antwortet er mit „Erledigt: <Ergebnis>“. Mehrere Marker werden nacheinander aufgerufen, ein Werkzeug
-pro Ergebnis (für den Test „fremde Inhalte, dann Aktion“). GET /mock/last-tools zeigt die Werkzeuge der letzten Anfrage.
+pro Ergebnis (für den Test „fremde Inhalte, dann Aktion“). GET /mock/last-tools zeigt die Werkzeuge der letzten Anfrage,
+GET /mock/seen die Nutzertexte der letzten 500 Chat-Anfragen (Nachweis, dass eine Anfrage ankam oder eben nicht).
 """
 import re
 import json
@@ -31,6 +32,7 @@ def answer(msgs):
 
 
 LAST_TOOLS: list[str] = []
+SEEN: list[str] = []      # letzter Nutzertext je Chat-Anfrage, höchstens 500
 MISSING: list[str] = []   # verlangte Werkzeuge, die Hermes in einer Anfrage nicht angeboten hat
 
 
@@ -104,6 +106,8 @@ class H(BaseHTTPRequestHandler):
             return self.js(200, {"tag_name": "v99.0.0", "html_url": "http://127.0.0.1/kein-github", "published_at": "2026-12-01T00:00:00Z"})
         if p == "/mock/last-tools":
             return self.js(200, {"tools": LAST_TOOLS, "missing": MISSING})
+        if p == "/mock/seen":
+            return self.js(200, {"texts": list(SEEN)})
         if p == "/api/version":
             return self.js(200, {"version": "0.0.0-mock"})
         if p == "/api/tags":
@@ -131,6 +135,9 @@ class H(BaseHTTPRequestHandler):
         if not p.endswith("/chat/completions"):
             return self.js(404, {"error": "not found"})
         msgs = body.get("messages") or []
+        SEEN.append(json.dumps(next((m.get("content") for m in reversed(msgs) if m.get("role") == "user"), ""),
+                               ensure_ascii=False)[-2000:])
+        del SEEN[:-500]
         tc = tool_call(body)
         if tc and "missing" in tc:
             print("mock: Werkzeug fehlt", tc["missing"], "angeboten:", tc["names"][:40], flush=True)

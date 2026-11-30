@@ -27,6 +27,8 @@ HEUTE_ENDE = dt.datetime.combine(dt.datetime.now(nw.ZoneInfo("Europe/Berlin")).d
                                  tzinfo=nw.ZoneInfo("Europe/Berlin")).astimezone(UTC)
 BERLIN = {"name": "Berlin", "lat": 52.5244, "lon": 13.4105, "country_code": "DE", "timezone": "Europe/Berlin"}
 WIEN = {"name": "Wien", "lat": 48.21, "lon": 16.37, "country_code": "AT", "timezone": "Europe/Vienna"}
+# „heute“ am Ort (wie der Code), nicht date.today() der Systemzeit (UTC im Container): sonst kurz nach Mitternacht falsch
+WIEN_HEUTE = dt.datetime.now(nw.ZoneInfo(WIEN["timezone"])).date()
 
 
 def iso(t: dt.datetime) -> str:
@@ -63,7 +65,7 @@ def bs_alerts(onset: dt.datetime, expires: dt.datetime) -> dict:
 OM = {"current": {"temperature_2m": 0.4, "apparent_temperature": -3.7, "relative_humidity_2m": 76, "precipitation": 0.0,
                   "weather_code": 3, "wind_speed_10m": 10.5, "wind_gusts_10m": 27.0, "wind_direction_10m": 338,
                   "pressure_msl": 1030.0},
-      "daily": {"time": [(dt.date.today() + dt.timedelta(days=i)).isoformat() for i in range(8)],
+      "daily": {"time": [(WIEN_HEUTE + dt.timedelta(days=i)).isoformat() for i in range(8)],
                 "weather_code": [2, 61, 3, 3, 0, 0, 1, 2], "temperature_2m_max": [1.4, 3.0, 2, 2, 2, 2, 2, 2],
                 "temperature_2m_min": [-3.9, -1.0, 0, 0, 0, 0, 0, 0], "precipitation_probability_max": [0, 80, 0, 0, 0, 0, 0, 0],
                 "precipitation_sum": [0, 4.2, 0, 0, 0, 0, 0, 0]}}

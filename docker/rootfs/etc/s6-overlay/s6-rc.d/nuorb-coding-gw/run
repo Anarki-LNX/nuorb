@@ -19,13 +19,17 @@ unset HERMES_GATEWAY_NO_SUPERVISE HERMES_S6_SUPERVISED_CHILD
 # LLM nur über den NuOrb-Proxy: alle Zugangsdaten aus der Container-Umgebung heraus (Hermes' Anbieter-Erkennung fände
 # sie sonst an config.yaml vorbei). Das Proxy-Token liest erst der Prozess als hermescode (Übergabedatei 0640
 # nuorb:hermescode, nuorb_coding.py token), root liest sie nie per Pfad.
-for _v in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -Ei 'API_KEY|_TOKEN|SECRET|PASSWORD|_AUTH|APIKEY|ACCESS_KEY'); do
+# Dazu alle *_PROXY (Review Welle 3 W4): Hermes umgeht einen Proxy-Server für 127.0.0.1 nur mit passendem NO_PROXY
+# (H:agent/process_bootstrap.py _get_proxy_for_base_url, H:agent/proxy_bypass.py), das Proxy-Token ginge sonst an ihn.
+# Die Sandbox braucht sie nicht: ihren Proxy setzt ihr eigener sshd (SetEnv), ssh gibt nichts weiter.
+for _v in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -Ei 'API_KEY|_TOKEN|SECRET|PASSWORD|_AUTH|APIKEY|ACCESS_KEY|_PROXY$'); do
   unset "$_v"
 done
 unset _v
 cd /opt/coding/home || exit 1
 SP="setpriv --reuid=hermescode --regid=hermescode --init-groups --inh-caps=-all"
-# Guard als hermescode; scheitert er (auch: kein Proxy-Token), Grund in die Marke für Panel und Aufgabenverwaltung
+# Guard als hermescode; scheitert er (auch: kein Proxy-Token, oder 127.0.0.1:$LLMPROXY_PORT gehört nicht nuorb,
+# Review G2: Hermes schickt das Token an jeden Lauscher), Grund in die Marke für Panel und Aufgabenverwaltung
 if ! why=$($SP /opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_coding.py guard 2>&1); then
   printf '%s\n' "$why"
   printf '%s\n' "$why" | tail -c 2000 > /run/nuorb/coding-blocked

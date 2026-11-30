@@ -69,7 +69,8 @@ if jc.tls_mode() != "selfsigned":
         except OSError:
             return 503, {"detail": "Admin-Schnittstelle noch nicht bereit."}
         try:
-            async with httpx.AsyncClient(verify=False, timeout=httpx.Timeout(60, connect=3)) as c:
+            # trust_env=False: das interne Token geht nie über einen Proxy-Server aus der Umgebung (Review Welle 3 W4)
+            async with httpx.AsyncClient(verify=False, trust_env=False, timeout=httpx.Timeout(60, connect=3)) as c:
                 r = await c.request(method, ui.ADMIN_URL + path, json=payload, headers={"X-NuOrb-Internal": token})
             try:
                 data = r.json()

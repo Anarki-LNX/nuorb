@@ -16,7 +16,7 @@ Umgebung (alle mit Standardwert):
                         daneben mode.json {"mode": "narrow"|"extended"} (schreibt nuorb_common.write_policy_mode)
   NUORB_POLICY_STATE    Zustand (nur dieser Dienst)      /opt/nuorb-policy/state   (marks/, log.jsonl)
   NUORB_POLICY_SUBJECT  Benutzer, gegen den geschützt wird  hermes
-  NUORB_POLICY_PROTECTED_PORTS  interne Dienste auf Loopback, nie freigebbar  8642,8443,8444,8650
+  NUORB_POLICY_PROTECTED_PORTS  interne Dienste auf Loopback, nie freigebbar  8642,8643,8443,8444,8650,8178
   NUORB_POLICY_GRANT_SOCKET     Socket für Freigaben (nur nuorb)  /run/nuorb-policy-grant/grant.sock
   NUORB_POLICY_GRANTER          Benutzer, der Freigaben erteilen darf  nuorb
   NUORB_POLICY_GRANT_TTL        Gültigkeit einer Freigabe in Sekunden (Standard, höchstens 3600)  600
@@ -64,11 +64,12 @@ STATE = Path(os.environ.get("NUORB_POLICY_STATE", "/opt/nuorb-policy/state"))
 MARKS = STATE / "marks"
 LOG_FILE = STATE / "log.jsonl"
 SUBJECT_USER = os.environ.get("NUORB_POLICY_SUBJECT", "hermes")
-# Interne Dienste auf Loopback (Hermes-API mit Freigabe-Endpunkt, Oberfläche, Admin): Standardports plus die Ports
-# aus der Container-Umgebung (der Testcontainer nutzt 19642/19443/19444)
+# Interne Dienste auf Loopback (Hermes-API mit Freigabe-Endpunkt, Coding-Gateway 8643, Oberfläche, Admin, LLM-Proxy,
+# STT-Router 8178): Standardports plus die Ports aus der Container-Umgebung (der Testcontainer nutzt 19642/19443/19444).
+# Review Gate D G8: 8643 und 8178 fehlten, eine eingetragene 127.0.0.1:8643 hätte das Coding-Gateway freigegeben.
 PROTECTED_PORTS = frozenset(int(p) for p in ",".join([
-    os.environ.get("NUORB_POLICY_PROTECTED_PORTS", "8642,8443,8444,8650"),
-    *(os.environ.get(k, "") for k in ("HERMES_API_PORT", "UI_PORT", "ADMIN_PORT", "LLMPROXY_PORT"))]).split(",")
+    os.environ.get("NUORB_POLICY_PROTECTED_PORTS", "8642,8643,8443,8444,8650,8178"),
+    *(os.environ.get(k, "") for k in ("HERMES_API_PORT", "UI_PORT", "ADMIN_PORT", "LLMPROXY_PORT", "STT_ROUTER_PORT"))]).split(",")
     if p.strip().isdigit())
 # 8650 = LLM-Proxy (nuorb_llmproxy.py): Das Coding-Gateway spricht ihn selbst an (eigene Modellverbindung, kein
 # Werkzeugaufruf, läuft also nicht durch diese Prüfung). Werkzeuge dürfen ihn nie ansprechen, auch nicht im Coding:
@@ -102,10 +103,24 @@ READ_TOOLS = frozenset({
 NON_SOURCE = frozenset({
     "skills_list", "todo_list", "clarify", "tool_search", "tool_describe", "tool_call", "kanban_show", "kanban_list",
     "memory", "write_file", "patch", "skill_manage", "image_generate", "text_to_speech", "todo",
-    # Bewusst nicht markierend (Restrisiko, siehe Bericht): Ausgaben von Shell und Python. Sonst bräuchte im
-    # erweiterten Modus jeder zweite Befehl eine Karte. Diese Werkzeuge gibt es nur im erweiterten Modus.
-    "terminal", "process_manage", "execute_code",
 })
+# M30-01: Ausgaben von Shell und Python (terminal, process_manage, execute_code) sind unklarer Herkunft und zählen
+# als fremd: „cat datei“, „curl …“, ein Build-Log oder eine Prozessausgabe bringen beliebigen Text in die Unterhaltung,
+# genau wie read_file. Bis v0.7.8 standen sie in NON_SOURCE (Restrisiko). Es gibt sie nur im erweiterten Modus.
+# Wirkung auf den Nutzerfluss im erweiterten Modus: der erste Shell-Befehl einer Unterhaltung läuft ohne Karte und
+# markiert sie (vor der Ausführung, M2). Danach braucht jedes Werkzeug mit Wirkung und Standardstufe
+# confirm_after_outside eine Bestätigung, auch der nächste Shell-Befehl. Wer das für die Shell nicht will, legt im
+# Panel eine Regel terminal (bzw. process_manage, execute_code) mit level allow an: dann läuft die Shell ohne Karte,
+# die Marke bleibt aber, und Senden, Schalten, Speichern usw. fragen weiter nach. Keine bestehende Sperre wird lockerer.
+#
+# A13-02 (Modus coding): Inhalte des Repos sind immer fremd (README, AGENTS.md, Kommentare, Testausgaben, Diffs
+# können Anweisungen tragen). Darum markieren dort alle Werkzeuge, deren Ergebnis Workspace-Inhalt zeigt, auch
+# patch und write_file (Hermes gibt geänderte Stellen, Diff bzw. Lint-Ausgabe zurück). Wirkung auf den Nutzerfluss im
+# Coding: die Standardstufe der Coding-Werkzeuge bleibt allow (die Wirkung bleibt in der Sandbox, alles andere ist im
+# Modus coding gesperrt), es entsteht also ohne Regel keine zusätzliche Karte. Die Marke steht aber ab dem ersten
+# Lesen fest: eine Regel confirm_after_outside (z. B. für terminal) greift danach, Protokoll und Panel zeigen die
+# Sitzung als „fremder Inhalt gelesen“, und unbeaufsichtigte Läufe bleiben so gesperrt wie bisher.
+CODING_SOURCE = frozenset({"terminal", "process_manage", "read_file", "search_files", "patch", "write_file"})
 # Eigene MCP-Werkzeuge, die nur lesen und deren Ergebnis keine fremden Anweisungen trägt
 OWN_READ_MCP = re.compile(r"^mcp__(smarthome__(geraete|zustand|raeume)|wetter__wetter|nuorb__[a-z_]*(lesen|status|info))$")
 # Mitgelieferte Skills von NuOrb: Lesen markiert nicht, Ändern ist gesperrt (sonst könnte das Modell eine
@@ -163,8 +178,11 @@ def skill_names(args: dict) -> set[str]:
     return names
 
 
-def is_source(tool: str, args: dict) -> bool:
-    """Kann das Ergebnis fremden Text enthalten? Default-deny: unbekannte Werkzeuge ja."""
+def is_source(tool: str, args: dict, mode: str | None = None) -> bool:
+    """Kann das Ergebnis fremden Text enthalten? Default-deny: unbekannte Werkzeuge ja. mode „coding“: zusätzlich
+    alle Werkzeuge, die Workspace-Inhalt zeigen (CODING_SOURCE, Repo-Inhalte sind immer fremd)."""
+    if mode == "coding" and tool in CODING_SOURCE:
+        return True
     if tool == "skill_view":
         return str(args.get("name") or "").strip().lower() not in OWN_SKILLS
     if tool == "cronjob_manage":   # „run“ und „list“ bringen Ausgaben früherer Läufe in die Unterhaltung
@@ -622,7 +640,7 @@ def decide(event: str, payload: dict, *, rules: dict, mode: str, mark: dict | No
     effect = is_effect(tool)
     if rules.get("degraded") and effect and level in ("allow", "confirm_after_outside"):
         level = "confirm"   # M3: Regeln kaputt oder manipuliert, Wirkung nie ohne Bestätigung
-    source = is_source(tool, args) or bool(rule and rule.get("outside") is True)
+    source = is_source(tool, args, mode) or bool(rule and rule.get("outside") is True)
 
     if event == "post":
         return out(None, "marked" if source else "seen", "outside content read" if source else "", level, source)

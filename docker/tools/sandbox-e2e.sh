@@ -15,6 +15,8 @@
 #           NUORB_SANDBOX_KEY        privater Schlüssel im NuOrb-Container (Standard: /opt/coding/ssh/sandbox-ed25519)
 #           NUORB_CODING_USER        Benutzer des Coding-Gateways, nur er darf den Schlüssel lesen (Standard: hermescode)
 #           NUORB_CODING_HOME        HERMES_HOME des Coding-Profils (config.yaml und Sync-Rückweg prüfen)
+#           NUORB_E2E_REQUIRE_CODING=1  Overlay Pflicht: übersprungene Coding-Teile (Projektordner-Mount, Coding-Profil)
+#                                    sind FAIL statt SKIP (Gate-Lauf, wie in sec-e2e-files.sh und sec-e2e-policy.sh)
 #           NUORB_E2E_OFFLINE=1      Prüfungen mit Internet überspringen (Ergebnis ist dann UNVOLLSTÄNDIG)
 #
 # Regeln für einen ehrlichen Nachweis (Review S2):
@@ -43,6 +45,9 @@ FAILS=0; SKIPS=0
 ok()   { echo "OK   $*"; }
 fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
 skip() { echo "SKIP $*"; SKIPS=$((SKIPS + 1)); }
+skip_coding() {
+  if [ "${NUORB_E2E_REQUIRE_CODING:-0}" = 1 ]; then fail "$* (NUORB_E2E_REQUIRE_CODING=1: Overlay ist Pflicht)"; else skip "$*"; fi
+}
 note() { echo "INFO $*"; }
 insp() { docker inspect -f "$2" "$1" 2>/dev/null; }
 # in_sb SHELL / in_c USER SHELL / in_eg SHELL: letzte Ausgabezeile; leer = Prüfung lief nicht
@@ -91,6 +96,10 @@ proxy_denied() {   # DESC URL: verlangt Squid-403 auf CONNECT
     "000 "*) fail "$1: keine Antwort vom Proxy ($r), Ablehnung nicht nachgewiesen";;
     *) fail "$1: $r";;
   esac
+}
+# read_cmd PFAD -> Shellbefehl mit fester Antwort: LESBAR, VERWEIGERT (nur „Permission denied“), sonst FEHLER:<Meldung>
+read_cmd() {
+  printf '%s' "if m=\$(LC_ALL=C cat '$1' 2>&1 >/dev/null); then echo LESBAR; else case \"\$m\" in *'Permission denied'*) echo VERWEIGERT ;; *) echo \"FEHLER:\$m\" ;; esac; fi"
 }
 hssh() { docker exec -u "$CU" "$C" timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=10 "$@"; }
 
@@ -147,7 +156,7 @@ expect "keine Prozesse des NuOrb-Containers sichtbar" "KEINE" \
   "$(in_sb 'n=$(cat /proc/[0-9]*/comm 2>/dev/null | grep -cE "hermes|s6-|nuorb_|uvicorn|whisper|piper"); [ "$n" = 0 ] && echo KEINE || echo "$n fremde"')"
 expect "keine setuid/setgid-Dateien" "0" "$(in_sb 'find / -xdev -type f -perm /6000 2>/dev/null | wc -l')"
 expect "rootfs schreibgeschützt" "DENIED" "$(in_sb 'touch /usr/local/.probe 2>/dev/null && echo WRITABLE || echo DENIED')"
-expect "authorized_keys schreibgeschützt" "DENIED" "$(in_sb 'touch /etc/nuorb-sandbox/authorized_keys 2>/dev/null && echo WRITABLE || echo DENIED')"
+expect "Volume mit dem öffentlichen Schlüssel in der Sandbox schreibgeschützt" "DENIED" "$(in_sb '[ -d /etc/nuorb-sandbox ] || exit 1; touch /etc/nuorb-sandbox/.probe 2>/dev/null && echo WRITABLE || echo DENIED')"
 expect "/workspace beschreibbar (Gegenprobe)" "WRITABLE" "$(in_sb 'touch /workspace/.e2e 2>/dev/null && rm -f /workspace/.e2e && echo WRITABLE || echo DENIED')"
 expect "kein /opt/data, Zustand, Policy-Socket" "FEHLEN" \
   "$(in_sb 'for p in /opt/data /opt/nuorb-state /opt/nuorb-policy /run/nuorb-policy /opt/models; do [ -e "$p" ] && { echo "DA:$p"; exit; }; done; echo FEHLEN')"
@@ -280,7 +289,8 @@ expect "hermes kann im Socket-Ordner nichts anlegen" "DENIED" "$(in_c hermes 'to
 expect "auch root im NuOrb-Container nicht (read-only)" "DENIED" "$(in_c root 'touch /opt/nuorb-sandbox/sock/.probe 2>/dev/null && echo WRITABLE || echo DENIED')"
 expect "privater Schlüssel für $CU lesbar" "LESBAR" "$(in_c "$CU" "test -r $KEY && echo LESBAR || echo NEIN")"
 for u in hermes nuorb nuorbpol; do
-  expect "$u kann den Sandbox-Schlüssel nicht lesen" "NEIN" "$(in_c "$u" "test -r $KEY && echo LESBAR || echo NEIN")"
+  # Existenz des Pfads: oben als $CU geprüft (dieselbe Datei). Ablehnung nur mit „Permission denied“ (W14).
+  expect "$u kann den Sandbox-Schlüssel nicht lesen" "VERWEIGERT" "$(in_c "$u" "$(read_cmd "$KEY")")"
 done
 W=$(hssh nuorb-sandbox 'echo "$(id -un) $(pwd)"' 2>/dev/null | tail -n 1)
 case "$W" in "coder "*) ok "Gegenprobe: ssh als $CU in die Sandbox ($W)";; *) fail "ssh als $CU scheitert: '$W'";; esac
@@ -306,12 +316,56 @@ echo "$E" | grep -qE '^(API_SERVER_KEY|NUORB_PROBE)=' && fail "sshd übernimmt V
 echo "$E" | grep -c '^HTTPS_PROXY=http://egress:3128$' >/dev/null && ok "ssh-Sitzung hat HTTPS_PROXY auf egress" || fail "ssh-Sitzung ohne Proxy-Umgebung"
 expect "/workspace 2750 coder:10010 in der Sandbox" "2750 10100 10010" "$(in_sb 'stat -c "%a %u %g" /workspace')"
 expect "umask 027 in ssh-Sitzungen" "0027" "$(hssh nuorb-sandbox 'umask' 2>/dev/null | tail -n 1)"
-if [ "$(insp "$C" '{{range .Mounts}}{{if eq .Destination "/opt/nuorb-sandbox-work"}}ja{{end}}{{end}}')" = ja ]; then
-  expect "Projektcode im NuOrb-Container für nuorb lesbar" "LESBAR" "$(in_c nuorb 'ls /opt/nuorb-sandbox-work >/dev/null 2>&1 && echo LESBAR || echo NEIN')"
+WK=/opt/nuorb-sbx/work
+if [ "$(insp "$C" '{{range .Mounts}}{{if eq .Destination "/opt/nuorb-sbx/work"}}ja{{end}}{{end}}')" = ja ]; then
+  expect "Projektcode im NuOrb-Container für nuorb lesbar" "LESBAR" "$(in_c nuorb "ls $WK >/dev/null 2>&1 && echo LESBAR || echo NEIN")"
+  expect "Arbeitsordner im NuOrb-Container schreibgeschützt" false \
+    "$(insp "$C" '{{range .Mounts}}{{if eq .Destination "/opt/nuorb-sbx/work"}}{{.RW}}{{end}}{{end}}')"
+  # Review Gate D G5: die Grenze ist der Elternordner im Image (root:nuorb 0750), nicht die Rechte, die coder setzt
+  expect "Elternordner /opt/nuorb-sbx root:nuorb 0750" "750 0 10010" "$(in_c nuorb 'stat -c "%a %u %g" /opt/nuorb-sbx')"
   for u in hermes "$CU"; do
-    expect "Projektcode im NuOrb-Container nicht für $u" "NEIN" "$(in_c "$u" 'ls /opt/nuorb-sandbox-work >/dev/null 2>&1 && echo LESBAR || echo NEIN')"
+    expect "Projektcode im NuOrb-Container nicht für $u" "VERWEIGERT" \
+      "$(in_c "$u" "if m=\$(LC_ALL=C ls $WK 2>&1 >/dev/null); then echo LESBAR; else case \"\$m\" in *'Permission denied'*) echo VERWEIGERT ;; *) echo \"FEHLER:\$m\" ;; esac; fi")"
   done
-else skip "Arbeitsordner nicht in den NuOrb-Container eingehängt (PK6-Mount fehlt)"; fi
+  # Gegenprobe: coder öffnet die Wurzel und legt eine lesbare Datei an; hermes und hermescode lesen trotzdem nichts.
+  # Danach Wurzel zurück auf 2750 (wie entrypoint.sh beim Start) und Datei weg.
+  P=$(in_sb 'chmod 0755 /workspace && umask 022 && echo g5 > /workspace/.e2e-g5 && echo OFFEN')
+  if [ "$P" = OFFEN ]; then
+    # Gegenprobe zuerst (W14): nuorb liest genau diese Datei. Sonst ergäbe auch ein falscher Pfad „nichts gelesen“.
+    expect "G5-Gegenprobe: nuorb liest dieselbe Datei" "g5" "$(in_c nuorb "cat $WK/.e2e-g5")"
+    for u in hermes "$CU"; do
+      expect "G5: $u liest nichts, auch wenn coder /workspace öffnet" "VERWEIGERT" "$(in_c "$u" "$(read_cmd "$WK/.e2e-g5")")"
+    done
+  else fail "G5-Gegenprobe lief nicht (coder konnte /workspace nicht öffnen: '$P')"; fi
+  expect "G5: /workspace wieder 2750, Probedatei entfernt" "2750 WEG" \
+    "$(in_sb 'rm -f /workspace/.e2e-g5; chmod 2750 /workspace; printf "%s " "$(stat -c %a /workspace)"; [ -e /workspace/.e2e-g5 ] && echo DA || echo WEG')"
+else skip_coding "Arbeitsordner nicht unter /opt/nuorb-sbx/work in den NuOrb-Container eingehängt (PK6-Mount fehlt oder alt)"; fi
+# Review Gate D G7 und Welle 3 W11: die Sandbox hängt genau das Volume mit dem öffentlichen Schlüssel ein (nur lesend),
+# das Coding-Volume mit dem privaten hängt nur der NuOrb-Container ein, und der Schlüssel ist der aktuelle
+expect "Sandbox: /etc/nuorb-sandbox ist coding_pub, schreibgeschützt" "JA" \
+  "$(insp "$SB" '{{range .Mounts}}{{if eq .Destination "/etc/nuorb-sandbox"}}{{.Name}}={{.RW}}{{end}}{{end}}' | grep -qE '_coding_pub=false$' && echo JA || echo NEIN)"
+CVOL=$(insp "$C" '{{range .Mounts}}{{if eq .Destination "/opt/coding"}}{{.Name}}{{end}}{{end}}')
+if [ -n "$CVOL" ]; then
+  # alle Container, auch gestoppte; die Gegenprobe ist der NuOrb-Container selbst in der Liste
+  expect "Coding-Volume ($CVOL) hängt nur im NuOrb-Container" "$(insp "$C" '{{.Name}}' | tr -d /)" \
+    "$(docker ps -a --filter "volume=$CVOL" --format '{{.Names}}' 2>/dev/null | sort | tr '\n' ' ' | sed 's/ $//')"
+else fail "Coding-Volume /opt/coding im NuOrb-Container nicht gefunden"; fi
+expect "coding_pub enthält nur den öffentlichen Schlüssel" "sandbox-ed25519.pub" \
+  "$(in_c hermes 'ls -A /opt/coding-pub | tr "\n" " " | sed "s/ $//"')"
+# Datei erst vollständig lesen: eine unlesbare Datei darf nicht als „0 Treffer“ zählen (W14)
+expect "coding_pub ohne privaten Schlüssel (Datei gelesen, ein ssh-ed25519-Schlüssel)" "1 0" \
+  "$(in_c hermes 'k=$(cat /opt/coding-pub/sandbox-ed25519.pub) && [ -n "$k" ] && printf "%s %s\n" "$(printf "%s\n" "$k" | grep -cE "^ssh-ed25519 [A-Za-z0-9+/=]+")" "$(printf "%s\n" "$k" | grep -c "PRIVATE KEY")"')"
+expect "coding_pub root 0755, Datei root 0644" "755 0 644 0" \
+  "$(in_c hermes 'printf "%s " $(stat -c "%a %u" /opt/coding-pub /opt/coding-pub/sandbox-ed25519.pub)' | sed 's/ $//')"
+expect "coding_pub für hermes nicht beschreibbar" "DENIED" \
+  "$(in_c hermes '[ -d /opt/coding-pub ] || exit 1; touch /opt/coding-pub/.probe 2>/dev/null && echo WRITABLE || echo DENIED')"
+# W11: veröffentlicht, in der Sandbox gültig und privater Schlüssel gehören zusammen (als hermescode abgeleitet)
+PUBK=$(in_c "$CU" "umask 077; ssh-keygen -y -P '' -f $KEY 2>/dev/null | cut -d' ' -f2")
+[ -n "$PUBK" ] || fail "öffentlicher Teil aus $KEY nicht ableitbar (als $CU)"
+expect "coding_pub passt zum aktuellen privaten Schlüssel" "${PUBK:-unbekannt}" \
+  "$(in_c hermes 'cut -d" " -f2 /opt/coding-pub/sandbox-ed25519.pub')"
+expect "Sandbox: genau dieser Schlüssel gilt, mit restrict" "restrict ssh-ed25519 ${PUBK:-unbekannt}" \
+  "$(in_sb 'n=$(wc -l < /run/sshd-keys/authorized_keys) && [ "$n" = 1 ] && cat /run/sshd-keys/authorized_keys')"
 expect "im Socket-Volume nur ssh.sock" "ssh.sock" "$(in_c hermes 'ls -A /opt/nuorb-sandbox/sock | tr "\n" " " | sed "s/ $//"')"
 
 echo "== 6. Über ssh (so arbeitet Hermes)"
@@ -326,7 +380,7 @@ expect "git zu nicht freigegebenem Host: Squid 403" 1 "$R"
 expect "git: Repo-Hooks aus" /dev/null "$(hssh nuorb-sandbox 'git config --system --get core.hooksPath' 2>/dev/null | tail -n 1)"
 
 echo "== 7. Coding-Profil"
-if [ -z "${NUORB_CODING_HOME:-}" ]; then skip "NUORB_CODING_HOME nicht gesetzt: Coding-Profil nicht geprüft"; else
+if [ -z "${NUORB_CODING_HOME:-}" ]; then skip_coding "NUORB_CODING_HOME nicht gesetzt: Coding-Profil nicht geprüft"; else
   R=$(docker exec -u "$CU" -w /opt/hermes -e HERMES_HOME="$NUORB_CODING_HOME" "$C" /opt/hermes/.venv/bin/python -c '
 import json, sys
 from hermes_yaml import safe_load

@@ -104,7 +104,8 @@ class Forwarder:
             return 503, {"detail": "Admin-Schnittstelle noch nicht bereit.", "code": "admin_not_ready"}
         headers = {"X-NuOrb-Internal": token, "X-NuOrb-Device": device}
         try:
-            async with httpx.AsyncClient(verify=self.verify, transport=self.transport,
+            # trust_env=False: nie über HTTP_PROXY und Verwandte, sonst sähe der Proxy-Server das Token (W4)
+            async with httpx.AsyncClient(verify=self.verify, transport=self.transport, trust_env=False,
                                          timeout=httpx.Timeout(self.timeout, connect=3)) as c:
                 r = await c.request(method, self.admin_url + path, params=params, json=body, headers=headers)
         except (httpx.HTTPError, OSError) as exc:

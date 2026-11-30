@@ -64,6 +64,52 @@ class Pruefungen(unittest.TestCase):
         self.assertTrue(all(tg[p]["cloud"] for p in pv.CATALOG))
         self.assertNotIn(f"ep:{LOCAL}", tg)
 
+    # Review W1: feste Netzliste statt ipaddress.is_private (dessen Ergebnis hängt von der Python-Version ab)
+    IPS = {"local": ("127.0.0.1", "127.8.8.8", "10.1.2.3", "172.16.0.1", "172.31.255.254", "192.168.1.50", "::1",
+                     "fd00::1", "fc12::1"),
+           "cloud": ("8.8.8.8", "172.32.0.1", "100.64.0.1", "2606:4700::1", "::ffff:8.8.8.8", "64:ff9b::808:808",
+                     "2002:808:808::1"),
+           "blocked": ("0.0.0.0", "169.254.169.254", "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "fe80::1",
+                       "ff02::1", "::ffff:192.168.1.50", "::ffff:127.0.0.1", "64:ff9b::c0a8:132", "64:ff9b::7f00:1",
+                       "64:ff9b:1::1", "2002:c0a8:132::1", "2002:7f00:1::1", "2001::1",
+                       "2001:0:4136:e378:8000:63bf:3f57:fecd", "::127.0.0.1", "fe80::1%eth0", "kein-ip")}
+
+    def test_ip_einstufung_fest(self):
+        for art, ips in self.IPS.items():
+            for ip in ips:
+                with self.subTest(ip=ip):
+                    self.assertEqual(pv.ip_kind(ip), art)
+
+    def test_lokale_url_stabil(self):
+        for art, ips in self.IPS.items():
+            for ip in ips:
+                if ip != "kein-ip" and "%" not in ip:
+                    with self.subTest(ip=ip):
+                        self.assertEqual(pv.is_local_url(f"http://[{ip}]/v1" if ":" in ip else f"http://{ip}/v1"),
+                                         art == "local")
+
+    def test_url_ohne_sonderzeichen_im_host(self):
+        for bad in ("http://evil.example\\.local/v1", "http://evil.example%2f.local/v1", "http://evil.example%23.local/v1",
+                    "http://[fe80::1%25eth0]/v1", "http://x:99999/v1", "http://x:abc/v1", "http://müller.local/v1"):
+            with self.subTest(bad=bad), self.assertRaises(pv.ProviderError):
+                pv.check_url(bad)
+
+    def test_lokales_gehirn_ist_nicht_pauschal_lokal(self):
+        for e, cloud in (({"api": "https://api.example.com/v1"}, True), ({"api": "http://8.8.8.8/v1"}, True), ({}, True),
+                         ({"api": "http://nas.example.org/v1"}, True), ({"api": "http://192.168.1.50:11434/v1"}, False),
+                         ({"api": "http://127.0.0.1:1/v1", "base_url": "https://api.example.com/v1"}, True)):
+            with self.subTest(e=e):
+                tg = pv.targets({LOCAL: e}, LOCAL)
+                self.assertEqual((tg["local"]["cloud"], tg["local"].get("url")), (cloud, e.get("api", "")))
+        self.assertTrue(pv.targets({}, LOCAL)["local"]["cloud"])
+
+    def test_bestaetigte_einstufung_nur_fuer_genau_diese_adresse(self):
+        best = {"local": {"url": "http://ollama:11434/v1", "cloud": False}}
+        self.assertFalse(pv.targets({LOCAL: {"api": "http://ollama:11434/v1/"}}, LOCAL, best)["local"]["cloud"])
+        self.assertTrue(pv.targets({LOCAL: {"api": "http://ollama:11435/v1"}}, LOCAL, best)["local"]["cloud"])
+        best = {"local": {"url": "http://192.168.1.50/v1", "cloud": True}}   # nie lockerer als der Admin es sah
+        self.assertTrue(pv.targets({LOCAL: {"api": "http://192.168.1.50/v1"}}, LOCAL, best)["local"]["cloud"])
+
     def test_endpunkt_name_und_eintrag(self):
         for bad in ("A", "openai", "local", "x", "../x", "a b", "a" * 40, "custom"):
             with self.subTest(bad=bad), self.assertRaises(pv.ProviderError):
@@ -185,7 +231,43 @@ class Modelllisten(unittest.TestCase):
         self.assertEqual(r["models"], [{"id": "qwen"}])
 
 
+    def test_umgebungsproxy_nie_bei_adressen_aus_der_config(self):
+        """Review W4: Schlüssel und Anfragen an Adressen aus config.yaml gehen nie über HTTP_PROXY."""
+        from unittest import mock as um
+        gesehen = []
+        echt = httpx.AsyncClient
+
+        def merken(**kw):
+            gesehen.append(kw.get("trust_env", True))
+            return echt(**kw)
+        tr = mock(lambda req: httpx.Response(200, json={"data": []}))
+        with um.patch.object(httpx, "AsyncClient", merken):
+            for t in ("local", "ep:localai", "ep:fremd"):
+                run(pv.list_models({**targets()[t], "url": "http://192.168.1.50/v1"}, "", refresh=True, transport=tr))
+        self.assertEqual(gesehen, [False, False, False])
+
+
 class Routing(unittest.TestCase):
+    def test_bestaetigung_fuer_alle_rollen(self):
+        """Review W3: auch Rollen, die nur der LLM-Proxy nutzt, brauchen beim Speichern confirm_cloud."""
+        tg = targets()
+        for rolle in pv.ROLES:
+            with self.subTest(rolle=rolle):
+                rt = pv.check_routing({"roles": {rolle: {"target": "openai", "model": "gpt-x"}}}, tg)
+                self.assertEqual(pv.routing_changes(rt, tg)[1], [f"{pv.ROLE_LABELS[rolle]}: OpenAI"])
+
+    def test_cloud_modelle_auf_lokalen_zielen(self):
+        """Review W1: Ollama-Modelle mit Cloud-Kennung zählen wie Cloud, auch auf einem lokalen Ziel."""
+        tg = targets()
+        for regel in ({"roles": {"coding": {"target": "local", "model": "gpt-oss:120b-cloud"}}},
+                      {"fallback": [{"target": "ep:localai", "model": "kimi-k2:cloud"}]}):
+            with self.subTest(regel=regel):
+                rt = pv.check_routing(regel, tg)
+                self.assertEqual(len(pv.routing_changes(rt, tg)[1]), 1)
+        rt = pv.check_routing({"roles": {"coding": {"target": "local", "model": "x:cloud"}}}, tg)
+        self.assertTrue({r["role"]: r for r in pv.role_view(rt, tg, {})}["coding"]["cloud"])
+        self.assertFalse(pv.is_cloud_model("gemma4-26b-64k:latest"))
+
     def test_pruefung(self):
         tg = targets()
         ok = pv.check_routing({"roles": {"coding": {"target": "ep:localai", "model": "qwen"}},
@@ -215,7 +297,7 @@ class Routing(unittest.TestCase):
         self.assertEqual(ch["providers.mistral"], {"name": "Mistral", "api": "https://api.mistral.ai/v1",
                                                    "key_env": "MISTRAL_API_KEY"})
         self.assertNotIn("coding", json.dumps(ch))          # nur gespeichert, nicht in Hermes
-        self.assertEqual(cloud, ["Fallback: DeepSeek", "Subagenten: Mistral"])
+        self.assertEqual(cloud, ["Coding: OpenAI", "Fallback: DeepSeek", "Subagenten: Mistral"])
         leer, cloud = pv.routing_changes(pv.check_routing({}, tg), tg)
         self.assertNotIn("fallback_providers", leer)        # Gehirn-Modus bleibt zuständig
         self.assertEqual((leer["delegation.provider"], leer["auxiliary.compression.provider"]), ("", "auto"))

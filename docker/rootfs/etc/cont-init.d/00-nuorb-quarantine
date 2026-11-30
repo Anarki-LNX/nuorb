@@ -9,4 +9,7 @@
 # engen Modus installs/ mit facts.json, scripts/ und .local/bin nach /opt/data/nuorb-quarantine (nuorb_fsops.py
 # boot-quarantine). Modus aus tools.json und mode.json im Zustands-Volume; nicht lesbar: eng.
 # Ein Fehler hält den Start nicht an (s6-overlay macht weiter); der Guard blockiert das Gateway dann trotzdem.
+# Davor (Review Welle 3 W11): den veröffentlichten Sandbox-Schlüssel (Volume coding_pub, nur mit dem Overlay)
+# zurückziehen. Neu veröffentlicht ihn erst nuorb_coding.py prepare, abgeleitet aus dem privaten Schlüssel dieses Starts.
+/opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_coding.py unpublish || echo "[nuorb-quarantine] old sandbox key not removed"
 /opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_fsops.py boot-quarantine "${HERMES_HOME:-/opt/data}"

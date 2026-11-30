@@ -14,7 +14,10 @@ COPY app/ /f/opt/nuorb/app/
 COPY rootfs/ /f/
 COPY licenses/ /f/usr/share/doc/nuorb/
 COPY patches/ /f/usr/share/doc/nuorb/patches/
-RUN mkdir -p /f/opt/nuorb/home/.config /f/opt/models /f/opt/nuorb-state /f/opt/coding \
+# /opt/coding-pub: nur der öffentliche Sandbox-Schlüssel (Review G7). /opt/nuorb-sbx/work: Arbeitsordner der Sandbox
+# (nur lesend, Review G5) unter einem festen Elternordner root:nuorb 0750 (unten), egal was coder in der Wurzel einstellt.
+RUN mkdir -p /f/opt/nuorb/home/.config /f/opt/models /f/opt/nuorb-state /f/opt/coding /f/opt/coding-pub \
+      /f/opt/nuorb-sbx/work \
  && mkdir -p /f/opt/nuorb/ui-home/.hermes/cache && ln -s /opt/models/voices /f/opt/nuorb/ui-home/.hermes/cache/piper-voices \
  && ln -s /opt/nuorb-state/policy /f/opt/nuorb-policy
 
@@ -59,6 +62,7 @@ COPY --from=files /f/ /
 RUN ln -sfn /opt/data /opt/nuorb/home/.hermes \
  && ln -sfn /opt/nuorb-state/nuorb/config /opt/nuorb/home/.config/nuorb \
  && chown hermes:hermes /opt/models \
+ && chown root:nuorb /opt/nuorb-sbx && chmod 0750 /opt/nuorb-sbx \
  && /opt/nuorb/venv/bin/python -m compileall -q /opt/nuorb/app /opt/nuorb/ui /opt/nuorb/admin /opt/nuorb/stt /opt/nuorb/smarthome \
  && /opt/nuorb/venv/bin/python -I /opt/nuorb/app/license_inventory.py /usr/share/doc/nuorb
 # Lizenzen: /usr/share/doc/nuorb/ (THIRD_PARTY_LICENSES.md, LICENSE-NuOrb.txt, Python-Paketliste + Lizenzdateien);
@@ -66,7 +70,7 @@ RUN ln -sfn /opt/data /opt/nuorb/home/.hermes \
 LABEL org.opencontainers.image.licenses="MIT AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-3.0-only" \
       org.opencontainers.image.source="https://github.com/Anarki-LNX/nuorb" \
       org.opencontainers.image.title="NuOrb" \
-      org.nuorb.hermes.modified="agent/tool_executor.py _pre_tool_block: an error in the pre_tool_call hook dispatch blocks the tool call (patch /usr/share/doc/nuorb/patches/hermes_hook_fail_closed.py); added plugin /opt/hermes/plugins/nuorb_guard"
+      org.nuorb.hermes.modified="agent/tool_executor.py _pre_tool_block: an error in the pre_tool_call hook dispatch blocks the tool call (patch /usr/share/doc/nuorb/patches/hermes_hook_fail_closed.py); added plugin /opt/hermes/plugins/nuorb_guard; replaced /etc/cont-init.d/015-supervise-perms (skips the nuorb-* services)"
 
 EXPOSE 8443 8444
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 CMD ["/opt/nuorb/bin/healthcheck"]

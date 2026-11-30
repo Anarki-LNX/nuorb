@@ -24,14 +24,17 @@ Aufbau von /opt/coding (Einhängepunkt root 0711: nur durchgehen, hermes sieht n
   gateway/               root:nuorb 0750   api.key root:nuorb 0640 (für tasks_api coding_key_file; hermescode kann ihn
                          nicht ersetzen und so die Aufgabenverwaltung nicht auf einen fremden Schlüssel lenken)
   quarantine/            root 0700   Beiseitegelegtes
+  .keygen-<8 hex>/       root 0700   nur während ssh-keygen; Reste eines abgebrochenen Laufs entfernt der nächste prepare
 
-Aufruf:  nuorb_coding.py prepare   (root, aus nuorb-init, nur wenn das Overlay aktiv ist)
+Aufruf:  nuorb_coding.py unpublish (root, cont-init 00: veröffentlichten Sandbox-Schlüssel zurückziehen, W11)
+         nuorb_coding.py prepare   (root, aus nuorb-init, nur wenn das Overlay aktiv ist)
          nuorb_coding.py guard     (hermescode, im s6-Dienst nuorb-coding-gw vor „hermes gateway run“)
          nuorb_coding.py token     (hermescode, im run-Skript: Proxy-Token auf stdout für PROXY_KEY_ENV)
          nuorb_coding.py enabled   (Exit 0, wenn das Overlay aktiv ist)
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -49,6 +52,9 @@ import nuorb_fsops as fs  # noqa: E402
 
 ROOT = os.environ.get("NUORB_CODING_ROOT", "/opt/coding")
 USER = os.environ.get("NUORB_CODING_USER", "hermescode")
+# Review Gate D G7: eigenes kleines Volume nur mit dem öffentlichen Schlüssel (die Sandbox sieht /opt/coding nie)
+PUB_ROOT = os.environ.get("NUORB_CODING_PUB", "/opt/coding-pub")
+PUB_NAME = "sandbox-ed25519.pub"
 PORT = 8643
 SANDBOX_HOST, SANDBOX_USER, WORKSPACE = "nuorb-sandbox", "coder", "/workspace"
 POLICY_SOCKET = "/run/nuorb-policy-coding/policy.sock"
@@ -65,10 +71,12 @@ DISABLED_TOOLSETS = ("web", "search", "x_search", "browser", "vision", "image_ge
                      "cronjob", "memory", "skills", "session_search", "connections", "computer_use", "kanban", "tts",
                      "video", "video_gen", "discord", "discord_admin")
 # Hermes-Ordner im Coding-Profil, deren Inhalt die Sandbox per sync_back schreiben könnte oder die Profile/Ausführung
-# ohne Werkzeugaufruf bringen: bei jedem Start beiseite (cache wird neu und leer angelegt, skills root-eigen und leer)
+# ohne Werkzeugaufruf bringen: bei jedem Start beiseite (cache wird neu und leer angelegt, skills root-eigen und leer).
+# cron (Review Gate D G6): geplante Jobs über /api/jobs des Coding-Gateways überlebten sonst jeden Neustart und liefen
+# unbeaufsichtigt in der Sandbox. Die Aufgabenverwaltung braucht keine Jobs; der Guard verlangt jobs.json leer.
 SET_ASIDE = ("cache", "document_cache", "image_cache", "audio_cache", "video_cache", "browser_screenshots",
              "web_cache", "delegation_cache", "profiles", "active_profile", "plugins", "hooks", ".ssh", "scripts",
-             "installs", ".local", "skills")
+             "installs", ".local", "skills", "cron")
 MAX_YAML = 1 << 20
 # Umgebungsnamen, die nach Zugangsdaten aussehen: im Coding-Gateway nicht erlaubt (das run-Skript nimmt sie heraus),
 # sonst fände Hermes' Anbieter-Erkennung Schlüssel an den Proxy vorbei. Nur PROXY_KEY_ENV bleibt.
@@ -77,7 +85,10 @@ SECRET_ENV = ("API_KEY", "_TOKEN", "SECRET", "PASSWORD", "_AUTH", "APIKEY", "ACC
 # (0640 nuorb:hermescode), liest das run-Skript ALS hermescode in genau diese Variable (P1: an den Eintragsnamen
 # gebunden, nuorb_common.endpoint_key_env("nuorb-proxy")). Kein anderer Anbieter, kein Fallback, keine Hilfsmodelle.
 PROXY_PROVIDER = "nuorb-proxy"
-PROXY_URL = f"http://127.0.0.1:{int(os.environ.get('LLMPROXY_PORT') or 8650)}/v1"
+PROXY_PORT = int(os.environ.get("LLMPROXY_PORT") or 8650)
+PROXY_URL = f"http://127.0.0.1:{PROXY_PORT}/v1"
+PROXY_WAIT = 20.0                    # Sekunden, die der Guard höchstens wartet, bis der Proxy lauscht
+PROXY_USER = "nuorb"                 # nuorb-llmproxy läuft als nuorb (Guard prüft den Besitzer des Ports, Review G2)
 PROXY_KEY_ENV = "NUORB_EP_NUORB_PROXY_API_KEY"
 PROXY_ROLES = ("coding", "architecture", "tests", "docs")
 PROXY_MODEL = "nuorb/coding"
@@ -284,6 +295,59 @@ def _keygen(tmpdir_fd: int) -> tuple[bytes, bytes]:
     return priv, pub
 
 
+KEYGEN_PREFIX = ".keygen-"
+KEYGEN_RE = re.compile(r"\.keygen-[0-9a-f]{8}")
+
+
+def _keygen_dir(base: int, ids: CodingIds) -> tuple[str, int]:
+    """Neuer, leerer Arbeitsordner für ssh-keygen direkt in /opt/coding (root 0711): exklusiv angelegt (kein
+    vorhandener Ordner, kein Symlink wird übernommen), geöffnet mit O_NOFOLLOW, Besitz root und 0700 am Deskriptor
+    geprüft. (Name, Deskriptor); der Aufrufer schließt und räumt ihn weg (_remove_keygen)."""
+    name = KEYGEN_PREFIX + secrets.token_hex(4)
+    os.mkdir(name, 0o700, dir_fd=base)   # FileExistsError statt Übernahme eines fremden Eintrags
+    try:
+        fd = os.open(name, fs.O_DIR, dir_fd=base)
+    except BaseException:
+        _remove_keygen(base, name)
+        raise
+    try:
+        os.fchown(fd, ids.root, ids.root)
+        os.fchmod(fd, 0o700)
+        st = os.fstat(fd)
+        if (st.st_uid, stat.S_IMODE(st.st_mode)) != (ids.root, 0o700):
+            raise fs.UnsafePath(errno.EPERM, "keygen folder not root 0700", name)
+        return name, fd
+    except BaseException:
+        os.close(fd)
+        _remove_keygen(base, name)
+        raise
+
+
+def _remove_keygen(base: int, name: str) -> str | None:
+    """Einen Arbeitsordner von ssh-keygen entfernen (fs.remove_tree_at: kein Symlink wird verfolgt, ein Symlink an
+    der Stelle wird nur selbst gelöscht). Nur Namen der Form .keygen-<8 hex> direkt unter /opt/coding. Fehler als
+    Text zurück (nie über einen laufenden Fehler hinweg werfen)."""
+    if not KEYGEN_RE.fullmatch(name):
+        return f"{name!r} is not a keygen folder, left alone"
+    try:
+        fs.remove_tree_at(base, name)
+        return None
+    except OSError as exc:
+        return f"{name} not removed ({exc.__class__.__name__}: {exc})"
+
+
+def remove_keygen_leftovers(base: int) -> list[str]:
+    """Reste früherer Läufe (Abbruch während ssh-keygen, Stromausfall): alle .keygen-<8 hex> direkt in /opt/coding
+    weg, über den Deskriptor von /opt/coding (kein Pfad, kein Symlink-Folgen, nichts außerhalb). Andere Namen bleiben."""
+    notes = []
+    with os.scandir(base) as it:
+        names = sorted(e.name for e in it if e.name.startswith(KEYGEN_PREFIX))
+    for n in names:
+        why = _remove_keygen(base, n)
+        notes.append(why or f"leftover {n} from an earlier run removed")
+    return notes
+
+
 def _quarantine(base: int, ids: CodingIds, stamp: str) -> int:
     q = fs.mkdir_at(base, "quarantine", 0o700, ids.root, ids.root)
     try:
@@ -309,9 +373,92 @@ def policy_run_dir(ids: CodingIds, run: str = "/run") -> None:
         os.close(rfd)
 
 
-def prepare(ids: CodingIds | None = None, root: str = ROOT, keygen=_keygen) -> list[str]:
-    """Aufbau von /opt/coding bei jedem Start (siehe Moduldoku). Gibt Meldungen zurück; OSError bei Fehlern."""
+PUB_KEY_RE = re.compile(rb"ssh-ed25519 [A-Za-z0-9+/=]{4,1000}( [\x21-\x7e]{1,100})?\n?")
+
+
+def _derive_pub(priv: bytes) -> bytes:
+    """Öffentlicher Teil zum privaten Schlüssel (ssh-keygen -y). Der private Schlüssel liegt dabei nur im Speicher
+    (memfd, 0600): keine Kopie auf der Platte, kein Pfad, dem jemand einen Symlink unterschieben kann. Die Datei
+    selbst ginge nicht, ssh-keygen lehnt als root eine eigene Datei mit 0640 ab. OSError, wenn er nicht lesbar ist."""
+    fd = os.memfd_create("nuorb-key")   # close-on-exec, nur ssh-keygen erbt den Deskriptor (pass_fds)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(priv)
+        while view:
+            view = view[os.write(fd, view):]
+        # -P "": nie nach einer Passphrase fragen (ein verschlüsselter Schlüssel ist ein Fehler)
+        r = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", f"/proc/self/fd/{fd}"], check=False,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
+                           pass_fds=(fd,))
+    except subprocess.SubprocessError as exc:
+        raise OSError(errno.EIO, f"ssh-keygen -y failed ({exc.__class__.__name__})") from None
+    finally:
+        os.close(fd)
+    if r.returncode != 0 or not r.stdout:
+        raise OSError(errno.EIO, "private key of the sandbox connection is not usable (ssh-keygen -y)")
+    return r.stdout
+
+
+def _same_key(a: bytes | None, b: bytes) -> bool:
+    """Gleicher Schlüssel (Typ und Base64, der Kommentar zählt nicht)? a muss zusätzlich das erwartete Format haben."""
+    return bool(a) and PUB_KEY_RE.fullmatch(a or b"") is not None and (a or b"").split()[:2] == b.split()[:2]
+
+
+def unpublish_pubkey(pub_root: str | None = None) -> bytes | None:
+    """Review Welle 3 W11: veröffentlichten Schlüssel zurückziehen, bevor irgendetwas Neues entsteht. Läuft bei jedem
+    Containerstart zweimal: ganz am Anfang (cont-init 00) und zu Beginn von prepare. Scheitert prepare danach, bleibt
+    nichts Altes gültig. Ohne pub_root nur, wenn PUB_ROOT ein eigenes Volume ist. Symlinks werden nie verfolgt.
+    Gibt den bisherigen Inhalt zurück (nur für die Meldung)."""
+    if pub_root is None:
+        if not fs.is_mountpoint(PUB_ROOT):
+            return None
+        pub_root = PUB_ROOT
+    pfd = fs.open_dir(pub_root)
+    try:
+        try:
+            old = fs.read_at(pfd, PUB_NAME, 4096)
+        except OSError:
+            old = None
+        fs.remove_tree_at(pfd, PUB_NAME)
+        with contextlib.suppress(OSError):   # wie fs.write_at: nicht jedes Dateisystem kann fsync auf Ordner
+            os.fsync(pfd)
+        return old
+    finally:
+        os.close(pfd)
+
+
+def publish_pubkey(pub: bytes, ids: CodingIds, pub_root: str | None = None, before: bytes | None = None) -> list[str]:
+    """pub (aus dem privaten Schlüssel abgeleitet) nach PUB_ROOT schreiben (Volume coding_pub, root 0755, Datei root
+    0644); die Sandbox hängt genau dieses Volume nur lesend ein und folgt Änderungen (entrypoint.sh). Ohne
+    pub_root nur, wenn PUB_ROOT ein eigenes Volume ist (ältere compose.sandbox.yaml: Hinweis, sonst nichts). Der
+    Inhalt muss genau eine ssh-ed25519-Zeile sein (sonst OSError: kein Schlüssel für die Sandbox, Gateway bleibt aus).
+    before: Inhalt vor unpublish_pubkey, gleicher Schlüssel ergibt keine Meldung."""
+    if pub_root is None:
+        if not fs.is_mountpoint(PUB_ROOT):
+            return [f"{PUB_ROOT} is not a separate volume (older compose.sandbox.yaml): public key not published there"]
+        pub_root = PUB_ROOT
+    if not PUB_KEY_RE.fullmatch(pub):
+        raise fs.UnsafePath(errno.EINVAL, "public key of the sandbox connection has an unexpected format", PUB_NAME)
+    pfd = fs.open_dir(pub_root)
+    try:
+        st = os.fstat(pfd)
+        if (st.st_uid, st.st_gid) != (ids.root, ids.root):
+            os.fchown(pfd, ids.root, ids.root)
+        if stat.S_IMODE(st.st_mode) != 0o755:
+            os.fchmod(pfd, 0o755)
+        fs.write_at(pfd, PUB_NAME, pub, 0o644, ids.root, ids.root)
+        return [] if _same_key(before, pub) else [f"public key for the sandbox published in {pub_root}/{PUB_NAME}"]
+    finally:
+        os.close(pfd)
+
+
+def prepare(ids: CodingIds | None = None, root: str = ROOT, keygen=_keygen, pub_root: str | None = None,
+            derive=_derive_pub) -> list[str]:
+    """Aufbau von /opt/coding bei jedem Start (siehe Moduldoku). Gibt Meldungen zurück; OSError bei Fehlern.
+    pub_root: Ziel für den öffentlichen Schlüssel (Tests); ohne Angabe PUB_ROOT, falls eingehängt.
+    keygen, derive: ssh-keygen (Tests ersetzen sie)."""
     ids = ids or CodingIds.from_system()
+    before = unpublish_pubkey(pub_root)   # W11: erst zurückziehen, veröffentlicht wird nur ganz am Ende
     notes: list[str] = []
     base = fs.open_dir(root)
     stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
@@ -322,6 +469,7 @@ def prepare(ids: CodingIds | None = None, root: str = ROOT, keygen=_keygen) -> l
             os.fchown(base, ids.root, ids.root)
         if stat.S_IMODE(st.st_mode) != 0o711:
             os.fchmod(base, 0o711)   # durchgehen ja (nuorb zu gateway/, hermescode zu home/), auflisten nein
+        notes += remove_keygen_leftovers(base)   # vor allem anderen, auch wenn der Schlüssel schon da ist
         # Ordner (ein Symlink oder eine Datei an der Stelle ist ein Fehler, fs.mkdir_at)
         home = fs.mkdir_at(base, "home", 0o700, ids.code, ids.code_g)
         sshd = fs.mkdir_at(base, "ssh", 0o750, ids.root, ids.code_g)
@@ -376,19 +524,36 @@ def prepare(ids: CodingIds | None = None, root: str = ROOT, keygen=_keygen) -> l
             except OSError:
                 have = None
             if not have:
-                tfd = fs.mkdir_at(base, f".keygen-{secrets.token_hex(4)}", 0o700, ids.root, ids.root)
+                # Schlüssel entstehen in einem eigenen Ordner root 0700, der im Erfolgs- und im Fehlerfall wieder
+                # verschwindet; bleibt er nach einem harten Abbruch liegen, räumt ihn der nächste Lauf (oben) weg
+                tname, tfd = _keygen_dir(base, ids)
                 try:
                     priv, pub = keygen(tfd)
                 finally:
                     os.close(tfd)
-                    for n in os.listdir(base):
-                        if n.startswith(".keygen-"):
-                            fs.remove_tree_at(base, n)
+                    why = _remove_keygen(base, tname)
+                    if why:
+                        notes.append(why)
                 fs.write_at(sshd, "sandbox-ed25519.pub", pub, 0o644, ids.root, ids.root)
                 fs.write_at(sshd, "sandbox-ed25519", priv, 0o640, ids.root, ids.code_g)
                 notes.append(f"new ssh key for the sandbox: {root}/ssh/sandbox-ed25519.pub (authorized_keys of the sandbox)")
+                have = priv
             else:
                 fs.fix_file_at(sshd, "sandbox-ed25519", owner=ids.root, uid=ids.root, gid=ids.code_g, mode=0o640)
+            #    Der öffentliche Teil kommt immer aus dem privaten (W11), die Datei .pub ist nur eine Kopie davon:
+            #    fehlt sie, ist sie ein Symlink oder passt sie nicht, wird sie ersetzt. Ein unbrauchbarer privater
+            #    Schlüssel ist ein Fehler (kein stilles neues Paar, Coding bleibt aus).
+            pub = derive(have)
+            try:
+                old_pub = fs.read_at(sshd, "sandbox-ed25519.pub", 4096)
+            except OSError:
+                old_pub = None
+            if not _same_key(old_pub, pub):
+                fs.write_at(sshd, "sandbox-ed25519.pub", pub, 0o644, ids.root, ids.root)
+                notes.append("public key was missing or did not match, rebuilt from the private key")
+            # 6. Öffentlichen Schlüssel getrennt bereitstellen (Review Gate D G7): die Sandbox hängt nur dieses
+            #    Volume ein, nie /opt/coding (dort liegt der private Schlüssel)
+            notes += publish_pubkey(pub, ids, pub_root, before)
         finally:
             for fd in (home, sshd, gwd):
                 os.close(fd)
@@ -423,6 +588,8 @@ def state_problems(root: str = ROOT, uid: int | None = None, root_uid: int = 0) 
     for n in ("profiles", "active_profile", "plugins", ".ssh"):
         if os.path.lexists(home / n):
             out.append(f"home/{n} must not exist")
+    if (why := cron_problem(home)):
+        out.append(why)
     try:
         allow = json.loads((home / "shell-hooks-allowlist.json").read_text(encoding="utf-8")).get("approvals") or []
     except (OSError, ValueError, AttributeError):
@@ -431,6 +598,41 @@ def state_problems(root: str = ROOT, uid: int | None = None, root_uid: int = 0) 
         if not any(isinstance(e, dict) and e.get("event") == ev and e.get("command") == f"{POLICY_CMD} {a}" for e in allow):
             out.append(f"policy hook {a} not in shell-hooks-allowlist.json")
     return out
+
+
+def cron_problem(home: Path) -> str | None:
+    """Review Gate D G6: keine geplanten Jobs im Coding-Profil. cron/ (Hermes legt es selbst an, Herzschlag-Dateien)
+    darf es geben, cron/jobs.json nur ohne Jobs. Nicht lesbar, Symlink, kaputt oder mit Jobs: Problem (fail closed).
+    prepare legt cron/ bei jedem Containerstart beiseite; der Guard hält das Gateway auch bei einem Dienst-Neustart an."""
+    try:
+        cst = os.lstat(home / "cron")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"home/cron not checkable ({exc.__class__.__name__})"
+    if not stat.S_ISDIR(cst.st_mode):
+        return "home/cron must be a directory"
+    try:
+        dfd = fs.open_dir(str(home / "cron"))
+        try:
+            raw = fs.read_at(dfd, "jobs.json", 1 << 20)
+        finally:
+            os.close(dfd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"home/cron/jobs.json not checkable ({exc.__class__.__name__})"
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8-sig")) if raw.strip() else {}
+    except ValueError:
+        return "home/cron/jobs.json is not valid JSON"
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    if jobs in (None, [], {}):
+        return None
+    return ("scheduled jobs in the coding profile (home/cron/jobs.json): not allowed, they are set aside on the next "
+            "start of NuOrb")
 
 
 def read_token(out_dir: str | None = None) -> str:
@@ -451,6 +653,13 @@ def read_token(out_dir: str | None = None) -> str:
     if not TOKEN_RE.fullmatch(tok):
         raise ValueError(f"{out_dir}/{TOKEN_NAME} does not look like a NuOrb proxy token")
     return tok
+
+
+def proxy_env_names(env) -> list[str]:
+    """Review Welle 3 W4: gesetzte *_PROXY-Variablen (jede Schreibweise, ohne NO_PROXY). Hermes nimmt sie auch für
+    Modellaufrufe an 127.0.0.1 (eine Ausnahme gibt es nur über NO_PROXY), das Proxy-Token ginge an den Proxy-Server.
+    Das run-Skript nimmt sie heraus; hier die zweite Prüfung. Nur Namen, nie Werte (können Zugangsdaten enthalten)."""
+    return sorted(k for k in env if k.upper().endswith("_PROXY") and k.upper() != "NO_PROXY" and env.get(k))
 
 
 def guard(root: str = ROOT, env=os.environ, check_service: bool = True) -> list[str]:
@@ -478,17 +687,52 @@ def guard(root: str = ROOT, env=os.environ, check_service: bool = True) -> list[
     leaked = sorted(k for k in env if k != PROXY_KEY_ENV and any(x in k.upper() for x in SECRET_ENV))
     if leaked:
         out.append(f"provider secrets in the environment ({', '.join(leaked[:5])}): only the NuOrb proxy token")
+    if (px := proxy_env_names(env)):
+        out.append(f"proxy variables in the environment ({', '.join(px[:5])}): the LLM proxy token would go to that "
+                   "proxy server")
     import hermes_guard
     out += hermes_guard.env_problems(env)
     if check_service and (svc := hermes_guard.service_problem(POLICY_SOCKET)):
         out.append(svc)
+    # Gewartet wird nur, wenn sonst alles stimmt (ein anderer Grund lehnt ohnehin sofort ab)
+    if check_service and (lp := proxy_listener_problem(wait=0.0 if out else PROXY_WAIT)):
+        out.append(lp)
     return out
+
+
+def proxy_listener_problem(files: tuple[str, ...] | None = None, user: str = PROXY_USER,
+                           wait: float = 0.0) -> str | None:
+    """Review Gate D G2: Das Coding-Gateway (Hermes als hermescode) schickt das Proxy-Token bei jedem Modellaufruf an
+    127.0.0.1:LLMPROXY_PORT. Hermes selbst prüft nicht, wer dort lauscht; darum einmal vor dem Start: der lauschende
+    Socket muss dem Benutzer nuorb gehören (nuorb-llmproxy). Lauscht noch nichts, wird bis zu wait
+    Sekunden gewartet: s6 meldet nuorb-llmproxy als gestartet, bevor er lauscht (keine Bereitschaftsmeldung). NUR dieser
+    Fall wartet; ein fremder Besitzer, ein unbekannter Benutzer oder ein unlesbares /proc lehnt sofort ab. Lauscht
+    danach noch nichts, startet das Gateway nicht (das run-Skript versucht es nach 10 s erneut). Restfenster: ein
+    Neustart des Proxys während das Gateway läuft."""
+    import nuorb_common as jc
+    ids = jc.user_ids(user)
+    end = time.monotonic() + wait
+    while True:
+        why = jc.listener_problem(PROXY_PORT, ids[0] if ids else None, "LLM proxy", files or jc.PROC_NET_TCP)
+        if why is None or not why.endswith(jc.NOTHING_LISTENS) or time.monotonic() >= end:
+            return why
+        time.sleep(0.25)
 
 
 def main(argv: list[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else ""
     if cmd == "enabled":
         return 0 if enabled() else 1
+    if cmd == "unpublish":   # cont-init 00: vor allem, was als hermes läuft. Auch ohne NUORB_CODING=1.
+        if os.geteuid() != 0:
+            log("unpublish must run as root")
+            return 2
+        try:
+            unpublish_pubkey()
+        except OSError as exc:
+            log(f"ERROR: old public key of the sandbox not removed ({exc.__class__.__name__}: {exc})")
+            return 1
+        return 0
     if cmd == "prepare":
         if os.geteuid() != 0:
             log("prepare must run as root")
@@ -519,7 +763,7 @@ def main(argv: list[str]) -> int:
             log("NOT starting the coding gateway: " + "; ".join(found))
             return 1
         return 0
-    print("usage: nuorb_coding.py prepare | guard | token | enabled", file=sys.stderr)
+    print("usage: nuorb_coding.py unpublish | prepare | guard | token | enabled", file=sys.stderr)
     return 2
 
 

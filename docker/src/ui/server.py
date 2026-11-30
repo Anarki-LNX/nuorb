@@ -344,7 +344,8 @@ client: httpx.AsyncClient | None = None
 @asynccontextmanager
 async def lifespan(_app):
     global client
-    client = httpx.AsyncClient(timeout=httpx.Timeout(30, connect=2))
+    # trust_env=False: Hermes-Schluessel und internes Token gehen nie ueber HTTP_PROXY und Verwandte (Review W4)
+    client = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(30, connect=2))
     # Stimme vorwaermen, damit der erste Satz nicht 1–2 s Ladezeit kostet. Im Docker-Image laedt ein anderer Dienst
     # die Stimmen erst beim ersten Start herunter: dann ruhig warten statt FileNotFoundError ins Log zu schreiben.
     warm = asyncio.create_task(warm_voice())
@@ -979,7 +980,8 @@ async def _admin(method: str, path: str, payload: dict | None = None) -> tuple[i
     except OSError:
         return 503, {"detail": "Umschalten vom Handy ist noch nicht eingerichtet. Bitte im Admin-UI (:8444) umschalten."}
     try:
-        async with httpx.AsyncClient(verify=str(CERT_DIR / "nuorb-ca.crt"), timeout=httpx.Timeout(60, connect=3)) as c:
+        async with httpx.AsyncClient(verify=str(CERT_DIR / "nuorb-ca.crt"), trust_env=False,
+                                     timeout=httpx.Timeout(60, connect=3)) as c:
             r = await c.request(method, ADMIN_URL + path, json=payload, headers={"X-NuOrb-Internal": token})
         try:
             data = r.json()

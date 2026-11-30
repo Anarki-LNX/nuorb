@@ -700,6 +700,206 @@ class Adapter(unittest.TestCase):
                 tk.HttpTransport(u)
         tk.HttpTransport("http://127.0.0.1:8642")           # nur Aufbau, kein Netzaufruf
 
+    def test_http_transport_prueft_lauscher_vor_dem_schluessel(self):
+        # Review Gate D G2 (review6-exp/exp_portsquat.py): ein fremder Lauscher bekommt den Schlüssel nicht
+        import http.server
+        import threading
+        seen: list = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"run_id": "run_x", "status": "started"}')
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            port = srv.server_address[1]
+            base, key = f"http://127.0.0.1:{port}", "GEHEIMER-CODING-SCHLUESSEL-0123456789"
+            gefragt: list = []
+
+            def fremd(p):
+                gefragt.append(p)
+                return "coding gateway (127.0.0.1:%d) is held by uid 10000, expected 10020" % p
+            t = tk.HttpTransport(base, key=key, listener_check=fremd)
+            with self.assertRaises(tk.TransportError) as cm:
+                t.start_run({"input": "x"}, "idem-1")
+            self.assertIn("Schlüssel nicht gesendet", str(cm.exception))
+            self.assertFalse(cm.exception.definite)
+            self.assertEqual((gefragt, seen), ([port], []))
+
+            def kaputt(p):
+                raise RuntimeError("x")
+            with self.assertRaises(tk.TransportError):
+                tk.HttpTransport(base, key=key, listener_check=kaputt).get_run("r")
+            self.assertEqual(seen, [], "Prüfung gescheitert: fail closed")
+
+            # echte Prüfung über /proc/net/tcp: Lauscher gehört uns, erwartet wird eine andere uid
+            jc = lade("nuorb_common_tasks_g2", APP / "nuorb_common.py", {})
+            if os.path.exists("/proc/net/tcp"):
+                andere = tk.HttpTransport(base, key=key,
+                                          listener_check=lambda p: jc.listener_problem(p, os.getuid() + 1, "test"))
+                with self.assertRaises(tk.TransportError):
+                    andere.start_run({"input": "x"}, "idem-2")
+                self.assertEqual(seen, [])
+                eigen = tk.HttpTransport(base, key=key, listener_check=lambda p: jc.listener_problem(p, os.getuid()))
+                self.assertEqual(eigen.start_run({"input": "x"}, "idem-3")["run_id"], "run_x")
+                self.assertEqual(seen, [f"Bearer {key}"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def _server(self, seen: list, umleiten: tuple[int, str] | None = None):
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append((self.server.server_address[1], self.path, self.headers.get("Authorization")))
+                self.send_response(umleiten[0] if umleiten else 200)
+                if umleiten:
+                    self.send_header("Location", umleiten[1])
+                self.end_headers()
+                self.wfile.write(b'{"run_id": "run_x"}')
+            do_POST = do_GET
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv
+
+    def test_http_transport_nie_ueber_einen_proxy(self):
+        # Review Welle 3 W4 (review7-exp/exp_listener.py Versuch 2): der Bearer geht nie an einen Proxy-Server
+        import urllib.request
+        from unittest import mock
+        seen: list = []
+        ziel, proxy = self._server(seen), self._server(seen)
+        pu, port = f"http://127.0.0.1:{proxy.server_address[1]}", ziel.server_address[1]
+        env = {k: pu for k in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")}
+        env.update(no_proxy="", NO_PROXY="")
+        with mock.patch.dict(os.environ, env), mock.patch.object(urllib.request, "_opener", None):
+            r = tk.HttpTransport(f"http://127.0.0.1:{port}", key="GEHEIM").get_run("r1")
+        self.assertEqual(r["run_id"], "run_x")
+        self.assertEqual(seen, [(port, "/v1/runs/r1", "Bearer GEHEIM")])
+
+    def test_http_transport_folgt_keiner_weiterleitung(self):
+        # W4/W9 (Versuch 3): der gültige Lauscher leitet um, der zweite Port bekommt weder Anfrage noch Schlüssel
+        seen: list = []
+        ziel = self._server(seen)
+        for code in (301, 302, 303, 307, 308):
+            um = self._server(seen, (code, f"http://127.0.0.1:{ziel.server_address[1]}/ziel"))
+            seen.clear()
+            t = tk.HttpTransport(f"http://127.0.0.1:{um.server_address[1]}", key="GEHEIM")
+            for aufruf in (lambda t=t: t.get_run("r"), lambda t=t: t.start_run({"input": "x"}, "i"),
+                           lambda t=t: list(t.events("r"))):
+                with self.assertRaises(tk.TransportError) as cm:
+                    aufruf()
+                self.assertEqual((cm.exception.status, cm.exception.definite), (code, False))
+            self.assertEqual([s[0] for s in seen], [um.server_address[1]] * 3, code)
+
+    def test_http_transport_prueft_die_gegenstelle_der_verbindung(self):
+        # W9 (Versuch 4): nach dem Aufbau, vor dem Schlüssel, auf genau dem Socket, auf dem danach gesendet wird
+        seen: list = []
+        port = self._server(seen).server_address[1]
+        base, geprueft = f"http://127.0.0.1:{port}", []
+
+        def fremd(sock):
+            geprueft.append((sock.getpeername(), list(seen)))
+            return "peer is uid 10000, expected 10020"
+
+        def kaputt(sock):
+            raise RuntimeError("x")
+        for check in (fremd, kaputt):
+            with self.assertRaises(tk.TransportError) as cm:
+                tk.HttpTransport(base, key="GEHEIM", peer_check=check).start_run({"input": "x"}, "i")
+            self.assertIn("Schlüssel nicht gesendet", str(cm.exception))
+            self.assertFalse(cm.exception.definite)
+        self.assertEqual((geprueft, seen), ([(("127.0.0.1", port), [])], []))
+
+        def getrennt(sock):   # Verbindung nach der Prüfung weg: nie eine neue, ungeprüfte aufbauen
+            sock.close()
+        with self.assertRaises(tk.TransportError):
+            tk.HttpTransport(base, key="GEHEIM", peer_check=getrennt).get_run("r")
+        self.assertEqual(seen, [])
+        if not os.path.exists("/proc/net/tcp"):
+            self.skipTest("kein /proc/net/tcp")
+        jc = lade("nuorb_common_tasks_w9", APP / "nuorb_common.py", {})
+        with self.assertRaises(tk.TransportError) as cm:
+            tk.HttpTransport(base, key="GEHEIM",
+                             peer_check=lambda s: jc.peer_problem(s, os.getuid() + 1,
+                                                                  wait=10.0 if os.getuid() else 0.5)).get_run("r")
+        # Als root (Unit-Lauf im Image) gilt uid 0 als Übergang: abgelehnt wird erst nach der Wartezeit
+        self.assertIn(f"uid {os.getuid()}" if os.getuid() else "not accepted in time", str(cm.exception))
+        self.assertIn("Schlüssel nicht gesendet", str(cm.exception))
+        self.assertEqual(seen, [])
+        t = tk.HttpTransport(base, key="GEHEIM", peer_check=lambda s: jc.peer_problem(s, os.getuid()))
+        self.assertEqual(t.get_run("r")["run_id"], "run_x")
+        self.assertEqual(len(seen), 1)
+
+    def test_http_transport_tausch_zwischen_pruefung_und_verbindung(self):
+        # exp_listener.py Versuch 4: der Port wechselt nach der Vorprüfung den Lauscher. Die Vorprüfung meldet frei,
+        # die Gegenstelle der Verbindung entscheidet.
+        seen: list = []
+        port = self._server(seen).server_address[1]
+        t = tk.HttpTransport(f"http://127.0.0.1:{port}", key="GEHEIM", listener_check=lambda p: None,
+                             peer_check=lambda s: "peer is uid 10000, expected 10020")
+        with self.assertRaises(tk.TransportError):
+            t.get_run("r")
+        self.assertEqual(seen, [])
+
+    def test_http_transport_fehlerstatus_und_kaputte_antwort(self):
+        seen: list = []
+        for code, sicher in ((409, True), (503, False)):
+            t = tk.HttpTransport(f"http://127.0.0.1:{self._server(seen, (code, 'x')).server_address[1]}", key="k")
+            with self.assertRaises(tk.TransportError) as cm:
+                t.get_run("r")
+            self.assertEqual((cm.exception.status, cm.exception.definite), (code, sicher))
+        import socket
+        import threading
+        with socket.socket() as s:   # Server hält die Verbindung trotz „Connection: close“ offen: Antwort bleibt lesbar
+            s.bind(("127.0.0.1", 0))
+            s.listen(2)
+            offen: list = []
+
+            def keepalive():
+                for body in (b'{"run_id": "run_k"}', b'data: {"event": "run.completed"}\n\n'):
+                    c = s.accept()[0]
+                    offen.append(c)
+                    c.recv(4096)
+                    c.sendall(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: %d\r\n\r\n" % len(body))
+                    c.sendall(body)
+            th = threading.Thread(target=keepalive)
+            th.start()
+            t = tk.HttpTransport(f"http://localhost:{s.getsockname()[1]}", key="k", timeout=5)
+            self.assertEqual(t.get_run("r"), {"run_id": "run_k"})
+            self.assertEqual(list(t.events("r")), [{"event": "run.completed"}])
+            th.join()
+            for c in offen:
+                c.close()
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+
+            def muell():
+                c = s.accept()[0]
+                with c:
+                    c.recv(4096)
+                    c.sendall(b"kein http\r\n\r\n")
+            th = threading.Thread(target=muell)
+            th.start()
+            with self.assertRaises(tk.TransportError):
+                tk.HttpTransport(f"http://127.0.0.1:{s.getsockname()[1]}", key="k").get_run("r")
+            th.join()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,8 @@
     try { fetch("/api/clientlog", { method: "POST", headers: { "Content-Type": "application/json" }, keepalive: true,
       body: JSON.stringify({ v: VERSION, msg: String(msg).slice(0, 400) }) }).catch(() => {}); } catch (e) { /* egal */ }
   }
+  // Rundenzeiten (M42-01, runden.js): nur Zeitmarken im Arbeitsspeicher, Auslesen per window.NuOrbRunden.lesen(). Fehlt die Datei (alter Cache), tun die Aufrufe nichts.
+  const TM = window.NuOrbRunden || { begin: () => null, mark: () => false, route: () => false, routeVon: () => null, sttMs: () => false, hold() {}, release() {}, finish() {}, abort() {}, abortAll() {} };
   window.addEventListener("error", (e) => clog("JS-Fehler: " + e.message + " @" + (e.filename || "").split("/").pop() + ":" + e.lineno));
   window.addEventListener("unhandledrejection", (e) => clog("Promise-Fehler: " + (e.reason && (e.reason.message || e.reason))));
   clog("geladen (build " + (document.documentElement.dataset.build || "?") + "): " + navigator.userAgent + " viewport " + innerWidth + "x" + innerHeight + " dpr " + devicePixelRatio);
@@ -271,19 +273,23 @@
   }
 
   const speech = {
-    queue: [], playing: null, gen: 0,
-    say(text) {
+    queue: [], playing: null, gen: 0, ctx: null, // ctx: Runde, der synchrone say()-Aufrufe ohne eigene Angabe zugeordnet werden
+    say(text, rid) {
       text = text.trim(); if (!text) return;
       this.lastText = text;
       if (!opts.voice) { clog("say übersprungen: Sprachausgabe aus"); return; }
-      const item = { text, url: null, gen: this.gen };
+      const item = { text, url: null, gen: this.gen, rid: rid === undefined ? this.ctx : rid, held: false };
+      if (item.rid != null && TM.hold(item.rid)) item.held = true; // Runde endet erst, wenn dieser Satz gespielt oder verworfen ist
       item.p = this.fetch(item); this.queue.push(item); this.pump();
     },
+    unhold(item) { if (item.held) { item.held = false; TM.release(item.rid); } },
     async fetch(item) {
       try {
+        item.first = TM.mark(item.rid, "tts_req"); // erster TTS-Aufruf der Runde
         const r = await fetch("/api/tts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: item.text }) });
         if (r.status !== 200) { clog("TTS HTTP " + r.status); return null; }
         const ab = await r.arrayBuffer();
+        if (item.first) TM.mark(item.rid, "tts_resp"); // Antwort auf genau diesen ersten Aufruf
         Object.assign(item, wavEnvelope(ab));
         item.url = URL.createObjectURL(new Blob([ab], { type: "audio/wav" }));
       } catch (e) { item.url = null; clog("TTS-Fehler: " + (e && (e.message || e.name || e))); }
@@ -294,12 +300,13 @@
       const item = this.queue[0];
       this.playing = item;
       await item.p;
-      if (item.gen !== this.gen) { if (item.url) URL.revokeObjectURL(item.url); return; }
+      if (item.gen !== this.gen) { if (item.url) URL.revokeObjectURL(item.url); this.unhold(item); return; }
       this.queue.shift();
-      if (!item.url) { this.playing = null; this.pump(); return; }
+      if (!item.url) { this.unhold(item); this.playing = null; this.pump(); return; }
       if (S.state !== "listening") setState("speaking", "");
-      const next = () => { if (this.playing === item) { URL.revokeObjectURL(item.url); this.playing = null; this.pump(); } };
+      const next = () => { if (this.playing === item) { URL.revokeObjectURL(item.url); this.unhold(item); this.playing = null; this.pump(); } };
       player.onended = next;
+      player.onplaying = () => { if (this.playing === item) TM.mark(item.rid, "play_start"); }; // Ton läuft wirklich (Ereignis, nicht der play()-Aufruf)
       player.onerror = () => { clog("Wiedergabefehler " + (player.error && player.error.code)); next(); };
       player.src = item.url;
       try {
@@ -310,7 +317,7 @@
         try {
           const ac = audio(); if (ac.state !== "running") await ac.resume().catch(() => {});
           const buf = await new Promise((res, rej) => { fetch(item.url).then((x) => x.arrayBuffer()).then((ab) => { const p = ac.decodeAudioData(ab, res, rej); if (p && p.then) p.then(res, rej); }, rej); });
-          const src = ac.createBufferSource(); src.buffer = buf; src.connect(outGain); src.onended = next; item.src = src; src.start();
+          const src = ac.createBufferSource(); src.buffer = buf; src.connect(outGain); src.onended = next; item.src = src; src.start(); TM.mark(item.rid, "play_start");
           clog("WebAudio-Fallback, Kontext " + ac.state);
         } catch (e2) { clog("Fallback fehlgeschlagen: " + (e2.message || e2)); next(); }
       }
@@ -331,7 +338,8 @@
     },
     stop() {
       this.gen++;
-      for (const it of this.queue) { it.gen = -1; }
+      for (const it of this.queue) { it.gen = -1; this.unhold(it); }
+      if (this.playing) this.unhold(this.playing);
       this.queue = [];
       try { player.pause(); } catch (e) { /* egal */ }
       if (this.playing && this.playing.src) { try { this.playing.src.stop(); } catch (e) { /* egal */ } }
@@ -453,6 +461,7 @@
   function stopRec(cancel) {
     if (rec.starting) { if (cancel) rec.cancelled = true; else rec.pendingStop = true; return; }
     if (!rec.mr) return;
+    if (!rec.endT) rec.endT = performance.now(); // Ende der Aufnahme (VAD, Taste, Zeitlimit)
     clearTimeout(rec.timer);
     rec.cancel = !!cancel; rec.wasLatched = app.dataset.latched === "true";
     try { rec.mr.stop(); } catch (e) { onRecStop(); }
@@ -460,6 +469,7 @@
   }
   async function onRecStop() {
     const dur = Date.now() - rec.t0, chunks = rec.chunks, type = (rec.mr && rec.mr.mimeType) || MIME || "audio/webm";
+    const endT = rec.endT; rec.endT = 0;
     rec.mr = null; stopTracks(); els.pttLevel.style.strokeDashoffset = "352";
     earcon("stop");
     const wasConv = rec.conv, latched = rec.wasLatched || rec.noneMs > 0; rec.conv = false; rec.noneMs = 0;
@@ -468,23 +478,27 @@
       restingState(); if (rec.silent) toast(t("Ich habe nichts gehört.")); return;
     }
     const blob = new Blob(chunks, { type });
+    const rid = TM.begin("sprache", endT || undefined); // Runde ab Aufnahmeende; kurze, leere und abgebrochene Aufnahmen bekommen keine
     setState("transcribing", "");
     S.busy = true; app.dataset.busy = "true";
     try {
       const fd = new FormData(); fd.append("audio", blob, "aufnahme." + (type.includes("ogg") ? "ogg" : type.includes("mp4") ? "m4a" : "webm"));
+      TM.mark(rid, "upload_start");
       const r = await fetch("/api/stt", { method: "POST", body: fd });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || t("Spracherkennung fehlgeschlagen"));
       const d = await r.json();
+      TM.mark(rid, "stt_done"); TM.sttMs(rid, d.ms);
       S.busy = false;
-      if (!d.text) { if (wasConv) { convEnd("nichts verstanden"); return; } restingState(); toast(t("Ich habe nichts verstanden.")); return; }
+      if (!d.text) { TM.finish(rid, "leer"); if (wasConv) { convEnd("nichts verstanden"); return; } restingState(); toast(t("Ich habe nichts verstanden.")); return; }
       const said = normSay(d.text);
-      if ((DE ? CONV_STOP : CONV_STOP_EN).test(said)) { convStop("Stoppwort"); return; } // auch ausserhalb eines Gespraechs: nichts ans Gehirn
-      if (CONV.active && (DE ? CONV_END : CONV_END_EN).test(said)) { card("user", d.text); convEnd("Nutzer", true); return; }
+      if ((DE ? CONV_STOP : CONV_STOP_EN).test(said)) { TM.route(rid, "direkt"); TM.finish(rid, "ok"); convStop("Stoppwort"); return; } // auch ausserhalb eines Gespraechs: nichts ans Gehirn
+      if (CONV.active && (DE ? CONV_END : CONV_END_EN).test(said)) { TM.route(rid, "direkt"); TM.finish(rid, "ok"); card("user", d.text); convEnd("Nutzer", true); return; }
       convTouch(latched || wasConv);
-      if (localCommand(d.text)) return;
-      if (S.brain === false) { card("user", d.text); offlineReply(); return; }
-      ask(d.text);
+      if (localRound(d.text, rid)) return;
+      if (S.brain === false) { card("user", d.text); TM.route(rid, "offline"); offlineReply(rid); TM.finish(rid, "ok"); return; }
+      ask(d.text, false, false, rid);
     } catch (e) {
+      TM.finish(rid, "fehler");
       S.busy = false; setState("error", String(e.message || e)); earcon("err");
       setTimeout(() => { if (S.state === "error") restingState(); }, 4000);
     }
@@ -566,18 +580,19 @@
     }, 700); // Nachhall abwarten, bevor das Mikro aufgeht
   }
 
-  function offlineReply() {
+  function offlineReply(rid) {
     const lines = [
       t("Mein Gehirn ist gerade offline. Sobald der PC läuft, bin ich wieder ganz für dich da."),
       t("Der PC schläft, und mit ihm mein Sprachmodell. Uhr und Notizen laufen trotzdem."),
     ];
     const line = lines[Math.floor(Math.random() * lines.length)];
     card("sys", t("Gehirn offline. Frage nicht möglich."));
-    speech.say(line);
+    speech.say(line, rid);
   }
 
   // ------------------------------------------------------------------ Hermes-Run
-  function interrupt(stopRun) {
+  function interrupt(stopRun, keepRid) {
+    TM.abortAll(keepRid); // Nutzer unterbricht: offene Runden enden als Abbruch, spätere Meldungen werden ignoriert
     speech.stop();
     if (stopRun && S.run) {
       fetch(`/api/runs/${encodeURIComponent(S.run)}/stop`, { method: "POST" }).catch(() => {});
@@ -587,7 +602,9 @@
     }
   }
 
-  async function ask(text, retry, noCard) {
+  async function ask(text, retry, noCard, rid) {
+    if (rid === undefined) rid = speech.ctx; // aus einem lokalen Befehl heraus (Namensmerkung): gleiche Runde
+    TM.route(rid, "modell"); // Anfrage geht ans Modell (beim zweiten Versuch bleibt die erste Marke)
     if (!retry && !noCard) card("user", text);
     S.busy = true; setState("thinking", retry ? t("zweiter Versuch") : "");
     let res;
@@ -597,16 +614,17 @@
         ...(ANDROID ? { client: "android", wake: !!WAKE.on } : {}) }) });
       res = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(r.status === 503 && res.code === "no_brain" && res.detail ? String(res.detail) : r.status === 503 ? t("Hermes ist nicht erreichbar.") : r.status === 429 ? t("Hermes ist ausgelastet.") : (res.detail || t("Fehler {s}", { s: r.status })));
-    } catch (e) { return fail(String(e.message || e)); }
+    } catch (e) { return fail(String(e.message || e), rid); }
     S.session = res.session_id; store.set("session", S.session); store.set("sessionDay", today);
     S.run = res.run_id;
     // Geraete-Weiche (Haiku): schlaegt der Lauf fehl, bevor etwas kam, denselben Satz einmal ans Standard-Gehirn
     S.retryAsk = res.route === "geraet" && !retry ? text : null;
     if (res.route === "geraet") clog("Geraete-Weiche: Haiku");
-    streamRun(res.run_id);
+    streamRun(res.run_id, rid);
   }
 
-  function fail(msg) {
+  function fail(msg, rid) {
+    TM.finish(rid, "fehler");
     if (CONV.active) convEnd("Fehler");
     S.busy = false; S.run = null; card("err", msg); earcon("err");
     setState("error", ""); speech.say(t("Da ist etwas schiefgelaufen.") + " " + (S.brain === false ? t("Mein Gehirn ist offline.") : ""));
@@ -630,11 +648,12 @@
     const keep = parts.filter((p) => !((p.match(EN_W) || []).length >= 3 && (p.match(DE_W) || []).length <= 1));
     return keep.length === parts.length ? t : keep.join("").trim();
   }
-  async function streamRun(runId) {
+  async function streamRun(runId, rid) {
     const ctl = new AbortController(); S.abort = ctl;
     let aiCard = null, full = "", spoken = 0, gotDelta = false, finished = false, failed = false;
     const seen = {}; let claudeSaid = false; const doneActions = new Set(); let devRequested = false;
     let raw = "", preTool = "", toolSeen = false, capped = false; S.lastIntentSay = null;
+    let outcome = "ok"; // Ergebnis der Runde für die Rundenzeiten
     const tools = {};
     const ensureCard = () => { if (!aiCard) { aiCard = card("ai", ""); aiCard.classList.add("streaming"); } return aiCard; };
 
@@ -651,9 +670,9 @@
           if (before.trim().length >= 18 || final) { cut = end; break; }
         }
         if (cut < 0) break;
-        speech.say(rest.slice(0, cut)); spoken += cut; rest = full.slice(spoken);
+        speech.say(rest.slice(0, cut), rid); spoken += cut; rest = full.slice(spoken);
       }
-      if (final && rest.trim()) { speech.say(rest); spoken = full.length; }
+      if (final && rest.trim()) { speech.say(rest, rid); spoken = full.length; }
     };
 
     // Waechter: kommt 2 min lang gar nichts (z. B. PC-GPU belegt, Gemma haengt), Lauf stoppen und ehrlich melden.
@@ -666,7 +685,7 @@
         clearInterval(watch); clog(`Run ${runId.slice(0, 12)}: keine Ereignisse seit ${Math.round((Date.now() - lastEv) / 1000)} s – abgebrochen`);
         fetch(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: "POST" }).catch(() => {});
         finished = true; ctl.abort(); speech.stop(); S.retryAsk = null;
-        fail(S.brain === false ? t("Gehirn offline.") : t("Das Sprachmodell antwortet gerade nicht (2 Minuten ohne Lebenszeichen). Abgebrochen. Bitte gleich nochmal versuchen."));
+        fail(S.brain === false ? t("Gehirn offline.") : t("Das Sprachmodell antwortet gerade nicht (2 Minuten ohne Lebenszeichen). Abgebrochen. Bitte gleich nochmal versuchen."), rid);
       }
     }, 5000);
     const handle = (ev) => {
@@ -675,6 +694,7 @@
       switch (ev.event) {
         case "message.delta": {
           if (!ev.delta || capped) break;
+          TM.mark(rid, "ttft"); // erstes Textstück vom Modell
           gotDelta = true; raw += ev.delta;
           if (!toolSeen) preTool = raw; // Vortext des Werkzeug-Turns (falls die Endantwort kaputt ist)
           let c = stripEnglish(cleanOut(raw));
@@ -747,12 +767,12 @@
           flush(true); break;
         }
         case "run.failed": case "run.cancelled": case "run.interrupted":
-          finished = true; failed = true;
+          finished = true; failed = true; outcome = ev.event === "run.failed" ? "fehler" : "abbruch";
           if (aiCard) aiCard.classList.remove("streaming");
           if (ev.event === "run.failed" && S.retryAsk && !gotDelta && !toolSeen) {
             const t = S.retryAsk; S.retryAsk = null; S.run = null;
             clog("Haiku-Lauf fehlgeschlagen (" + String(ev.error || "").slice(0, 80) + ") – nochmal mit Standard-Gehirn");
-            return ask(t, true);
+            return ask(t, true, false, rid);
           }
           if (ev.event === "run.failed") {
             const offline = S.brain === false;
@@ -762,7 +782,7 @@
               : /too large|context|token/i.test(er) ? t("Das Sprachmodell hat zu wenig Kontext für Hermes (Backend-Einstellung nötig).")
               : /connect|refused|unreachable|timed? ?out/i.test(er) ? t("Das Sprachmodell antwortet nicht. Läuft der Sprachmodell-Server?")
               : t("Hermes: {e}", { e: er || t("Lauf fehlgeschlagen") });
-            return fail(why);
+            return fail(why, rid);
           }
           card("sys", ev.event === "run.cancelled" ? t("Abgebrochen.") : t("Unterbrochen."));
           break;
@@ -790,7 +810,7 @@
       if (ctl.signal.aborted) return;
       // Stream abgerissen: Status einmal pollen
       try { const st = await (await fetch(`/api/runs/${encodeURIComponent(runId)}`)).json(); if (st.output) handle({ event: "run.completed", output: st.output }); finished = !!st.output; } catch (e2) { /* egal */ }
-      if (!finished) return fail(t("Verbindung zum Lauf verloren."));
+      if (!finished) return fail(t("Verbindung zum Lauf verloren."), rid);
     }
     setTimeout(convCheck, 50); // auch ohne Sprachausgabe (Stimme aus) weiter im Gespraech
     clog(`Run ${runId.slice(0, 12)}: Ereignisse ${JSON.stringify(seen)}, fertig=${finished}, Text ${full.length} Z., gesprochen ${spoken}`);
@@ -800,6 +820,7 @@
         if (st.output) handle({ event: "run.completed", output: st.output }); } catch (e) { /* egal */ }
     }
     if (full.trim() && spoken < full.length && !failed) flush(true);
+    if (outcome === "abbruch") TM.abort(rid); else TM.finish(rid, finished ? outcome : "fehler"); // schließt, sobald alle Sätze der Runde gespielt sind
     if (aiCard) aiCard.classList.remove("streaming");
     if (S.run === runId) { S.run = null; S.busy = false; }
     S.thinkSub = "";
@@ -1296,6 +1317,13 @@
     if (USERNAME_RE.test(lc)) { ONB.awaiting = false; return false; } // geht an Hermes (merkt sich den Namen)
     ONB.awaiting = false; return false;
   }
+  // Lokaler Befehl innerhalb einer Runde (Rundenzeiten): synchrone Sprachausgabe gehört zur Runde; wurde nichts ans Modell gegeben, ist es ein Direktbefehl.
+  function localRound(text, rid) {
+    speech.ctx = rid; let hit = false;
+    try { hit = localCommand(text); } finally { speech.ctx = null; }
+    if (hit && !TM.routeVon(rid)) { TM.route(rid, "direkt"); TM.finish(rid, "ok"); }
+    return hit;
+  }
   function localCommand(text) {
     return onboardCommand(text) || nameCommand(text) || deviceCommand(text) || brainCommand(text);
   }
@@ -1346,9 +1374,10 @@
   $("kbdForm").addEventListener("submit", (e) => {
     e.preventDefault(); const txt = $("kbdInput").value.trim(); if (!txt) return;
     $("kbdInput").value = ""; closeSheet("kbdBackdrop"); audio();
-    if (localCommand(txt)) return;
-    if (S.brain === false) { offlineReply(); return; }
-    interrupt(true); ask(txt);
+    const rid = TM.begin("text");
+    if (localRound(txt, rid)) return;
+    if (S.brain === false) { TM.route(rid, "offline"); offlineReply(rid); TM.finish(rid, "ok"); return; }
+    interrupt(true, rid); ask(txt, false, false, rid);
   });
   $("newBtn").addEventListener("click", () => {
     interrupt(true); S.session = null; store.set("session", null);

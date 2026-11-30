@@ -879,13 +879,43 @@ def read_key_file(path: str | None) -> str:
     return ""
 
 
-def coding_transport(cfg: dict) -> tuple[nt.RunsTransport | None, Callable[[], bool]]:
-    """Transport zum Coding-Gateway aus der Konfiguration, dazu „bereit?“ (Schlüssel lesbar). Ohne URL: (None, nein)."""
+CODING_USER = os.environ.get("NUORB_CODING_USER", "hermescode")
+
+
+def coding_listener_check(user: str = CODING_USER, files: tuple[str, ...] | None = None) -> Callable[[int], str | None]:
+    """Review Gate D G2: Den Schlüssel des Coding-Gateways nur senden, wenn der lauschende Socket hermescode gehört
+    (/proc/net/tcp und tcp6, Zustand LISTEN). Sonst könnte hermes in einem Neustart-Fenster 8643 belegen, den Schlüssel
+    mitlesen und gefälschte Runs melden. Fail closed (unbekannter Benutzer, nicht lesbar: kein Senden)."""
+    def check(port: int) -> str | None:
+        import nuorb_common as jc
+        ids = jc.user_ids(user)
+        return jc.listener_problem(port, ids[0] if ids else None, "coding gateway", files or jc.PROC_NET_TCP)
+    return check
+
+
+def coding_peer_check(user: str = CODING_USER, files: tuple[str, ...] | None = None) -> Callable[[Any], str | None]:
+    """Review Welle 3 W9: Die Gegenstelle genau dieser Verbindung muss ein von hermescode angenommener Socket sein,
+    bevor der Schlüssel darüber geht (nuorb_common.peer_problem). Schließt das Fenster nach coding_listener_check."""
+    def check(sock: Any) -> str | None:
+        import nuorb_common as jc
+        ids = jc.user_ids(user)
+        return jc.peer_problem(sock, ids[0] if ids else None, "coding gateway", files or jc.PROC_NET_TCP)
+    return check
+
+
+def coding_transport(cfg: dict, listener_check: Callable[[int], str | None] | None = None,
+                     peer_check: Callable[[Any], str | None] | None = None
+                     ) -> tuple[nt.RunsTransport | None, Callable[[], bool]]:
+    """Transport zum Coding-Gateway aus der Konfiguration, dazu „bereit?“ (Schlüssel lesbar). Ohne URL: (None, nein).
+    Je Anfrage prüft der Transport zuerst den Lauscher (coding_listener_check), nach dem Verbinden den Besitzer der
+    Gegenstelle (coding_peer_check). Beide Prüfungen sind immer gesetzt."""
     url, kf = cfg.get("coding_gateway_url"), cfg.get("coding_key_file")
     if not url or not kf:
         return None, lambda: False
     try:
-        t = nt.HttpTransport(url, key=lambda: read_key_file(kf))
+        t = nt.HttpTransport(url, key=lambda: read_key_file(kf),
+                             listener_check=listener_check or coding_listener_check(),
+                             peer_check=peer_check or coding_peer_check())
     except ValueError as exc:
         log(f"coding_gateway_url abgelehnt: {exc}")
         return None, lambda: False

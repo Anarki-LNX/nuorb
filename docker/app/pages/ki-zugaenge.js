@@ -12,6 +12,8 @@
     f_tokens: "Tokens per day (0 = no limit)", f_requests: "Requests per day (0 = no limit)", f_cloud: "May use cloud models",
     cloud_note: "Without this, the proxy only forwards to the local brain and endpoints in your home network. Requests marked as confidential always stay local.",
     f_handoff: "Hand over to the coding gateway (file, token not shown)", create: "Create access",
+    h_targets: "Target addresses", targets_intro: "The proxy sends only to addresses you have confirmed here. If an address in the configuration changes, it stops until you confirm the new one. Confirm only addresses you entered yourself.",
+    th_target: "Target", th_addr: "Configured address", th_confirmed: "Confirmed address", th_state: "Status",
     h_usage: "Usage (last 7 days)", th_day: "Day", th_client: "Access", th_role: "Role", th_requests: "Requests", th_tokens: "Tokens",
     th_targets: "Targets", th_notes: "Notes",
     usage_note: "Tokens as reported by the provider; if a provider sends no count, NuOrb estimates (bytes / 4) and marks it. No conversation content is logged.",
@@ -24,6 +26,8 @@
     f_tokens: "Token pro Tag (0 = ohne Grenze)", f_requests: "Anfragen pro Tag (0 = ohne Grenze)", f_cloud: "Darf Cloud-Modelle nutzen",
     cloud_note: "Ohne diese Freigabe leitet der Proxy nur an das lokale Gehirn und an Endpunkte im Heimnetz weiter. Als vertraulich markierte Anfragen bleiben immer lokal.",
     f_handoff: "An das Coding-Gateway übergeben (Datei, Token wird nicht angezeigt)", create: "Zugang anlegen",
+    h_targets: "Zieladressen", targets_intro: "Der Proxy sendet nur an Adressen, die du hier bestätigt hast. Ändert sich eine Adresse in der Konfiguration, sendet er nichts mehr, bis du die neue bestätigst. Bestätige nur Adressen, die du selbst eingetragen hast.",
+    th_target: "Ziel", th_addr: "Eingestellte Adresse", th_confirmed: "Bestätigte Adresse", th_state: "Status",
     h_usage: "Verbrauch (letzte 7 Tage)", th_day: "Tag", th_client: "Zugang", th_role: "Rolle", th_requests: "Anfragen", th_tokens: "Token",
     th_targets: "Ziele", th_notes: "Hinweise",
     usage_note: "Token so, wie der Anbieter sie meldet; meldet er keine, schätzt NuOrb (Bytes / 4) und kennzeichnet das. Gesprächsinhalte werden nicht protokolliert.",
@@ -35,14 +39,24 @@
           sureCloud: "Dieser Zugang darf dann Gesprächs- und Projekttexte an Cloud-Anbieter schicken (nach den Regeln unter „Anbieter & Routing“). Wirklich erlauben?",
           handed: (p) => `Token abgelegt: ${p} (lesbar nur für das Coding-Gateway)`, est: (n) => `${n} geschätzt`, err: (n) => `${n} Fehler`,
           info: (p) => `Proxy: http://127.0.0.1:${p}/v1 (nur im Container erreichbar, genau ein Prozess). Modelle heißen nuorb/<rolle>.`,
-          noHandoff: "Übergabe an das Coding-Gateway ist erst möglich, wenn es eingerichtet ist." },
+          noHandoff: "Übergabe an das Coding-Gateway ist erst möglich, wenn es eingerichtet ist.",
+          noTargets: "Noch keine Ziele eingerichtet.", confirm: "Bestätigen", remove: "Bestätigung entfernen",
+          state: { ok: "bestätigt", missing: "nicht bestätigt, gesperrt", changed: "geändert, gesperrt", invalid: "keine gültige Adresse", gone: "nicht mehr eingerichtet" },
+          cloudTag: "Cloud", sureTarget: (t, u) => `Adresse für „${t}“ bestätigen?\n\n${u}\n\nAnfragen und der Schlüssel dieses Ziels gehen dann dorthin. Bestätige nur, wenn du diese Adresse selbst eingetragen hast.`,
+          sureTargetCloud: "Diese Adresse ist nicht sicher im Heimnetz. Stellt sich beim Bestätigen heraus, dass sie im Internet liegt: Soll sie als Cloud-Ziel gelten? Texte gehen dann nur mit Freigabe von Zugang und Rolle dorthin.",
+          sureTargetRemove: (t) => `Bestätigung für „${t}“ entfernen? Der Proxy sendet dann nichts mehr an dieses Ziel.` },
     en: { yes: "yes", no: "no", none: "No access yet. Without access the proxy accepts no request.", noUsage: "No usage yet.",
           unlimited: "no limit", tok: "tokens", req: "requests", revoke: "Revoke", busy: "One moment …", created: "Created.",
           sureRevoke: (n) => `Revoke access “${n}”? Services with this token are rejected immediately.`,
           sureCloud: "This access may then send conversation and project texts to cloud providers (by the rules under “Providers & routing”). Really allow?",
           handed: (p) => `Token stored: ${p} (readable only by the coding gateway)`, est: (n) => `${n} estimated`, err: (n) => `${n} errors`,
           info: (p) => `Proxy: http://127.0.0.1:${p}/v1 (reachable only inside the container, exactly one process). Models are named nuorb/<role>.`,
-          noHandoff: "Handing over to the coding gateway is possible once it is set up." },
+          noHandoff: "Handing over to the coding gateway is possible once it is set up.",
+          noTargets: "No targets set up yet.", confirm: "Confirm", remove: "Remove confirmation",
+          state: { ok: "confirmed", missing: "not confirmed, blocked", changed: "changed, blocked", invalid: "no valid address", gone: "no longer set up" },
+          cloudTag: "cloud", sureTarget: (t, u) => `Confirm the address for “${t}”?\n\n${u}\n\nRequests and the key of this target will then go there. Confirm only if you entered this address yourself.`,
+          sureTargetCloud: "This address is not certain to be in your home network. If it turns out to be on the internet: should it count as a cloud target? Texts then go there only if both the access and the role allow it.",
+          sureTargetRemove: (t) => `Remove the confirmation for “${t}”? The proxy will then send nothing to this target.` },
   };
   let m = M.en, data = { clients: [], usage: { rows: [] }, roles: {} };
   const err = (e) => I.tr(String((e && e.message) || e));
@@ -92,6 +106,41 @@
     if (!data.handoff_available) { $("cHandoff").checked = false; $("cHandoffRow").title = m.noHandoff; }
   }
 
+  async function targetCall(path, body) {
+    const msg = $("targetMsg"); msg.hidden = true;
+    try { await I.api(path, body); } catch (e) { msg.hidden = false; msg.textContent = err(e); }
+    await loadTargets(true);
+  }
+
+  // Bestätigt wird genau die angezeigte Adresse. Hat sie sich inzwischen geändert, lehnt der Server ab (Review W1).
+  function showTargets(d, keepMsg) {
+    if (d.problem || !keepMsg) { $("targetMsg").hidden = !d.problem; $("targetMsg").textContent = d.problem ? I.tr(d.problem) : ""; }
+    const tb = $("targetBody"); tb.replaceChildren();
+    if (!d.targets.length) { const td = tb.insertRow().insertCell(); td.colSpan = 5; td.className = "muted"; td.textContent = m.noTargets; }
+    for (const t of d.targets) {
+      const tr = tb.insertRow(), name = t.id === "local" ? I.tr(t.label) : `${t.label} (${t.id})`;
+      tr.insertCell().textContent = name;
+      for (const u of [t.url, (t.confirmed && t.confirmed.url) || ""]) { const td = tr.insertCell(); td.className = "mono"; td.textContent = u; }
+      const isCloud = t.state === "ok" && t.confirmed ? t.confirmed.cloud : t.cloud;
+      tr.insertCell().textContent = (m.state[t.state] || t.state) + (isCloud && t.state !== "invalid" ? " · " + m.cloudTag : "");
+      const td = tr.insertCell();
+      const add = (label, fn) => { const b = document.createElement("button"); b.type = "button"; b.className = "btn"; b.textContent = label; b.addEventListener("click", fn); td.append(b, " "); };
+      if (t.url && !d.problem) add(m.confirm, () => {
+        if (!confirm(m.sureTarget(name, t.url))) return;
+        const cloud = t.cloud && confirm(m.sureTargetCloud);
+        targetCall("/api/llm-clients/targets", { target: t.id, url: t.url, confirm: true, confirm_cloud: cloud });
+      });
+      if (t.confirmed) add(m.remove, () => {
+        if (confirm(m.sureTargetRemove(name))) targetCall(`/api/llm-clients/targets/${encodeURIComponent(t.id)}/remove`, { confirm: true });
+      });
+    }
+  }
+
+  async function loadTargets(keepMsg) {
+    try { showTargets(await I.api("/api/llm-clients/targets"), keepMsg); }
+    catch (e) { $("targetMsg").hidden = false; $("targetMsg").textContent = err(e); }
+  }
+
   function roleChoices() {
     const box = $("cRoles"); box.replaceChildren();
     for (const r of Object.keys(data.roles)) {
@@ -131,5 +180,6 @@
     m = M[I.lang] || M.en;
     data = d;
     roleChoices(); show();
+    loadTargets();
   }).catch((e) => { $("listMsg").hidden = false; $("listMsg").textContent = err(e); });
 };

@@ -567,7 +567,7 @@ class Layout(unittest.TestCase):
         self.assertTrue((st / "workspace" / "l").is_dir())
         self.assertFalse(p["pending"])
         self.assertTrue(pj.LOCAL_ROOT.endswith("/workspace"))
-        self.assertEqual(pj.SANDBOX_ROOT, os.environ.get("NUORB_SANDBOX_WORKSPACE", "/opt/nuorb-sandbox-work"))
+        self.assertEqual(pj.SANDBOX_ROOT, os.environ.get("NUORB_SANDBOX_WORKSPACE", "/opt/nuorb-sbx/work"))
 
 
 if __name__ == "__main__":

@@ -265,6 +265,63 @@ class Konfiguration(unittest.TestCase):
         self.assertEqual(ta.read_key_file("relativ/pfad"), "")
         self.assertEqual(ta.read_key_file(None), "")
 
+    def test_lauscher_wird_vor_jedem_schluessel_geprueft(self):
+        # Review Gate D G2: der Transport zum Coding-Gateway hat immer eine Lauscherprüfung (Besitzer hermescode)
+        d = self._conf({"coding_gateway_url": "http://127.0.0.1:19643", "coding_key_file": "@/k"},
+                       "API_SERVER_KEY=abcdefghijklmnop1234\n", "k")
+        t, _ = ta.coding_transport(ta.load_config(d))
+        self.assertTrue(callable(t.listener_check))
+        self.assertEqual(t.port, 19643)
+        tcp = d / "tcp"
+        tcp.write_text("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n"
+                       "   0: 0100007F:4CBB 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10000 0 1\n")
+        files = (str(tcp), str(d / "kein-tcp6"))
+        import pwd
+        me = pwd.getpwuid(os.getuid()).pw_name
+        self.assertIn("is held by uid 10000", ta.coding_listener_check(me, files)(19643))
+        self.assertIn("expected owner unknown", ta.coding_listener_check("gibt-es-nicht-xyz", files)(19643))
+        self.assertIn("nothing listens", ta.coding_listener_check(me, files)(19644))
+        if os.getuid() == 10000:
+            self.skipTest("Testbenutzer hat zufällig uid 10000")
+        # Aufbau mit fremdem Lauscher: start_run scheitert vor dem Senden (kein Netzaufruf, die Prüfung lehnt ab)
+        t2, _ = ta.coding_transport(ta.load_config(d), listener_check=ta.coding_listener_check(me, files))
+        with self.assertRaises(nt.TransportError) as cm:
+            t2.start_run({"input": "x"}, "k1")
+        self.assertIn("Schlüssel nicht gesendet", str(cm.exception))
+
+    def test_gegenstelle_wird_vor_jedem_schluessel_geprueft(self):
+        # Review Welle 3 W9: auch wenn die Vorprüfung frei meldet, entscheidet die Gegenstelle der Verbindung
+        import pwd
+        import socket
+        import threading
+        d = self._conf({}, "API_SERVER_KEY=abcdefghijklmnop1234\n", "k")
+        me = pwd.getpwuid(os.getuid()).pw_name
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+            cfg = {"coding_gateway_url": f"http://127.0.0.1:{s.getsockname()[1]}", "coding_key_file": str(d / "k")}
+            self.assertTrue(callable(ta.coding_transport(cfg)[0].peer_check))
+            gelesen: list = []
+
+            def annehmen():
+                c = s.accept()[0]
+                with c:
+                    c.settimeout(5)
+                    gelesen.append(c.recv(4096))
+            th = threading.Thread(target=annehmen)
+            th.start()
+            t, _ = ta.coding_transport(cfg, listener_check=lambda p: None,
+                                       peer_check=ta.coding_peer_check("gibt-es-nicht-xyz"))
+            with self.assertRaises(nt.TransportError) as cm:
+                t.start_run({"input": "x"}, "k1")
+            th.join()
+            self.assertIn("Schlüssel nicht gesendet", str(cm.exception))
+            self.assertIn("expected owner unknown", str(cm.exception))
+            self.assertEqual(gelesen, [b""], "die Verbindung endet, ohne dass ein Byte gesendet wurde")
+            if os.path.exists("/proc/net/tcp"):
+                with socket.create_connection(s.getsockname()) as c, s.accept()[0]:
+                    self.assertIsNone(ta.coding_peer_check(me)(c))
+
     def test_fremde_adresse_abgelehnt(self):
         cfg = ta.load_config(self._conf({"coding_gateway_url": "http://192.168.1.50:8643", "coding_key_file": "/x"}))
         t, ready = ta.coding_transport(cfg)

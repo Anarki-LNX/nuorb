@@ -86,6 +86,18 @@ ROLE_HERMES_DEFAULT = {"subagents": "", "summaries": "auto"}
 
 _MODEL_RE = re.compile(r"[A-Za-z0-9._:/@+\-]{1,160}")
 _EP_RE = re.compile(r"[a-z][a-z0-9\-]{1,30}")
+_HOST_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._\-]{0,251}[A-Za-z0-9.])?")
+
+# Review Welle 3 (W1): Einstufung von IP-Adressen mit festen Netzen. ipaddress.is_private und is_global ändern sich
+# zwischen Python-Versionen (6to4 galt unter 3.14 als lokal, unter 3.11 nicht). Alles, was hier nicht steht, ist Cloud.
+_LOCAL_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"))
+# Nie ein Ziel: unbestimmt, Link-Local (auch Metadaten-Dienste), Multicast, reserviert, Teredo, NAT64 für private
+# Netze, veraltete IPv4-kompatible Adressen
+_BLOCKED_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "::/96", "fe80::/10", "fec0::/10", "ff00::/8",
+    "2001::/32", "64:ff9b:1::/48"))
+_MAPPED, _NAT64, _6TO4 = (ipaddress.ip_network(n) for n in ("::ffff:0:0/96", "64:ff9b::/96", "2002::/16"))
 
 
 class ProviderError(ValueError):
@@ -98,25 +110,66 @@ def check_url(url) -> str:
     if not isinstance(url, str) or not url.strip() or len(url) > 2048:
         raise ProviderError("Adresse fehlt")
     url = url.strip().rstrip("/")
-    u = urllib.parse.urlsplit(url)
-    if u.scheme not in ("http", "https") or not u.hostname or re.search(r"[\s\x00-\x1f\x7f]", url):
+    try:
+        u = urllib.parse.urlsplit(url)
+        host, port = u.hostname, u.port
+    except ValueError:
+        raise ProviderError("Adresse ungültig") from None
+    if u.scheme not in ("http", "https") or not host or re.search(r"[\s\x00-\x1f\x7f]", url):
         raise ProviderError("Adresse muss mit http:// oder https:// beginnen")
     if u.username or u.password or "${" in url or "$(" in url or "`" in url:
         raise ProviderError("Adresse ohne Zugangsdaten und ohne Platzhalter")
     if u.query or u.fragment:
         raise ProviderError("Adresse ohne ? und #")
+    if port == 0 or "%" in host or (":" not in host and not _HOST_RE.fullmatch(host)):   # mit „:“: IPv6 in Klammern
+        raise ProviderError("Adresse: Rechnername nur mit Buchstaben, Ziffern, Punkt, - und _ (oder eine IP-Adresse)")
     return url
 
 
-def is_local_url(url: str) -> bool:
-    """Loopback, private Netze, .local/.lan/.home/.internal: kein Cloud-Ziel (für Datenschutz-Hinweise)."""
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+def ip_kind(ip: str) -> str:
+    """local (Loopback oder privates Netz), cloud (öffentlich, auch 100.64/10) oder blocked (nie ein Ziel, auch: keine
+    IP-Adresse). IPv4 in IPv6 (mapped, NAT64, 6to4) gilt nie als lokal: Zeigt sie auf ein öffentliches Ziel, ist sie
+    Cloud, sonst blocked."""
     try:
-        ip = ipaddress.ip_address(host)
-        return ip.is_private or ip.is_loopback or ip.is_link_local
+        a = ipaddress.ip_address(ip)
     except ValueError:
-        return host in ("localhost",) or host.endswith((".local", ".lan", ".home", ".internal", ".localhost",
-                                                         ".home.arpa"))
+        return "blocked"
+    if isinstance(a, ipaddress.IPv6Address):
+        if a.scope_id:
+            return "blocked"
+        n = int(a)
+        v4 = n & 0xFFFFFFFF if a in _MAPPED or a in _NAT64 else (n >> 80) & 0xFFFFFFFF if a in _6TO4 else None
+        if v4 is not None:
+            return "cloud" if ip_kind(str(ipaddress.IPv4Address(v4))) == "cloud" else "blocked"
+    if any(a in net for net in _LOCAL_NETS):
+        return "local"
+    return "blocked" if any(a in net for net in _BLOCKED_NETS) else "cloud"
+
+
+def is_local_url(url: str) -> bool:
+    """Loopback, private Netze, .local/.lan/.home/.internal: kein Cloud-Ziel (für Datenschutz-Hinweise). Ohne
+    Namensauflösung. Vor dem Senden prüft der LLM-Proxy die aufgelösten Adressen (nuorb_llmproxy.check_ips)."""
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost" or host.endswith((".local", ".lan", ".home", ".internal", ".localhost", ".home.arpa"))
+    return ip_kind(host) == "local"
+
+
+def is_cloud_model(name) -> bool:
+    """Ollama-Modelle mit Cloud-Kennung (z. B. gpt-oss:120b-cloud, kimi-k2:cloud) rechnen nicht auf dem eigenen
+    Rechner: Ollama reicht sie weiter. Sie zählen wie ein Cloud-Ziel, auch wenn das Ziel selbst lokal ist."""
+    n = str(name).lower()
+    return "-cloud" in n or ":cloud" in n
+
+
+def rule_cloud(rule: dict, tg: dict) -> bool:
+    """Geht eine Regel {target, model} in die Cloud? Ein unbekanntes Ziel zählt als Cloud."""
+    return (tg.get(rule["target"]) or {}).get("cloud") is not False or is_cloud_model(rule["model"])
 
 
 def check_key(provider: str, value) -> str:
@@ -165,19 +218,35 @@ def endpoint_entry(name: str, label: str, url: str, with_key: bool) -> dict:
 
 
 # ------------------------------------------------------------------ Ziele (Anbieter + Endpunkte)
-def targets(providers_cfg: dict, local_provider: str) -> dict[str, dict]:
-    """Alle wählbaren Ziele: Katalog, lokales Gehirn, eigene Endpunkte aus config.yaml providers."""
+def _entry_cloud(tid: str, e: dict, confirmed: dict) -> tuple[str, bool]:
+    """(Adresse, Cloud?) eines Eintrags aus config.yaml. Fehlende oder unklare Adresse heißt Cloud. Hat der Admin
+    genau diese Adresse im LLM-Proxy bestätigt, gilt die dabei geprüfte Einstufung."""
+    urls = [str(e[k]) for k in ("api", "base_url") if e.get(k)]
+    url = urls[0] if urls else ""
+    c = confirmed.get(tid)
+    if c and urls and all(x.strip().rstrip("/") == c["url"] for x in urls):
+        return url, c["cloud"] is not False
+    return url, not (urls and all(is_local_url(x) for x in urls))
+
+
+def targets(providers_cfg: dict, local_provider: str, confirmed: dict | None = None) -> dict[str, dict]:
+    """Alle wählbaren Ziele: Katalog, lokales Gehirn, eigene Endpunkte aus config.yaml providers. Auch das lokale
+    Gehirn wird nach seiner Adresse eingestuft (Review W1), denn config.yaml gehört hermes. confirmed: bestätigte
+    Zieladressen des LLM-Proxys ({id: {url, cloud, …}})."""
     out: dict[str, dict] = {}
+    confirmed = confirmed or {}
     for pid, c in CATALOG.items():
         out[pid] = {"id": pid, "label": c["label"], "hermes": c["hermes"], "cloud": True, "kind": "catalog"}
-    out["local"] = {"id": "local", "label": "Lokales Gehirn", "hermes": f"custom:{local_provider}", "cloud": False,
-                    "kind": "local"}
+    e = (providers_cfg or {}).get(local_provider)
+    url, cloud = _entry_cloud("local", e if isinstance(e, dict) else {}, confirmed)
+    out["local"] = {"id": "local", "label": "Lokales Gehirn", "hermes": f"custom:{local_provider}", "cloud": cloud,
+                    "kind": "local", "url": url}
     for name, e in (providers_cfg or {}).items():
         if name == local_provider or name in RESERVED or not isinstance(e, dict) or not _EP_RE.fullmatch(str(name)):
             continue
-        url = str(e.get("api") or e.get("base_url") or "")
+        url, cloud = _entry_cloud(f"ep:{name}", e, confirmed)
         out[f"ep:{name}"] = {"id": f"ep:{name}", "label": str(e.get("name") or name), "hermes": f"custom:{name}",
-                             "cloud": not (url and is_local_url(url)), "kind": "endpoint", "url": url,
+                             "cloud": cloud, "kind": "endpoint", "url": url,
                              # P1: Schlüsselname nur aus dem Eintragsnamen, nie aus dem Eintrag; steht dort ein
                              # anderer (nicht gebundener) Name, gibt es keinen Schlüssel
                              "key_env": endpoint_key_env(name) if e.get("key_env") == endpoint_key_env(name) else None}
@@ -268,7 +337,9 @@ async def list_models(target: dict, key: str, *, refresh: bool = False, transpor
         return {**hit[1], "cached": True}
     shown = url.split("?", 1)[0]
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport) as c:
+        # W4: Adressen aus config.yaml nie über einen Proxy aus der Umgebung (HTTP_PROXY, ALL_PROXY)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=transport,
+                                     trust_env=tid in CATALOG) as c:
             r = await c.get(url, headers=headers)
     except httpx.TimeoutException:
         return {"ok": False, "models": [], "error": f"Zeitüberschreitung nach {timeout:g} s ({shown})", "cached": False}
@@ -336,20 +407,22 @@ def load_routing(raw: str | None, tg: dict) -> dict:
 
 def routing_changes(rt: dict, tg: dict) -> tuple[dict, list[str]]:
     """config.yaml-Änderungen für den in Hermes wirksamen Teil, dazu Liste der Cloud-Ziele (für die Bestätigung).
-    Nicht wirksame Rollen bleiben nur gespeichert."""
+    Rollen, die Hermes nicht kennt, werden nur gespeichert. Der LLM-Proxy nutzt sie aber, darum stehen auch ihre
+    Cloud-Ziele in der Liste (Review W3)."""
     ch: dict = {}
     cloud: list[str] = []
     for role, (pp, mp) in ROLE_HERMES.items():
         r = rt["roles"].get(role)
         ch[pp], ch[mp] = (tg[r["target"]]["hermes"], r["model"]) if r else (ROLE_HERMES_DEFAULT[role], "")
-        if r and tg[r["target"]]["cloud"]:
+    for role, r in rt["roles"].items():
+        if rule_cloud(r, tg):
             cloud.append(f"{ROLE_LABELS[role]}: {tg[r['target']]['label']}")
     # Leere Kette: fallback_providers bleibt, wie der Gehirn-Modus ihn setzt (Claude-Ausweich-Block)
     if rt["fallback"]:
         ch["fallback_providers"] = [{"provider": tg[r["target"]]["hermes"], "model": r["model"]}
                                     for r in rt["fallback"]]
     for r in rt["fallback"]:
-        if tg[r["target"]]["cloud"]:
+        if rule_cloud(r, tg):
             cloud.append(f"Fallback: {tg[r['target']]['label']}")
     for r in [*rt["roles"].values(), *rt["fallback"]]:   # Mistral braucht den benannten Eintrag
         entry = CATALOG.get(r["target"], {}).get("provider_entry")
@@ -376,7 +449,7 @@ def role_view(rt: dict, tg: dict, cfg: dict) -> list[dict]:
             if isinstance(cur, dict):
                 eff = {"provider": cur.get(pp.rsplit(".", 1)[1]) or None, "model": cur.get(mp.rsplit(".", 1)[1]) or None}
         out.append({"role": role, "label": ROLE_LABELS[role], "rule": r,
-                    "cloud": bool(r and tg.get(r["target"], {}).get("cloud")),
+                    "cloud": bool(r and rule_cloud(r, tg)),
                     "applies": "hermes" if role in ROLE_HERMES else ("brain" if role == "assistant" else "stored"),
                     "effective": eff})
     return out
