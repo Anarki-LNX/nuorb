@@ -40,6 +40,21 @@ if ! $PY -I /opt/nuorb/app/nuorb_fsops.py init; then
   exit 1
 fi
 
+# 1a. Sendesperre des LLM-Proxys (Review B3): send.gate einmalig als nuorb anlegen, danach setzt root die Marke. Mit
+#    Marke wird nie neu angelegt: Fehlt send.gate dann, ist sie verloren, und der Proxy sendet nichts (Panel: KI-Zugänge).
+#    Eine vorhandene send.gate ändert hier niemand. Scheitert es, sendet nur der Proxy nichts, der Rest läuft weiter.
+GATE_MARK=$NUORB_STATE_ROOT/.send-gate
+if [ ! -e "$GATE_MARK" ] && [ ! -L "$GATE_MARK" ]; then
+  if setpriv --reuid="$NU" --regid="$NU" --init-groups --inh-caps=-all \
+    $PY -I /opt/nuorb/app/nuorb_llmproxy.py gate-init; then
+    if ! ( : > "$GATE_MARK" ) || ! sync "$GATE_MARK" "$NUORB_STATE_ROOT"; then
+      echo "[nuorb-init] send gate marker not written, next start tries again"
+    fi
+  else
+    echo "[nuorb-init] send gate not created, the LLM proxy sends nothing (admin panel: AI access)"
+  fi
+fi
+
 # 1b. Coding-Profil (PK2, nur mit dem Sandbox-Overlay: NUORB_CODING=1 und Volume /opt/coding): /opt/coding für
 #    hermescode, config.yaml aus der Vorlage, Skills root-eigen und leer, Schlüssel, Ordner des Coding-Hook-Sockets.
 #    Ohne Overlay: nichts, der Dienst nuorb-coding-gw bleibt aus. Scheitert es: Coding aus, der Rest läuft weiter.

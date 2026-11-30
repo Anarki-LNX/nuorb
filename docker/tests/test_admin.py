@@ -9,6 +9,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from _lade import APP, SRC, lade, temp_ordner
+from test_interne_schluessel import Basis as SchluesselBasis
 
 T = temp_ordner("admin")
 adm = lade("nuorb_admin_test", SRC / "admin/server.py", {
@@ -540,7 +541,7 @@ class AnbieterPanel(unittest.TestCase):
                 self.assertEqual(r.status_code, 200, r.text)
 
 
-class PanelLaufzeit(unittest.TestCase):
+class PanelLaufzeit(SchluesselBasis):
     """Echte Läufe der Panel-Ergänzungen aus admin_main.py (guard_state, /api/mcp). admin_main bekommt ein eigenes
     server-Modul, damit die Routen von test_admin (adm) unverändert bleiben."""
 
@@ -558,6 +559,502 @@ class PanelLaufzeit(unittest.TestCase):
         cls.srv = lade("server", SRC / "admin/server.py", env)   # admin_main macht "import server as adm"
         cls.am = lade("nuorb_admin_main_test", APP / "admin_main.py", env)
         sys.modules.pop("server", None)
+
+    def test_interne_schluessel_nie_ueber_den_umgebungsproxy(self):
+        """Review 3b X1: internes Token, API_SERVER_KEY und LLM-Schlüssel gehen trotz HTTP_PROXY direkt ans Ziel."""
+        am, srv, run = self.am, self.srv, self.asyncio.run
+        (self.T / "internal.token").write_text("geheim-intern\n")
+        tls = self.os.environ.get("NUORB_TLS")
+        alt = {n: getattr(srv, n) for n in ("UI_URL", "HERMES_URL", "INTERNAL_TOKEN_FILE", "hermes_auth")}
+        srv.INTERNAL_TOKEN_FILE = self.T / "internal.token"
+        srv.hermes_auth = lambda: {"Authorization": "Bearer geheim-hermes"}
+        self.os.environ["NUORB_TLS"] = "off"
+
+        def ziel(name, fn):
+            def aufruf(url):
+                setattr(srv, name, url)
+                try:
+                    run(fn(url))
+                except am.HTTPException:
+                    pass                       # eine Weiterleitung meldet das Panel als Fehler
+            return aufruf
+        try:
+            for schluessel, aufruf in (
+                    ("geheim-intern", ziel("UI_URL", lambda u: srv.probe(u + "/api/status"))),
+                    ("geheim-intern", ziel("UI_URL", lambda u: am.tts_test(self._Req("POST", {"text": "x"})))),
+                    ("Bearer geheim-hermes", ziel("HERMES_URL", lambda u: srv.hermes_api("GET", "/api/jobs"))),
+                    ("Bearer geheim-llm", lambda u: run(srv.llm_detect("openai", u, "geheim-llm"))),
+                    ("Bearer geheim-llm", lambda u: run(srv.llm_tools_probe(u, "geheim-llm", "m")))):
+                with self.subTest(schluessel=schluessel):
+                    self.pruefe(aufruf, schluessel)
+        finally:
+            for n, v in alt.items():
+                setattr(srv, n, v)
+            if tls is None:
+                self.os.environ.pop("NUORB_TLS")
+            else:
+                self.os.environ["NUORB_TLS"] = tls
+
+    def test_panel_und_proxy_stufen_gleich_ein(self):
+        """Review 3b X2 (exp8_a.py): dieselben Ziele, dieselbe Bestätigung, dieselbe Einstufung."""
+        am, lp = self.am, self.am.nuorb_llmproxy
+        pv = lp.providers_module()
+        cfg = {"pc-ollama": {"api": "http://ollama:11434/v1"}, "haus": {"api": "http://llm.home.arpa/v1"}}
+        alt, lp.STATE = lp.STATE, str(self.T / f"llmproxy{len(list(self.T.iterdir()))}")
+        try:
+            lp.save_targets(lp.STATE, {
+                "local": {"url": "http://ollama:11434/v1", "cloud": False, "owner": None, "confirmed": 1},
+                "ep:haus": {"url": "http://llm.home.arpa/v1", "cloud": True, "owner": None, "confirmed": 1}})
+            panel = am.adm.prov_targets({"providers": cfg})
+            proxy = pv.targets(lp._providers_cfg({"providers": cfg}), lp.LOCAL_PROVIDER, lp.load_targets(lp.STATE))
+            self.assertEqual({k: v["cloud"] for k, v in panel.items()}, {k: v["cloud"] for k, v in proxy.items()})
+            self.assertEqual((panel["local"]["cloud"], panel["ep:haus"]["cloud"]), (False, True))
+            rt = pv.check_routing({"roles": {"coding": {"target": "ep:haus", "model": "m"}}}, panel)
+            self.assertEqual(len(pv.routing_changes(rt, panel)[1]), 1)
+            self.os.chmod(self.os.path.join(lp.STATE, "targets.json"), 0o644)      # unlesbar: alles Cloud
+            self.assertTrue(all(t["cloud"] for t in am.adm.prov_targets({"providers": cfg}).values()))
+        finally:
+            lp.STATE = alt
+        for p in (["x"], "x", None):                               # X8: providers ist keine Zuordnung
+            self.assertIn("local", am.adm.prov_targets({"providers": p}))
+
+    def test_cloud_erst_nach_rueckfrage_und_wiederherstellung(self):
+        """Review 3b X2 und X8: Der Server verlangt die Cloud-Bestätigung, wenn die Auflösung sie nötig macht."""
+        am, lp = self.am, self.am.nuorb_llmproxy
+        url = "http://llm.home.arpa/v1"                            # der Name sieht lokal aus
+        alt = lp.STATE, lp.own_ip, lp.resolve_ips, am.adm.prov_targets
+        alt_res, lp.default_resolver = lp.default_resolver, lambda: lp.Resolver(*[str(self.T / "leer/x")] * 3)
+        lp.STATE = str(self.T / f"llmproxy{len(list(self.T.iterdir()))}")
+        lp.own_ip, lp.resolve_ips = lambda ip: False, lambda host, port: ["93.184.216.34"]
+        res = self._resolver("haus", url)
+        lp.default_resolver = lambda: res
+        am.adm.prov_targets = lambda cfg=None: lp.providers_module().targets({"haus": {"api": url}}, "pc-ollama")
+        try:
+            check = self._ruf(am.llm_targets_get)["targets"]
+            check = {t["id"]: t["check"] for t in check}["ep:haus"]
+            self._fehler(am.llm_targets_set, 400, body={"target": "ep:haus", "url": url, "confirm": True})   # ohne Kennung (Y3)
+            body = {"target": "ep:haus", "url": url, "confirm": True, "check": check}
+            r = self._ruf(am.llm_targets_set, "POST", dict(body))
+            self.assertEqual((r.status_code, json.loads(r.body)["confirm_cloud"]), (409, True))
+            self.assertEqual(lp.load_targets(lp.STATE), {})
+            r = self._ruf(am.llm_targets_set, "POST", {**body, "confirm_cloud": True})
+            self.assertTrue(r["cloud"])
+            self.assertNotIn("key", r)                             # der Fingerabdruck bleibt auf dem Server
+            self._fehler(am.llm_targets_reset, 400, body={"confirm": True})
+            self.os.chmod(self.os.path.join(lp.STATE, "targets.json"), 0o644)
+            self._fehler(am.llm_targets_set, 409, body={**body, "confirm_cloud": True})
+            self._fehler(am.llm_targets_reset, 400, body={})
+            r = self._ruf(am.llm_targets_reset, "POST", {"confirm": True})
+            self.assertEqual(lp.load_targets(lp.STATE), {})
+            self.assertIn("LLM proxy target confirmations reset", (self.srv.DATA / "audit.log").read_text())
+            have = {(x.path, m) for x in am.app.routes if getattr(x, "path", "").startswith("/api/llm-clients/targets")
+                    for m in (getattr(x, "methods", None) or ())}
+            self.assertIn(("/api/llm-clients/targets/reset", "POST"), have)
+        finally:
+            lp.STATE, lp.own_ip, lp.resolve_ips, am.adm.prov_targets = alt
+            lp.default_resolver = alt_res
+
+    def test_config_lesen_mit_frist_und_grenze(self):
+        """Review 3c Y2: vor dem Parsen begrenzt, in einem eigenen Thread und mit Frist."""
+        import time
+        from unittest import mock
+        srv, asyncio = self.srv, self.asyncio
+        cfg = srv.FILES["config"][0]
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        vorher = cfg.read_text() if cfg.exists() else ""
+        try:
+            cfg.write_text("# Vorlage von Hermes: 133735 Bytes\n" * 4000 + "providers: {}\n")
+            self.assertEqual(asyncio.run(srv.config_plain()), {"providers": {}})
+            cfg.write_text("# x\n" * 70_000 + "providers: {}\n")
+            with mock.patch.object(srv, "YAML") as yaml, self.assertRaises(self.am.HTTPException) as cm:
+                srv.load_config_rt()
+            self.assertEqual((cm.exception.status_code, yaml.called), (409, False))
+        finally:
+            cfg.write_text(vorher)
+
+        async def lauf():
+            pausen, t0 = [], time.monotonic()
+
+            async def takt():
+                vor = time.monotonic()
+                while True:
+                    await asyncio.sleep(0.02)
+                    pausen.append(time.monotonic() - vor)
+                    vor = time.monotonic()
+            t = asyncio.ensure_future(takt())
+            with self.assertRaises(self.am.HTTPException) as cm:
+                await srv.config_plain()
+            t.cancel()
+            return cm.exception.status_code, max(pausen), time.monotonic() - t0
+        with mock.patch.object(srv, "load_config_rt", lambda: time.sleep(1) or {}), \
+                mock.patch.object(srv, "CONFIG_TIMEOUT", 0.3):
+            status, pause, dauer = asyncio.run(lauf())
+        self.assertEqual(status, 503)
+        self.assertLess(pause, 0.2)
+        self.assertLess(dauer, 0.9)
+
+    def test_sperrdatei_reparieren_route(self):
+        am, lp = self.am, self.am.nuorb_llmproxy
+        alt, lp.STATE = lp.STATE, str(self.T / f"llmproxy{len(list(self.T.iterdir()))}")
+        try:
+            self.assertIn(("/api/llm-clients/lock-repair", {"POST"}),
+                          [(r.path, r.methods) for r in am.app.routes if hasattr(r, "methods")])
+            lp.init_gate(lp.STATE)
+            r = self._ruf(am.llm_clients_create, "POST", {"name": "x", "roles": ["coding"]})
+            self._fehler(am.llm_gate_open, 400, body={"confirm": True})      # nichts gesperrt
+            self.os.chmod(self.os.path.join(lp.STATE, ".lock"), 0o644)
+            a = self._ruf(am.llm_clients_revoke, "POST", {"confirm": True}, cid=r["id"])
+            self.assertEqual(a.status_code, 503)                             # B3: sagt, dass alles gestoppt ist
+            self.assertRegex(json.loads(a.body)["detail"], "Sendesperre ist gesetzt|send lock is set")
+            o = self._ruf(am.llm_clients_get)
+            self.assertEqual((o["lock"]["fixable"], o["gate"]["open"]), (True, False))
+            self._fehler(am.llm_lock_repair, 400, body={})
+            self._ruf(am.llm_lock_repair, "POST", {"confirm": True})
+            self.assertFalse(self._ruf(am.llm_clients_get)["gate"]["open"])  # die Reparatur öffnet nichts
+            self._fehler(am.llm_clients_create, 400, body={"name": "y", "roles": ["coding"]})
+            self._ruf(am.llm_clients_revoke, "POST", {"confirm": True}, cid=r["id"])
+            self.assertFalse(self._ruf(am.llm_clients_get)["gate"]["open"])
+            self._fehler(am.llm_gate_open, 400, body={})
+            self._ruf(am.llm_gate_open, "POST", {"confirm": True})
+            self.assertTrue(self._ruf(am.llm_clients_get)["gate"]["open"])
+            self.assertIn(("/api/llm-clients/gate-open", {"POST"}),
+                          [(x.path, x.methods) for x in am.app.routes if hasattr(x, "methods")])
+            audit = (self.srv.DATA / "audit.log").read_text()
+            for zeile in ("LLM proxy lock file repaired: 0644 -> 0600", f"LLM proxy revoke FAILED: {r['id']}",
+                          "LLM proxy sending allowed again"):
+                self.assertIn(zeile, audit)
+        finally:
+            lp.STATE = alt
+
+    def test_rollen_schalter_route(self):
+        """Review 3c Y5: 409 mit der Liste der Lockerungen, Audit-Eintrag je Änderung."""
+        am, lp = self.am, self.am.nuorb_llmproxy
+        alt, lp.STATE = lp.STATE, str(self.T / f"llmproxy{len(list(self.T.iterdir()))}")
+        try:
+            rev = self._ruf(am.llm_routing_get)["rev"]
+            body = {"changes": {"docs": {"allow_cloud": True}}, "rev": rev}
+            r = self._ruf(am.llm_roles_set, "POST", dict(body))
+            self.assertEqual((r.status_code, json.loads(r.body)["loosens"]), (409, ["docs:allow_cloud"]))
+            self._ruf(am.llm_roles_set, "POST", {**body, "confirm_loosen": ["docs:allow_cloud"]})
+            self.assertTrue(lp.load_routes(lp.STATE)["roles"]["docs"]["allow_cloud"])
+            self._fehler(am.llm_roles_set, 409, body={**body, "changes": {"tests": {"allow_cloud": True}},
+                                                      "confirm_loosen": ["tests:allow_cloud"]})
+            self._ruf(am.llm_roles_set, "POST", {"changes": {"docs": {"allow_cloud": False}}})
+            audit = (self.srv.DATA / "audit.log").read_text()
+            self.assertIn("LLM proxy roles changed: docs.allow_cloud=True (loosened: docs:allow_cloud)", audit)
+            self.assertIn("LLM proxy roles changed: docs.allow_cloud=False (loosened: -)", audit)
+        finally:
+            lp.STATE = alt
+
+    def test_panel_und_proxy_lesen_yaml_verschieden(self):
+        """Review 3c Y6 (exp10_d.py, exp10_g.py): Liest der Proxy etwas anderes als das Panel, wird nicht bestätigt."""
+        am, lp, srv = self.am, self.am.nuorb_llmproxy, self.srv
+        u = "http://192.168.1.50:11434/v1"
+        gleich = {"normal": f"providers:\n  pc-ollama:\n    api: {u}\n    api_key: abc\n",
+                  "alias": f"x: &x {{api: '{u}', api_key: abc}}\nproviders:\n  pc-ollama: *x\n"}
+        anders = {"merge im eintrag": f"x: &x\n  api: {u}\nproviders:\n  pc-ollama:\n    <<: *x\n",
+                  "merge oben": f"x: &x\n  providers:\n    pc-ollama:\n      api: {u}\n<<: *x\n",
+                  "merge nur schluessel": f"x: &x\n  api_key: abc\nproviders:\n  pc-ollama:\n    <<: *x\n    api: {u}\n",
+                  "null und base_url": f"providers:\n  pc-ollama:\n    api: 0\n    base_url: {u}\n",
+                  "false und base_url": f"providers:\n  pc-ollama:\n    api: false\n    base_url: {u}\n",
+                  "eigener tag": f"providers:\n  pc-ollama:\n    api: !x {u}\n",
+                  "binary": "providers:\n  pc-ollama:\n    api: !!binary aHR0cDovLzE5Mi4xNjguMS41MA==\n",
+                  "doppelt": f"providers:\n  pc-ollama:\n    api: http://172.16.0.9/v1\n    api: {u}\n",
+                  "doppelter eintrag": f"providers:\n  pc-ollama:\n    api: {u}\n  pc-ollama:\n    api: {u}\n"}
+        cfg = srv.FILES["config"][0]
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        vorher = cfg.read_text() if cfg.exists() else ""
+        alt = lp.STATE, lp.own_ip, lp.default_resolver
+        lp.own_ip = lambda ip: False
+        lp.default_resolver = lambda: lp.Resolver(str(cfg), str(self.T / "leer/x"), str(self.T / "leer/x"))
+        try:
+            for name, text in {**gleich, **anders}.items():
+                with self.subTest(fall=name):
+                    lp.STATE = str(self.T / f"llmproxy{len(list(self.T.iterdir()))}")
+                    cfg.write_text(text)
+                    try:
+                        tg = am.adm.prov_targets()
+                    except Exception:   # noqa: BLE001  das Panel kann die Datei gar nicht lesen (doppelte Schlüssel)
+                        tg = lp.providers_module().targets({"pc-ollama": {"api": u}}, "pc-ollama")
+                    zeile = lp.panel_api("targets", targets=tg)["targets"][0]
+                    self.assertEqual(zeile["id"], "local")
+                    body = {"target": "local", "url": u, "confirm": True}
+                    if name in gleich:
+                        self.assertEqual((zeile["state"], zeile["url"]), ("missing", u))
+                        lp.panel_api("target_confirm", body, targets=tg)
+                        self.assertEqual(lp.panel_api("targets", targets=tg)["targets"][0]["state"], "ok")
+                    else:
+                        self.assertIn(zeile["state"], ("ambiguous", "unreadable", "invalid"))
+                        with self.assertRaises(lp.PanelError) as cm:
+                            lp.panel_api("target_confirm", body, targets=tg)
+                        if zeile["state"] == "ambiguous":
+                            self.assertIn("<<", str(cm.exception))
+                        self.assertEqual(lp.load_targets(lp.STATE), {})
+        finally:
+            lp.STATE, lp.own_ip, lp.default_resolver = alt
+            cfg.write_text(vorher)
+
+    def _resolver(self, name, url):
+        """Resolver mit derselben Adresse wie die Ziele des Tests (Panel und Proxy müssen gleich lesen, Y6)."""
+        d = self.T / f"cfg{len(list(self.T.iterdir()))}"
+        d.mkdir()
+        (d / "config.yaml").write_text(f"providers:\n  {name}:\n    api: {url}\n")
+        return self.am.nuorb_llmproxy.Resolver(str(d / "config.yaml"), str(d / ".env"), str(d / "routing.json"))
+
+    # ---------------------------------------------------------------- Review 3d Z9: Panel blockiert nicht
+    def _mit_takt(self, coro_fn):
+        """coro_fn() ausführen und die längste Pause der Ereignisschleife messen."""
+        import time
+        asyncio = self.asyncio
+
+        async def lauf():
+            pausen = [0.0]
+
+            async def takt():
+                vor = time.monotonic()
+                while True:
+                    await asyncio.sleep(0.02)
+                    pausen.append(time.monotonic() - vor)
+                    vor = time.monotonic()
+            t = asyncio.ensure_future(takt())
+            await asyncio.sleep(0.05)
+            try:
+                return await coro_fn(), max(pausen)
+            finally:
+                t.cancel()
+        return asyncio.run(lauf())
+
+    def test_langsamer_dateidienst_haelt_weder_healthcheck_noch_widerruf_auf(self):
+        """exp11_i.py: Jeder Lesevorgang dauert. Schleife, Anmeldezustand und Widerruf laufen weiter."""
+        import time
+        from unittest import mock
+        am, srv, asyncio, lp = self.am, self.srv, self.asyncio, self.am.nuorb_llmproxy
+        alt, lp.STATE = lp.STATE, str(self.T / f"llmproxy{len(list(self.T.iterdir()))}")
+        lp.init_gate(lp.STATE)
+        echt = srv.read_text
+
+        def langsam(p):
+            time.sleep(0.3)
+            return echt(p)
+
+        async def alles():
+            cid = (await am.llm_clients_create(self._Req("POST", {"name": "x", "roles": ["coding"]})))["id"]
+            lang = [asyncio.ensure_future(f()) for f in [srv.skills_list] * 4 + [srv.smarthome_get] * 4]
+            lang += [asyncio.ensure_future(am.setup_get(None)) for _ in range(2)]
+            await asyncio.sleep(0.1)
+            t0 = time.monotonic()
+            zustand = await am.auth_state(self._Req())
+            widerruf = await am.llm_clients_revoke(self._Req("POST", {"confirm": True}, cid=cid))
+            dauer = time.monotonic() - t0
+            await asyncio.gather(*lang, return_exceptions=True)
+            return zustand, widerruf["revoked"] == cid, dauer
+        try:
+            with mock.patch.object(srv, "read_text", langsam):
+                (zustand, weg, dauer), pause = self._mit_takt(alles)
+        finally:
+            lp.STATE = alt
+        self.assertTrue(zustand is not None and weg)
+        self.assertLess(dauer, 0.4)
+        self.assertLess(pause, 0.3)
+
+    def test_gesamtfrist_und_wartende_anfragen(self):
+        import threading
+        import time
+        srv, asyncio, gestartet = self.srv, self.asyncio, []
+        weiter = threading.Event()
+
+        @srv.offload("write", timeout=0.4)
+        async def schreiben(n):
+            gestartet.append(n)
+            weiter.wait(5)
+            return n
+
+        async def alles():
+            t0 = time.monotonic()
+            r = await asyncio.gather(*[schreiben(i) for i in range(3)], return_exceptions=True)
+            return r, time.monotonic() - t0
+        try:
+            (r, dauer), pause = self._mit_takt(alles)
+        finally:
+            weiter.set()
+        self.assertEqual([e.status_code for e in r], [503] * 3)
+        self.assertLess((dauer, pause)[0], 1.5)
+        time.sleep(0.2)
+        self.assertEqual(gestartet, [0])                        # Wartende beginnen nach ihrer Frist nie mehr
+
+    def test_frist_gilt_fuer_jeden_aufruf_des_dateidienstes(self):
+        import socket
+        import threading
+        import time
+        import nuorb_hfs
+        srv, asyncio = self.srv, self.asyncio
+        pfad = str(self.T / "hfs-z9")
+        s = socket.socket(socket.AF_UNIX)
+        self.addCleanup(s.close)
+        s.bind(pfad)
+        s.listen(8)
+        offen: list = []
+        threading.Thread(target=lambda: [offen.append(s.accept()) for _ in range(3)], daemon=True).start()
+        c = nuorb_hfs.Client(pfad)
+        c.deadline = srv.REQUEST_DEADLINE
+        fertig: list = []
+
+        @srv.offload("read", timeout=0.5)
+        async def lesen():
+            t0 = time.monotonic()
+            for fn in (lambda: c.call("stat", path="/opt/data/x"),):
+                try:
+                    fn()
+                except OSError:
+                    fertig.append(time.monotonic() - t0)
+            try:                                                # auch über to_thread, und danach sofort
+                await asyncio.to_thread(c.call, "hermes", timeout=90, args=["x"])
+            except OSError:
+                fertig.append(time.monotonic() - t0)
+
+        async def alles():
+            with self.assertRaises(self.am.HTTPException):
+                await lesen()
+        self._mit_takt(alles)
+        time.sleep(0.5)
+        self.assertEqual(len(fertig), 2)                        # der Thread ist nach der Frist wieder frei
+        self.assertLess(max(fertig), 1.0)
+        panel = type("Panel", (), {"HERMES_HOME": self.T / "h", "FILES": {}, "REQUEST_DEADLINE": srv.REQUEST_DEADLINE,
+                                   "atomic_write": staticmethod(lambda *a: None)})
+        alt = nuorb_hfs.HPath.client
+        try:
+            self.assertIs(nuorb_hfs.install(panel, pfad).deadline, srv.REQUEST_DEADLINE)
+        finally:
+            nuorb_hfs.HPath.client = alt
+
+    def test_schreibende_wege_nie_gleichzeitig(self):
+        import time
+        srv, asyncio = self.srv, self.asyncio
+        stand, laufend = {"n": 0}, [0, 0]
+
+        @srv.offload("write")
+        async def zaehlen():
+            laufend[0] += 1
+            laufend[1] = max(laufend)
+            n = stand["n"]
+            await asyncio.sleep(0.01)                           # zwischen Lesen und Schreiben wird gewartet
+            time.sleep(0.005)
+            stand["n"] = n + 1
+            laufend[0] -= 1
+
+        @srv.offload("write")
+        async def aussen():                                     # verschachtelt: kein Selbstblockieren
+            await zaehlen()
+
+        async def alles():
+            await asyncio.gather(*[f() for f in [zaehlen, aussen] * 10])
+        self._mit_takt(alles)
+        self.assertEqual((stand["n"], laufend[1]), (20, 1))
+
+    def test_zusatzzeit_zum_zuruecknehmen(self):
+        import time
+        srv = self.srv
+        reste: list = []
+
+        @srv.offload("write", timeout=0.3)
+        async def schreiben():
+            time.sleep(0.4)
+            reste.append(srv.REQUEST_DEADLINE.get() - time.monotonic())
+            with srv.rollback_time():
+                reste.append(srv.REQUEST_DEADLINE.get() - time.monotonic())
+            reste.append(srv.REQUEST_DEADLINE.get() - time.monotonic())
+
+        async def alles():
+            with self.assertRaises(self.am.HTTPException):
+                await schreiben()
+        self._mit_takt(alles)
+        time.sleep(0.4)
+        self.assertEqual([r > 5 for r in reste], [False, True, False])
+        for quelle in (SRC / "admin/server.py", APP / "admin_main.py"):
+            self.assertIn("rollback_time():", quelle.read_text(encoding="utf-8"), quelle)
+
+    def test_sprache_und_body_kommen_im_thread_an(self):
+        from starlette.requests import Request
+        srv, am = self.srv, self.am
+
+        @srv.offload("read")
+        async def lesen(request: Request):
+            return await srv.body(request), am.jc.REQ_LANG.get()
+        teile = [{"type": "http.request", "body": b'{"a":', "more_body": True},
+                 {"type": "http.request", "body": b" 1}", "more_body": False}]
+
+        async def receive():
+            await self.asyncio.sleep(0.01)
+            return teile.pop(0)
+
+        async def alles():
+            am.jc.REQ_LANG.set("en")
+            return await lesen(Request({"type": "http", "method": "POST", "headers": []}, receive))
+        self.assertEqual(self._mit_takt(alles)[0], ({"a": 1}, "en"))
+
+    def test_hoechstens_500_skills_und_begrenztes_frontmatter(self):
+        from unittest import mock
+        srv = self.srv
+        root = srv.HERMES_HOME / "skills"
+        for i in range(12):
+            (root / "kat" / f"s{i:02}").mkdir(parents=True, exist_ok=True)
+            (root / "kat" / f"s{i:02}" / "SKILL.md").write_text(f"---\nname: s{i}\n---\n")
+        with mock.patch.object(srv, "SKILLS_MAX", 5):
+            d = self.asyncio.run(srv.skills_list())
+            self.assertEqual((len(d["items"]), d["truncated"]), (5, True))
+        d = self.asyncio.run(srv.skills_list())
+        self.assertEqual((len(d["items"]), d["truncated"]), (12, False))
+        a = "a0: &a0 [x,x,x,x,x,x,x,x,x,x]\n"
+        for i in range(1, 5):                                   # 100000 Werte: ohne Grenze noch harmlos
+            a += f"a{i}: &a{i} [" + ",".join([f"*a{i - 1}"] * 10) + "]\n"
+        self.assertEqual(srv.parse_frontmatter(f"---\n{a}description: *a4\n---\n"), {})
+        self.assertEqual(srv.parse_frontmatter("---\nx: " + "y" * 70_000 + "\n---\n"), {})
+        self.assertEqual(srv.parse_frontmatter("---\nname: gut\n---\n"), {"name": "gut"})
+        import shutil
+        shutil.rmtree(root)
+
+    def test_betroffene_wege_sind_ausgelagert(self):
+        lesen = ("config_get status models providers_get brain_get internal_brain_get persona_get memory_get ui_settings_get "
+                 "skills_list skill_content approvals_get smarthome_get mcp_get env_get services logs jobs_list "
+                 "sessions_list").split()
+        lang = ("llm_test llm_tools ollama_test models_check models_unload providers_models jobs_create jobs_action tts_test "
+                "skills_probe smarthome_test export doctor").split()
+        schreiben = ("change_apply backups_restore config_set_ep config_multi models_save providers_key providers_endpoint "
+                     "providers_routing brain_save internal_brain_set brain_projekt persona_save memory_save ui_settings_save "
+                     "internal_ui_set skills_toggle skills_save skills_delete approvals_save smarthome_access smarthome_toggle "
+                     "mcp_save env_save").split()
+        for art, namen in (("read", lesen), ("slow", lang), ("write", schreiben)):
+            for n in namen:
+                with self.subTest(weg=n):
+                    self.assertEqual(getattr(getattr(self.srv, n), "offloaded", None), art)
+        for art, namen in (("read", "setup_get mcp_get_plus internal_ui_context"),
+                           ("slow", "setup_ollama_probe llm_routing_set llm_targets_get llm_targets_set"),
+                           ("write", "setup_apply setup_language internal_assistant api_assistant tools_api tools_rules "
+                                     "change_apply")):
+            for n in namen.split():
+                with self.subTest(weg=n):
+                    self.assertEqual(getattr(getattr(self.am, n), "offloaded", None), art)
+                    wege = [r.endpoint for r in self.am.app.routes if getattr(r, "name", "") == n]
+                    self.assertTrue(wege and all(getattr(w, "offloaded", None) == art for w in wege))
+        for modul, n in ((self.srv, "auth_login"), (self.srv, "auth_logout_all"), (self.am, "auth_state"),
+                         (self.am, "llm_clients_revoke"), (self.am, "llm_roles_set"), (self.am, "llm_targets_remove"),
+                         (self.am, "llm_lock_repair"), (self.am, "pairing_revoke")):
+            with self.subTest(weg=n):                           # Anmeldung, Healthcheck und Entzug nie in diesen Pools
+                self.assertIsNone(getattr(getattr(modul, n), "offloaded", None))
+
+    def test_verschachtelte_yaml_aliase_begrenzt(self):
+        """Review 3b X5: auch das Panel vervielfacht Aliase aus config.yaml nicht unbegrenzt."""
+        a = ["x"] * 10
+        for _ in range(5):                     # 1 Mio. Knoten: auch ohne Grenze noch harmlos für die Testmaschine
+            a = [a] * 10
+        with self.assertRaises(self.am.HTTPException) as cm:
+            self.srv.to_plain({"providers": a})
+        self.assertEqual(cm.exception.status_code, 409)
+        kreis: dict = {}
+        kreis["a"] = kreis
+        with self.assertRaises(self.am.HTTPException):
+            self.srv.to_plain(kreis)
+        self.assertEqual(self.srv.to_plain({1: [{"a": 2}], "b": None}), {"1": [{"a": 2}], "b": None})
 
     def test_guard_state(self):
         mark = self.T / "blocked"
@@ -629,6 +1126,8 @@ class PanelLaufzeit(unittest.TestCase):
         def __init__(self, method="GET", body=None, **params):
             self.method, self._body, self.path_params = method, body, params
             self.client = type("C", (), {"host": "192.168.1.50"})()
+            self.cookies: dict = {}
+            self.headers: dict = {}
 
         async def json(self):
             return self._body
@@ -706,8 +1205,9 @@ class PanelLaufzeit(unittest.TestCase):
         st = self.T / f"llmproxy{len(list(self.T.iterdir()))}"
         alt = lp.STATE
         lp.STATE = str(st)
+        lp.init_gate(lp.STATE)
         try:
-            have = {(r.path, m) for r in am.app.routes if getattr(r, "path", "").startswith("/api/llm-clients")
+            have ={(r.path, m) for r in am.app.routes if getattr(r, "path", "").startswith("/api/llm-clients")
                     for m in (getattr(r, "methods", None) or ())}
             self.assertTrue({("/api/llm-clients", "GET"), ("/api/llm-clients/create", "POST"),
                              ("/api/llm-clients/{cid}/revoke", "POST")} <= have, have)
@@ -738,7 +1238,13 @@ class PanelLaufzeit(unittest.TestCase):
                 self._fehler(am.llm_routing_set, 400, body=cloud)
                 self._fehler(am.llm_routing_set, 400, body={"routes": {"roles": {"coding": {
                     "primary": {"target": "ep:weg", "model": "m"}}}}})
-                r = self._ruf(am.llm_routing_set, "POST", {**cloud, "confirm_cloud": True})
+                voll = {**cloud, "confirm_cloud": True, "rev": self._ruf(am.llm_routing_get)["rev"]}
+                self._fehler(am.llm_routing_set, 409, body={**voll, "rev": "alt"})
+                antwort = self._ruf(am.llm_routing_set, "POST", dict(voll))       # Review 3d Z8: jede Lockerung nennen
+                liste = json.loads(antwort.body)["loosens"]
+                self.assertEqual((antwort.status_code, liste), (409, ["coding:allow_cloud", "coding:fallback",
+                                                                      "coding:primary"]))
+                r = self._ruf(am.llm_routing_set, "POST", {**voll, "confirm_loosen": liste})
                 self.assertEqual((r["cloud_roles"], r["cloud_targets"]), (["coding"], ["openai"]))
             finally:
                 am.adm.prov_targets = alt_tg
@@ -756,16 +1262,21 @@ class PanelLaufzeit(unittest.TestCase):
                          ("/api/llm-clients/targets/{tid}/remove", "POST")} <= have, have)
         url = "http://192.168.1.50:11434/v1"
         alt = lp.STATE, lp.own_ip, am.adm.prov_targets
+        alt_res, lp.default_resolver = lp.default_resolver, lambda: lp.Resolver(*[str(self.T / "leer/x")] * 3)
         lp.STATE = str(self.T / f"llmproxy{len(list(self.T.iterdir()))}")
+        res = self._resolver("pc-ollama", url)
+        lp.default_resolver = lambda: res
         lp.own_ip = lambda ip: False
         am.adm.prov_targets = lambda cfg=None: lp.providers_module().targets({"pc-ollama": {"api": url}}, "pc-ollama")
         try:
             self.assertEqual([(t["id"], t["state"]) for t in self._ruf(am.llm_targets_get)["targets"]],
                              [("local", "missing")])
             self._fehler(am.llm_targets_set, 400, body={"target": "local", "url": url})
-            self._fehler(am.llm_targets_set, 400, body={"target": "local", "url": "http://172.16.0.51/v1", "confirm": True})
-            self.assertNotIn("LLM proxy target confirmed", (self.srv.DATA / "audit.log").read_text())
-            self._ruf(am.llm_targets_set, "POST", {"target": "local", "url": url, "confirm": True})
+            self._fehler(am.llm_targets_set, 400, body={"target": "local", "url": "http://172.16.0.51/v1", "confirm": True,
+                                                        "check": "x"})
+            self.assertNotIn("LLM proxy target confirmed: local", (self.srv.DATA / "audit.log").read_text())
+            check = self._ruf(am.llm_targets_get)["targets"][0]["check"]
+            self._ruf(am.llm_targets_set, "POST", {"target": "local", "url": url, "confirm": True, "check": check})
             self.assertEqual(self._ruf(am.llm_targets_get)["targets"][0]["state"], "ok")
             self._fehler(am.llm_targets_remove, 400, body={}, tid="local")
             self._ruf(am.llm_targets_remove, "POST", {"confirm": True}, tid="local")
@@ -774,6 +1285,7 @@ class PanelLaufzeit(unittest.TestCase):
             self.assertIn("LLM proxy target confirmation removed: local", audit)
         finally:
             lp.STATE, lp.own_ip, am.adm.prov_targets = alt
+            lp.default_resolver = alt_res
 
 
 if __name__ == "__main__":

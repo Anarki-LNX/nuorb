@@ -34,6 +34,18 @@ COPY patches/hermes_hook_fail_closed.py /tmp/hermes_hook_fail_closed.py
 RUN /opt/hermes/.venv/bin/python /tmp/hermes_hook_fail_closed.py /opt/hermes/agent/tool_executor.py \
  && /opt/hermes/.venv/bin/python -m py_compile /opt/hermes/agent/tool_executor.py \
  && rm /tmp/hermes_hook_fail_closed.py
+# Zweiter schmaler Patch: Hermes löst @-Verweise (@file:, @folder:, @git:, @url: …) im Nutzertext nie auf. Das liefe ohne
+# Werkzeugaufruf an NuOrbs Regeln vorbei. Gleicher Abbruch beim Bauen. Vorhandene und neue .pyc-Dateien kommen weg.
+COPY patches/hermes_no_context_references.py /tmp/hermes_no_context_references.py
+RUN /opt/hermes/.venv/bin/python /tmp/hermes_no_context_references.py /opt/hermes/agent/context_references.py \
+ && /opt/hermes/.venv/bin/python -m py_compile /opt/hermes/agent/context_references.py \
+ && rm -f /tmp/hermes_no_context_references.py /opt/hermes/agent/__pycache__/context_references.*.pyc
+# Dritter schmaler Patch: Der Schlüssel von NuOrbs Karten steht auch im Ereignis approval.request auf /v1/runs. Daran ordnet
+# NuOrb eine Freigabe in Aufgaben genau einem Aufruf zu. Gleicher Abbruch beim Bauen.
+COPY patches/hermes_approval_pattern_key.py /tmp/hermes_approval_pattern_key.py
+RUN /opt/hermes/.venv/bin/python /tmp/hermes_approval_pattern_key.py /opt/hermes/gateway/session_pending_controls.py \
+ && /opt/hermes/.venv/bin/python -m py_compile /opt/hermes/gateway/session_pending_controls.py \
+ && rm -f /tmp/hermes_approval_pattern_key.py /opt/hermes/gateway/__pycache__/session_pending_controls.*.pyc
 COPY requirements.txt /opt/nuorb/requirements.txt
 # Eigenes venv mit Debians Python 3.13 (Hermes nutzt sein eigenes 3.14-venv, das bleibt unberührt).
 # requirements.txt ist aus requirements.in erzeugt und enthält jedes Paket mit Hash: pip bricht ab, wenn eine Datei abweicht.
@@ -70,7 +82,7 @@ RUN ln -sfn /opt/data /opt/nuorb/home/.hermes \
 LABEL org.opencontainers.image.licenses="MIT AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-3.0-only" \
       org.opencontainers.image.source="https://github.com/Anarki-LNX/nuorb" \
       org.opencontainers.image.title="NuOrb" \
-      org.nuorb.hermes.modified="agent/tool_executor.py _pre_tool_block: an error in the pre_tool_call hook dispatch blocks the tool call (patch /usr/share/doc/nuorb/patches/hermes_hook_fail_closed.py); added plugin /opt/hermes/plugins/nuorb_guard; replaced /etc/cont-init.d/015-supervise-perms (skips the nuorb-* services)"
+      org.nuorb.hermes.modified="agent/tool_executor.py _pre_tool_block: an error in the pre_tool_call hook dispatch blocks the tool call (patch /usr/share/doc/nuorb/patches/hermes_hook_fail_closed.py); agent/context_references.py preprocess_context_references_async: @-references in user text are never expanded, the text stays unchanged (patch /usr/share/doc/nuorb/patches/hermes_no_context_references.py); gateway/session_pending_controls.py PendingControls.register: an approval prompt also carries its pattern_key if it is the key of a NuOrb card (patch /usr/share/doc/nuorb/patches/hermes_approval_pattern_key.py); added plugin /opt/hermes/plugins/nuorb_guard; replaced /etc/cont-init.d/015-supervise-perms (skips the nuorb-* services)"
 
 EXPOSE 8443 8444
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 CMD ["/opt/nuorb/bin/healthcheck"]

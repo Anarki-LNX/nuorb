@@ -1,0 +1,45 @@
+<!-- NuOrb (Docker): Code-Ansicht im Bereich „coding“ (M20-03, M20-05), rein lesend. coding.js lädt das Fragment, hängt #cvBrowse unter die Aufgabe und #cvTask in die Aufgabe ein (NuCode.mount). -->
+<section class="panel cv" id="cvBrowse" hidden>
+  <h2 data-t="h_files">Project files</h2>
+  <p class="muted" data-t="files_note">Read only. Links, devices, pipes, sockets and binary files with a known file extension are listed but never opened. Other binary files are only recognized by their content: they are read for this, but not shown. Files that may contain credentials are marked and only open when you confirm. Passwords and tokens in other files are shown here and in the search as they are, without redaction, confirmation or audit entry. Only the changes, commands and outputs of a task are redacted.</p>
+  <p class="warn" id="cvPinned" data-t="not_pinned" hidden>The folder of this project is not pinned yet. Open the project once under “Projects”.</p>
+  <form id="cvSearch" role="search">
+    <div class="row">
+      <div><label for="cvQuery" data-t="search_lbl">Search in the project (plain text)</label><input id="cvQuery" minlength="2" maxlength="200" autocomplete="off" spellcheck="false"></div>
+      <button class="btn fit" id="cvGo" type="submit" data-t="search">Search</button>
+    </div>
+    <label class="check"><input type="checkbox" id="cvCase"> <span data-t="case">Match case</span></label>
+  </form>
+  <p class="muted" id="cvSearchMsg" role="status"></p>
+  <ul class="cv-hits" id="cvHits" hidden></ul>
+  <div class="cv-split">
+    <div class="cv-side">
+      <h3 id="cvTreeTitle" data-t="tree">Files</h3>
+      <div class="cv-tree" id="cvTree" role="tree" aria-labelledby="cvTreeTitle" aria-describedby="cvTreeHelp"></div>
+      <p class="muted" id="cvTreeHelp" data-t="tree_help">Arrow keys move, right opens a folder, left closes it, Enter opens.</p>
+      <p class="muted" id="cvTreeMsg" role="status"></p>
+      <p><button class="btn small" id="cvReload" type="button" data-t="reload">Reload files</button></p>
+    </div>
+    <div class="cv-main">
+      <h3 id="cvFile" data-t="no_file">No file open</h3>
+      <p class="muted" id="cvFileMsg" role="status"></p>
+      <p class="note warn" id="cvInv" hidden></p>
+      <p id="cvRevealRow" hidden><button class="btn danger" id="cvReveal" type="button" data-t="reveal">Show anyway</button></p>
+      <div class="cv-code" id="cvCode" role="region" aria-labelledby="cvFile" tabindex="0" hidden></div>
+      <p>
+        <button class="btn small" id="cvFirst" type="button" data-t="first" hidden>Start of file</button>
+        <button class="btn small" id="cvPrev" type="button" data-t="prev" hidden>Previous section</button>
+        <button class="btn small" id="cvNext" type="button" data-t="next" hidden>Next section</button>
+      </p>
+    </div>
+  </div>
+</section>
+<div class="cv" id="cvTask" hidden>
+  <p class="warn" id="cvTaskMsg" role="status" hidden></p>
+  <p class="note warn" id="cvDiffInv" hidden></p>
+  <div id="cvDiff" tabindex="-1"></div>
+  <h3 data-t="h_term">Command output</h3>
+  <p class="muted" data-t="term_note">Read only, from the events of this task. Hermes shortens every output in the events to about 500 characters. Passwords, tokens and keys are redacted by known patterns and by the values stored for Hermes. This does not catch everything, for example a password without a name next to it.</p>
+  <p class="note warn" id="cvTermInv" hidden></p>
+  <div class="cv-code" id="cvTerm" role="log" aria-live="off" tabindex="0"></div>
+</div>

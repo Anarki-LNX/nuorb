@@ -31,7 +31,7 @@ die frühere Antwort kommt zurück (replayed=True), nichts passiert noch einmal.
 IdempotencyConflict. Für das Anlegen gibt es einen Index `<root>/keys/`, der vor der Aufgabe geschrieben wird.
 Der Run bei Hermes bekommt einen festen Schlüssel `nuorb-<task>-<attempt>` (Hermes hält ihn 24 h dauerhaft).
 
-Budget: Token, Laufzeit (Sekunden in planning/running), Schritte (Modellrunden), Werkzeugaufrufe, Wiederholungen,
+Budget: Token, Laufzeit (Sekunden in planning/running), Schritte (ohne Wirkung, siehe NOT_ENFORCED), Werkzeugaufrufe, Wiederholungen,
 Kosten (lokal 0; Schätzungen werden als solche markiert). Überschreitung → paused mit Grund `budget_<feld>`, der
 Adapter stoppt dann den Hermes-Run. Weiter geht es erst, wenn das Budget erhöht wurde. Harte Grenzen (Freigabe
 wartet zu lange, deadline_at) → timed_out.
@@ -74,6 +74,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Protocol
 
 import nuorb_fsops as fs
+import nuorb_task_loops as loops
 
 # ------------------------------------------------------------------ Zustände und Übergänge
 QUEUED, PLANNING, RUNNING, WAITING = "queued", "planning", "running", "waiting_for_approval"
@@ -109,7 +110,12 @@ BUDGET_FIELDS = ("max_tokens", "max_runtime_s", "max_steps", "max_tool_calls", "
                  "approval_timeout_s", "deadline_at")
 DEFAULT_BUDGET = {"max_tokens": 200_000, "max_runtime_s": 3600, "max_steps": 200, "max_tool_calls": 400,
                   "max_retries": 3, "max_cost": 0.0, "approval_timeout_s": 86_400, "deadline_at": None}
-APPROVAL_CHOICES = ("once", "deny")       # session/always nicht: Freigaben laufen über NuOrbs eigenes Rechtemodell
+# max_steps wirkt bei echten Läufen nicht: Hermes meldet unter /v1/runs keine Modellrunden (message.started gibt es nur
+# im Sitzungs-Chat). Runden begrenzt allein agent.max_turns, je Lauf und nicht je Aufgabe. Das Feld bleibt lesbar, einen
+# kleineren Wert als MIN_STEPS nimmt die API für neue Aufgaben nicht an (tasks_api.request_budget).
+NOT_ENFORCED = ("max_steps",)
+MIN_STEPS = 200
+APPROVAL_CHOICES = ("once", "deny")     # session/always nicht: Freigaben laufen über NuOrbs eigenes Rechtemodell
 
 MAX_LOG = 4 << 20             # Protokoll je Aufgabe
 SOFT_LOG = MAX_LOG - (64 << 10)
@@ -141,6 +147,14 @@ class TaskLocked(TaskError):
 
 class TaskNotFound(TaskError):
     code = "task_not_found"
+
+
+class SessionNotUsable(InvalidTransition):
+    """Ein Gerät darf diese Hermes-Sitzung nicht (mehr) benutzen. Der Text ist immer gleich und nennt keinen Grund."""
+    code = "session_not_usable"
+
+    def __init__(self) -> None:
+        super().__init__("Diese Sitzung lässt sich hier nicht weiterführen, bitte eine neue Aufgabe anlegen")
 
 
 class IdempotencyConflict(TaskError):
@@ -195,6 +209,10 @@ def _canon(obj: Any) -> bytes:
 
 def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
+
+
+def _is_device(source: str | None) -> bool:
+    return bool(source and source.startswith("device:"))
 
 
 def _fingerprint(cmd: str, args: dict) -> str:
@@ -266,6 +284,15 @@ EVENT_TYPES: tuple[str, ...] = ("task.created", "transition", "command", "budget
                "approval.pending", "approval.settled", "output", "note", "run.cursor", "diff", "blocked")
 ROUTES = ("voice", "coding")
 EVENT_TYPES = EVENT_TYPES + ("checkpoint", "archived", "input.pending", "input.settled", "steer", "fork.from", "fork.to")
+# Schleifen (M32-06). Neue Felder im Zustand entstehen nur durch neue Ereignisarten, nie in task.created oder bei alten
+# Ereignissen: sonst wiche die Faltung alter Protokolle von ihrem Abbild ab und alte Aufgaben wären gesperrt.
+EVENT_TYPES = EVENT_TYPES + ("loop.call", "loop.mark", "loop.reset", "run.usage", "continue.from", "continue.to",
+                             "command.result")
+LINK_TO = frozenset({"fork.to", "continue.to"})    # Verweise auf neue Aufgaben, other: true heißt anderer Besitzer
+LINKS = LINK_TO | {"fork.from", "continue.from"}
+FORK_NOTE = "Sitzung abgezweigt; Hermes beendet die Quelle als branched"
+OUTCOMES = ("accepted", "rejected", "unknown")   # Antwort von Hermes auf steer/answer, unknown = Ausgang unklar
+LOOP_REASON = "loop_detected"
 # Rotation: ab ROTATE_AT Bytes (ohne Checkpoint-Zeile) wandert das Protokoll komprimiert in events.<n>.jsonl.gz, das
 # neue Protokoll beginnt mit einem Checkpoint (Zustand + SHA-256 des Segments), die Hash-Kette läuft über die Dateien
 # weiter (prev der ersten Zeile = Hash der letzten Segmentzeile). Segmente werden nie gelöscht.
@@ -310,7 +337,8 @@ def _apply(task: dict | None, ev: dict, ts: float) -> dict:
         return task
     if task is None:
         raise Corrupt("Ereignis vor task.created")
-    task["updated_at"] = ts
+    if d.get("other") is not True or t not in LINK_TO:     # Verweis auf fremde Aufgabe: keine Spur in der Zeit
+        task["updated_at"] = ts
     if t == "transition":
         src, dst = d.get("from"), d.get("to")
         if src != task["state"]:
@@ -420,6 +448,44 @@ def _apply(task: dict | None, ev: dict, ts: float) -> dict:
         if isinstance(d.get("task"), str) and d["task"] not in forks and len(forks) < 50:
             forks.append(d["task"])
         task["forks"] = forks
+    elif t == "loop.call":   # beendeter Werkzeugaufruf, nur Hashes und Merkmale (nuorb_task_loops)
+        if not loops.valid_call(d):
+            raise Corrupt("loop.call ungültig")
+        lp = task.setdefault("loop", {"n": 0, "next": 0, "pauses": 0, "calls": [], "mark": None})
+        lp["n"] += 1
+        lp["calls"] = (lp["calls"] + [[d["c"], d["r"], d["f"], d["i"]]])[-loops.WINDOW:]
+    elif t == "loop.mark":   # Markierung setzen (level 1 Verdacht, 2 angehalten) oder zurücknehmen (kind None)
+        lp = task.get("loop")
+        if not isinstance(lp, dict) or d.get("kind") not in (None, *loops.KINDS):
+            raise Corrupt("loop.mark ungültig")
+        lp["next"] = _num(d.get("next"), "next", integer=True)
+        if d.get("kind") is None:
+            lp["mark"] = None
+        else:
+            level = 2 if d.get("level") == 2 else 1
+            lp["mark"] = {"kind": d["kind"], "level": level, "confirmed": d.get("confirmed") is True, "at": ts,
+                          "count": _num(d.get("count"), "count", integer=True),
+                          "limit": _num(d.get("limit"), "limit", integer=True)}
+            lp["pauses"] += level == 2
+    elif t == "loop.reset":   # der Mensch setzt fort: neu zählen
+        lp = task.get("loop")
+        if not isinstance(lp, dict):
+            raise Corrupt("loop.reset ohne Aufrufe")
+        lp["calls"], lp["mark"], lp["next"] = [], None, lp["n"]
+    elif t == "command.result":   # Ergebnis eines schon festgehaltenen Befehls, für Wiederholungen mit seinem Schlüssel
+        c = task["commands"].get(d.get("key"))
+        if c is None or "result" in c or d.get("outcome") not in OUTCOMES:
+            raise Corrupt("command.result ungültig oder doppelt")
+        c["result"] = {"outcome": d["outcome"], "msg": _text(d.get("msg"), 200)}
+    elif t == "run.usage":   # Hermes hat für einen beendeten Run Token gemeldet (Abschlussbericht: vollständig?)
+        task["usage_reported"] = int(task.get("usage_reported") or 0) + 1
+    elif t == "continue.from":   # Folgeaufgabe in derselben Hermes-Sitzung
+        task["continued_from"] = {"task": _text(d.get("task"), 40), "route": d["route"] if d.get("route") in ROUTES else None}
+    elif t == "continue.to":
+        nxt = list(task.get("continued_by") or [])
+        if isinstance(d.get("task"), str) and d["task"] not in nxt and len(nxt) < 50:
+            nxt.append(d["task"])
+        task["continued_by"] = nxt
     elif t == "blocked":   # Start nicht möglich (z. B. Coding-Gateway fehlt): Aufgabe bleibt queued, Grund sichtbar
         task["blocked"] = _text(d.get("reason"), 200) if d.get("reason") else None
     elif t == "output":
@@ -506,6 +572,12 @@ def open_actions(task: dict) -> list[str]:
     return [k for k, v in task["actions"].items() if v["status"] == "started"]
 
 
+def loop_info(task: dict) -> dict | None:
+    """Markierung einer vermuteten Schleife für Listen und Details (mit lesbarem Grund), sonst None."""
+    mark = (task.get("loop") or {}).get("mark")
+    return {**mark, "text": loops.describe(mark)} if mark else None
+
+
 def unknown_actions(task: dict) -> list[str]:
     return [k for k, v in task["actions"].items() if v["status"] == "unknown"]
 
@@ -540,7 +612,8 @@ class TaskStore:
         self._lock = threading.RLock()
         self._cache: dict[str, tuple[tuple, _Loaded]] = {}
         self._locked: dict[str, str] = {}
-        parent = self.root.parent
+        self.revision = 0      # steigt mit jeder Änderung durch diesen Prozess (nur ein Hinweis für wartende Abrufe)
+        parent =self.root.parent
         pfd = fs.open_dir(str(parent), trusted=None)
         try:
             os.close(fs.mkdir_at(pfd, self.root.name, 0o700))
@@ -768,7 +841,7 @@ class TaskStore:
             raise LogFull("Ereignis zu groß")
         safe = all(ev["type"] != "transition" or ev["data"].get("to") in SAFE_TARGETS for ev in events) and \
             all(ev["type"] in ("transition", "command", "run.ended", "note", "action.unknown", "approval.settled",
-                               "archived", "input.settled") for ev in events)
+                               "archived", "input.settled", "command.result") for ev in events)
         if size + len(line) + 1 > MAX_LOG or (size + len(line) + 1 > SOFT_LOG and not safe):
             raise LogFull("Ereignisprotokoll voll")
         tfd = self._task_fd(rfd, tid, create=create)
@@ -792,6 +865,7 @@ class TaskStore:
             if new.size - new.base > ROTATE_AT and len(task.get("segments") or []) < MAX_SEGMENTS:
                 task = self._rotate(tfd, tid, new)
         finally:
+            self.revision += 1
             os.close(tfd)
         return task
 
@@ -821,10 +895,60 @@ class TaskStore:
                                                     first=seq + 1))
         return task
 
+    @staticmethod
+    def _read_segment(tfd: int, tid: str, first: dict) -> builtins.list[dict]:
+        """Datensätze des Segments vor der Checkpoint-Zeile first: Prüfsumme, Kette in sich und über die Dateigrenze."""
+        import gzip
+        cp = first["events"][0]["data"]
+        raw = fs.read_at(tfd, cp["segment"], 64 << 20)
+        if raw is None:
+            raise Corrupt(f"Segment {cp['segment']} fehlt")
+        try:
+            seg = gzip.decompress(raw)
+        except (OSError, EOFError) as exc:
+            raise Corrupt(f"Segment {cp['segment']} nicht lesbar: {exc}") from None
+        if len(seg) > MAX_LOG or _sha(seg) != cp.get("sha256"):
+            raise Corrupt(f"Segment {cp['segment']}: Prüfsumme falsch")
+        srec, sseq, shead, _ = parse_chain(seg, tid)
+        if not srec or sseq != cp.get("last_seq") or srec[0]["seq"] != cp.get("first_seq") \
+                or shead != first["prev"] or sseq + 1 != first["seq"]:
+            raise Corrupt(f"Segment {cp['segment']}: Kette passt nicht")
+        return srec
+
+    def _records_after(self, tfd: int, tid: str, loaded: _Loaded, since: int,
+                       max_segments: int = MAX_SEGMENTS) -> tuple[builtins.list[dict], str]:
+        """(Datensätze mit seq > since, Kopf-Hash bei since), auch über rotierte Segmente hinweg. Geht rückwärts vom
+        geprüften Kopf und liest nur so weit wie nötig. LookupError, wenn since nicht erreichbar ist."""
+        if since == loaded.seq:
+            return [], loaded.head
+        if not 0 <= since < loaded.seq:
+            raise LookupError("seq außerhalb des Protokolls")
+        out: builtins.list[dict] = []
+        head = loaded.head
+        data = fs.read_at(tfd, "events.jsonl", MAX_LOG) or b""
+        for line in reversed(data.split(b"\n")[:-1]):
+            if _sha(line) != head:
+                raise Corrupt("Kette passt nicht zum Kopf")
+            rec = json.loads(line)
+            out.append(rec)
+            head = rec["prev"]
+            if rec["seq"] == since + 1:
+                break
+        out.reverse()
+        while out and out[0]["seq"] > since + 1:
+            if max_segments <= 0:
+                raise LookupError("zu weit zurück")
+            max_segments -= 1
+            seg = [r for r in self._read_segment(tfd, tid, out[0]) if r["seq"] > since]
+            head = seg[0]["prev"]
+            out = seg + out
+        if not out:
+            raise Corrupt("Protokoll leer")
+        return out, head
+
     def verify_chain(self, tid: str) -> dict:
         """Ganze Kette prüfen: jedes Segment entpacken, SHA-256 gegen den Checkpoint, Kette in sich und über die
         Dateigrenze, Faltung des Segments = Zustand im Checkpoint. Wirft Corrupt bei einem Bruch."""
-        import gzip
         with self._mutex() as rfd:
             loaded = self._load_or_lock(rfd, tid)
             tfd = self._task_fd(rfd, tid)
@@ -834,19 +958,7 @@ class TaskStore:
                 checked, total = 0, len(records)
                 while records and records[0]["seq"] > 1:
                     cp = records[0]["events"][0]["data"]
-                    raw = fs.read_at(tfd, cp["segment"], 64 << 20)
-                    if raw is None:
-                        raise Corrupt(f"Segment {cp['segment']} fehlt")
-                    try:
-                        seg = gzip.decompress(raw)
-                    except (OSError, EOFError) as exc:
-                        raise Corrupt(f"Segment {cp['segment']} nicht lesbar: {exc}") from None
-                    if len(seg) > MAX_LOG or _sha(seg) != cp.get("sha256"):
-                        raise Corrupt(f"Segment {cp['segment']}: Prüfsumme falsch")
-                    srec, sseq, shead, _ = parse_chain(seg, tid)
-                    if not srec or sseq != cp.get("last_seq") or srec[0]["seq"] != cp.get("first_seq") \
-                            or shead != records[0]["prev"] or sseq + 1 != records[0]["seq"]:
-                        raise Corrupt(f"Segment {cp['segment']}: Kette passt nicht")
+                    srec = self._read_segment(tfd, tid, records[0])
                     if json.loads(_canon(fold(srec))) != json.loads(_canon(cp["state"])):
                         raise Corrupt(f"Segment {cp['segment']}: Zustand passt nicht zum Checkpoint")
                     checked += 1
@@ -894,9 +1006,21 @@ class TaskStore:
                                                            **(extra or {})}})
             return Result(copy.deepcopy(self._commit_guarded(rfd, tid, loaded, events)))
 
+    def replay(self, tid: str, cmd: str, args: dict, key: str | None) -> dict | None:
+        """Aufgabe, wenn dieser Befehl mit diesem Schlüssel schon festgehalten ist, sonst None. Anderer Inhalt:
+        IdempotencyConflict. Vor jeder Zustandsprüfung, sonst scheitert eine Wiederholung am späteren Zustand."""
+        with self._mutex() as rfd:
+            t = self._load_or_lock(rfd, tid).task
+            return copy.deepcopy(t) if self._replay(t, _check_key(key), cmd, _fingerprint(cmd, {"task": tid, **args})) \
+                else None
+
     # ---------------- öffentliche Befehle
     def create(self, title: str, prompt: str, *, budget: dict | None = None, kind: str = "coding",
-               session_id: str | None = None, key: str | None = None, project: str | None = None) -> Result:
+               session_id: str | None = None, key: str | None = None, project: str | None = None,
+               also: builtins.list[dict] | None = None, guard: Iterable[str] = ()) -> Result:
+        """Aufgabe anlegen. also: weitere Ereignisse in derselben ersten Zeile (Verweis auf die Quelle). Mit eigener
+        session_id muss ein Gerät diese Sitzung und alle in guard benutzen dürfen (_guard_sessions, unter der Sperre).
+        Eine Wiederholung mit gleichem Schlüssel gibt einem Gerät nur die eigene Aufgabe zurück."""
         key = _check_key(key)
         if project is not None and (not isinstance(project, str) or not PROJECT_ID.fullmatch(project)):
             raise TaskError("ungültige Projekt-ID")
@@ -904,6 +1028,7 @@ class TaskStore:
         args = {"title": _text(title), "prompt": _text(prompt, MAX_PROMPT), "budget": budget, "kind": kind,
                 "session_id": session_id, "project": project}
         fp = _fingerprint("create", args)
+        me = self._source()
         with self._mutex() as rfd:
             tid: str | None = None
             if key is not None:
@@ -918,14 +1043,21 @@ class TaskStore:
                             raise IdempotencyConflict(f"Schlüssel {key!r} wurde für eine andere Aufgabe benutzt")
                         tid = rec["task"]
                         try:
-                            return Result(copy.deepcopy(self._load_or_lock(rfd, tid).task), replayed=True)
+                            if not _is_device(me) or self._owned(rfd, tid, me):
+                                return Result(copy.deepcopy(self._load_or_lock(rfd, tid).task), replayed=True)
+                            # fremd oder gesperrt: für ein Gerät dieselbe Meldung wie bei anderem Inhalt
+                            raise IdempotencyConflict(f"Schlüssel {key!r} wurde für eine andere Aufgabe benutzt")
                         except TaskNotFound:
                             pass   # Absturz nach dem Index, vor der Aufgabe: mit derselben ID anlegen
                     else:
+                        if session_id is not None:   # vor dem Index: eine Ablehnung hinterlässt nichts
+                            self._guard_sessions(rfd, [session_id, *guard], me)
                         tid = "t_" + secrets.token_hex(8)
                         fs.write_at(kfd, kname, _canon({"task": tid, "fp": fp}), 0o600)
                 finally:
                     os.close(kfd)
+            if session_id is not None:
+                self._guard_sessions(rfd, [session_id, *guard], me)
             tid = tid or "t_" + secrets.token_hex(8)
             with contextlib.suppress(FileNotFoundError):
                 os.stat(tid, dir_fd=rfd, follow_symlinks=False)
@@ -941,8 +1073,224 @@ class TaskStore:
                                                    "budget": budget, "kind": kind, "session_id": sid,
                                                    "project": project,
                                                    "create_key": key, "created_by": self._source()}}
-            task = self._commit(rfd, tid, None, [ev], create=True)
+            task = self._commit(rfd, tid, None, [ev, *(also or [])], create=True)
             return Result(copy.deepcopy(task))
+
+    def _same_session(self, rfd: int, session_id: str) -> builtins.list[dict]:
+        """Alle lesbaren Aufgaben dieser Hermes-Sitzung (Aufrufer hält die Sperre)."""
+        out = []
+        for name in sorted(os.listdir(rfd)):
+            if TASK_ID.fullmatch(name):
+                with contextlib.suppress(TaskLocked, TaskNotFound):
+                    t = self._load_or_lock(rfd, name).task
+                    if t["session_id"] == session_id:
+                        out.append(t)
+        return out
+
+    def _owned(self, rfd: int, tid: str, owner: str | None) -> bool:
+        """Lesbar und von owner angelegt? TaskNotFound, wenn es die Aufgabe nicht gibt (Aufrufer hält die Sperre)."""
+        try:
+            return self._load_or_lock(rfd, tid).task.get("created_by") == owner
+        except TaskLocked:
+            return False
+
+    def _stored_session(self, pfd: int, name: str) -> str | None:
+        """Sitzung einer gesperrten oder beiseitegelegten Aufgabe, nur um sie auszuschließen. Gilt nur, wenn Ordner und
+        beide Dateien ordentlich sind und Protokollanfang und Abbild dieselbe Aufgabe und Sitzung nennen. Sonst None."""
+        try:
+            tfd = os.open(name, fs.O_DIR, dir_fd=pfd)
+            try:
+                self._check_dir(tfd, name)
+                for n in ("events.jsonl", "state.json"):
+                    self._check_file(os.stat(n, dir_fd=tfd, follow_symlinks=False), n)
+                raw, snap = fs.read_at(tfd, "events.jsonl", MAX_LOG), fs.read_at(tfd, "state.json", MAX_STATE)
+            finally:
+                os.close(tfd)
+            first = json.loads((raw or b"").split(b"\n", 1)[0])["events"][0]
+            one = first["data"] if first["type"] == "task.created" else first["data"]["state"]
+            two = json.loads(snap or b"")["task"]
+            sid = one["session_id"]
+            same = one["id"] == two["id"] == name[:18] and sid == two["session_id"]
+            return sid if same and isinstance(sid, str) and sid else None
+        except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError):
+            return None
+
+    def _guard_sessions(self, rfd: int, sessions: Iterable[str], owner: str | None, *, strict: bool = True) -> None:
+        """Ein Gerät benutzt eine Hermes-Sitzung nur, wenn ALLE ihre Aufgaben ihm gehören, auch beendete und
+        archivierte, ebenso die der Sitzungen, von denen sie abgezweigt wurde. Hermes lädt den ganzen Verlauf. Gesperrte
+        und beiseitegelegte (Quarantäne) zählen mit: passt ihre Sitzung oder ist sie nicht feststellbar, wird abgelehnt.
+        strict=False: nicht feststellbare stören nicht (nur check_session). Der Aufrufer hält die Sperre.
+        Verglichen wird die Sitzung, die NuOrb an Hermes schickt. Von ihr folgt Hermes nur Verdichtungen, nie
+        Abzweigungen (resolve_resume_session_id), der Vergleich deckt also auch rotierte Sitzungen ab."""
+        if not _is_device(owner):
+            return
+        tasks: builtins.list[dict] = []
+        stored: builtins.list[str | None] = []
+        for name in os.listdir(rfd):
+            if TASK_ID.fullmatch(name):
+                try:
+                    tasks.append(self._load_or_lock(rfd, name).task)
+                except TaskLocked:
+                    stored.append(self._stored_session(rfd, name))
+                except TaskNotFound:
+                    continue
+        with contextlib.suppress(FileNotFoundError):
+            qfd = os.open("quarantine", fs.O_DIR, dir_fd=rfd)
+            try:
+                self._check_dir(qfd, "quarantine")
+                # daneben liegen dort nur Einträge der Schlüssel (<name>.<hash>.json)
+                stored += [self._stored_session(qfd, n) for n in os.listdir(qfd) if not n.endswith(".json")]
+            finally:
+                os.close(qfd)
+        todo, seen = [s for s in sessions if s], set()
+        while todo:
+            sid = todo.pop()
+            if sid in seen:
+                continue
+            seen.add(sid)
+            for t in tasks:
+                if t["session_id"] == sid:
+                    if t.get("created_by") != owner:
+                        raise SessionNotUsable
+                    parent = (t.get("forked_from") or {}).get("session")
+                    if parent:
+                        todo.append(parent)
+        if any(s in seen or (s is None and strict) for s in stored):
+            raise SessionNotUsable
+
+    def check_session(self, task: dict) -> None:
+        """SessionNotUsable, wenn die Aufgabe einem Gerät gehört und in ihrer Sitzung fremder Verlauf stehen kann. Gilt
+        für jeden Befehlsgeber, denn das Ergebnis sieht das Gerät. Weiterführen geht nur aus Endzuständen: In der
+        Sitzung einer offenen Aufgabe ohne Vorgänger kann keine fremde liegen, nicht feststellbare stören dort nicht."""
+        with self._mutex() as rfd:
+            self._guard_sessions(rfd, [task["session_id"]], task.get("created_by"),
+                                 strict=bool(task.get("continued_from")))
+
+    def own_links(self, task: dict, owner: str | None) -> dict:
+        """Aufgabe, wie owner sie sehen darf: Für ein Gerät fehlen Verweise auf Aufgaben, die ihm nicht gehören oder
+        nicht lesbar sind, so als gäbe es sie nicht. Das Original bleibt unverändert."""
+        if not _is_device(owner):
+            return task
+        with self._mutex() as rfd:
+            def own(tid: Any) -> bool:
+                with contextlib.suppress(TaskNotFound):
+                    return isinstance(tid, str) and self._owned(rfd, tid, owner)
+                return False
+            out = {**task, "forks": [x for x in task.get("forks") or [] if own(x)]}
+            if "continued_by" in out:
+                out["continued_by"] = [x for x in out["continued_by"] if own(x)]
+                if not out["continued_by"]:
+                    del out["continued_by"]
+            if not own((task.get("forked_from") or {}).get("task")):
+                out["forked_from"] = None
+            if "continued_from" in out and not own(out["continued_from"].get("task")):
+                del out["continued_from"]
+            return out
+
+    def session_private(self, session_id: str, owner: str | None) -> bool:
+        """Stammt alles, was Hermes zu dieser Sitzung meldet, sicher von owner? Nein, wenn ein anderer sie benutzt
+        oder von ihr abgezweigt hat (Ende, Grund und letzte Nutzung verraten auch das). Für den Admin immer ja."""
+        if not _is_device(owner):
+            return True
+        with self._mutex() as rfd:
+            try:
+                self._guard_sessions(rfd, [session_id], owner)
+            except SessionNotUsable:
+                return False
+            for name in os.listdir(rfd):
+                if TASK_ID.fullmatch(name):
+                    with contextlib.suppress(TaskLocked, TaskNotFound):
+                        t = self._load_or_lock(rfd, name).task
+                        if t["session_id"] == session_id and \
+                                len(self.own_links(t, owner)["forks"]) != len(t.get("forks") or []):
+                            return False
+                        if (t.get("forked_from") or {}).get("session") == session_id and t.get("created_by") != owner:
+                            return False
+        return True
+
+    def own_by_key(self, key: str) -> dict | None:
+        """Schon angelegte, lesbare Aufgabe zu diesem Schlüssel (für ein Gerät nur die eigene). Den Inhalt prüft create."""
+        with self._mutex() as rfd:
+            kfd = fs.open_dir("keys", dir_fd=rfd)
+            try:
+                raw = fs.read_at(kfd, _sha(key.encode())[:40] + ".json", 4096)
+            finally:
+                os.close(kfd)
+            with contextlib.suppress(TaskNotFound, TaskLocked):
+                t = self._load_or_lock(rfd, json.loads(raw)["task"]).task if raw else None
+                if t and (not _is_device(self._source()) or t.get("created_by") == self._source()):
+                    return copy.deepcopy(t)
+        return None
+
+    def session_busy(self, tid: str) -> str | None:
+        """Andere offene Aufgabe in derselben Hermes-Sitzung (ID) oder None."""
+        with self._mutex() as rfd:
+            t = self._load_or_lock(rfd, tid).task
+            return next((o["id"] for o in self._same_session(rfd, t["session_id"])
+                         if o["id"] != tid and (o["state"] not in TERMINAL or o["run_active"])), None)
+
+    def continue_task(self, tid: str, *, title: str, prompt: str, key: str, budget: dict | None = None,
+                      acknowledge_unknown: bool = False) -> Result:
+        """Beendete Aufgabe in DERSELBEN Hermes-Sitzung weiterführen (M10-13). Endzustände bleiben endgültig: es
+        entsteht eine Folgeaufgabe mit derselben session_id, Hermes lädt deren Verlauf beim Start. Anders als beim
+        Abzweigen endet die Quelle bei Hermes nicht. Nur wenn die Sitzung einen Lauf hatte, keine andere offene Aufgabe
+        sie benutzt und sie nicht abgezweigt wurde (Hermes hat sie dann als „branched“ beendet). Unklares Ergebnis
+        früherer Aktionen braucht acknowledge_unknown, wie beim Fortsetzen."""
+        if _check_key(key) is None:
+            raise TaskError("Weiterführen braucht einen Schlüssel")
+        with self._mutex() as rfd:
+            src = self._load_or_lock(rfd, tid).task
+            same = self._same_session(rfd, src["session_id"])
+            me = self._source()
+            mine = [t for t in same if not _is_device(me) or t.get("created_by") == me]
+            if not any(t["create_key"] == key for t in mine):      # sonst Wiederholung: create() prüft den Inhalt
+                # zuerst, die Meldungen darunter verrieten sonst fremde Aufgaben
+                self._guard_sessions(rfd, [src["session_id"]], me)
+                if _is_device(me):
+                    for f in {f for t in same for f in t.get("forks") or []}:
+                        with contextlib.suppress(TaskNotFound):
+                            if not self._owned(rfd, f, me):
+                                raise SessionNotUsable
+                if src["state"] not in TERMINAL:
+                    raise InvalidTransition("nur beendete Aufgaben weiterführen, sonst fortsetzen oder anweisen")
+                if not src["attempt"]:
+                    raise InvalidTransition("die Aufgabe lief nie, es gibt keine Sitzung zum Weiterführen")
+                if any(t["id"] != tid and (t["state"] not in TERMINAL or t["run_active"]) for t in same) \
+                        or any(x in self._locked for x in src.get("continued_by") or []):
+                    raise InvalidTransition("in dieser Sitzung gibt es schon eine offene oder gesperrte Aufgabe")
+                if any(t.get("forks") for t in same):
+                    raise InvalidTransition("die Sitzung wurde abgezweigt, bitte in der Abzweigung weiterarbeiten")
+                unklar = unknown_actions(src) + open_actions(src)
+                if (src["run_active"] or unklar) and not acknowledge_unknown:
+                    raise NeedsDecision("Ergebnis früherer Aktionen unbekannt: " + (", ".join(unklar[:10]) or "Run"))
+            res = self.create(title, prompt, budget=budget if budget is not None else src["budget"],
+                              kind=src["kind"], session_id=src["session_id"], key=key, project=src["project"],
+                              also=[{"type": "continue.from", "data": {"task": tid, "route": src["run_route"]}}])
+            if res.task["id"] not in (src.get("continued_by") or []):
+                with contextlib.suppress(LogFull):     # nur der Rückverweis; die Folgeaufgabe nennt ihre Quelle selbst
+                    self.record(tid, [_link("continue.to", src, res.task)], check_budget=False)
+            return res
+
+    def ended_at(self, tid: str) -> float | None:
+        """Zeit des letzten Zustandswechsels einer beendeten Aufgabe (updated_at zählt auch Archivieren), None wenn sie
+        noch offen ist oder der Wechsel mehr als zwei Segmente zurückliegt."""
+        with self._mutex() as rfd:
+            loaded = self._load_or_lock(rfd, tid)
+            if loaded.task["state"] not in TERMINAL:
+                return None
+            tfd = self._task_fd(rfd, tid)
+            try:
+                records = self._records_after(tfd, tid, loaded, loaded.first - 1)[0]
+                for _ in range(3):
+                    for rec in reversed(records):
+                        if any(ev["type"] == "transition" for ev in rec["events"]):
+                            return float(rec["ts"])
+                    if records[0]["seq"] == 1:
+                        break
+                    records = self._read_segment(tfd, tid, records[0])
+            finally:
+                os.close(tfd)
+        return None
 
     def get(self, tid: str) -> dict:
         with self._mutex() as rfd:
@@ -955,7 +1303,7 @@ class TaskStore:
                 ("id", "title", "state", "reason", "created_at", "updated_at", "usage", "budget", "attempt",
                  "run_active", "project", "blocked", "run_route", "archived_at", "created_by")} | {
             "label": LABELS_DE.get(str(t.get("state")), ""), "locked": None, "waiting": bool(t.get("pending_approval")),
-            "archived": bool(t.get("archived")), "input": bool(t.get("pending_input")),
+            "archived": bool(t.get("archived")), "input": bool(t.get("pending_input")), "loop": loop_info(t),
             "forked_from": (t.get("forked_from") or {}).get("task"), "verified": verified}
 
     def list(self) -> builtins.list[dict]:
@@ -1055,6 +1403,7 @@ class TaskStore:
                 raise InvalidTransition("Aufgabe ist archiviert, erst zurückholen")
             if t["reason"] == "event_log_full":
                 raise LogFull("Ereignisprotokoll voll, Aufgabe kann nicht fortgesetzt werden")
+            self.check_session(t)
             reached = _budget_reached(t)
             if reached:
                 raise BudgetExceeded(f"Budget ausgeschöpft ({reached}), erst erhöhen")
@@ -1070,6 +1419,8 @@ class TaskStore:
                                         + ", ".join((unknown_actions(t) + offen)[:10]))
                 evs += [{"type": "action.unknown", "data": {"id": a}} for a in offen]
                 evs.append({"type": "actions.acknowledged", "data": {}})
+            if (t.get("loop") or {}).get("mark"):   # sonst hielte schon der nächste gleiche Aufruf wieder an
+                evs.append({"type": "loop.reset", "data": {}})
             return evs + [_tr(t["state"], QUEUED, "resumed")]
         return self._run_command(tid, "resume", {"ack": bool(acknowledge_unknown)}, key, build)
 
@@ -1087,7 +1438,7 @@ class TaskStore:
     def link_fork(self, source: str, new: str, seq: int | None, session: str) -> None:
         """Abzweigung in beiden Aufgaben festhalten (neue: forked_from, Quelle: forks)."""
         self.record(new, [{"type": "fork.from", "data": {"task": source, "seq": seq, "session": session}}], check_budget=False)
-        self.record(source, [{"type": "fork.to", "data": {"task": new}}], check_budget=False)
+        self.record(source, [_link("fork.to", self.get(source), self.get(new))], check_budget=False)
 
     def set_budget(self, tid: str, budget: dict, *, key: str | None = None) -> Result:
         norm = {k: v for k, v in normalize_budget(budget, {}).items() if k in budget}
@@ -1107,6 +1458,7 @@ class TaskStore:
         def build(t):
             if t["state"] != QUEUED:
                 raise InvalidTransition(f"Start nur aus queued, Zustand ist {t['state']}")
+            self.check_session(t)      # letzte Prüfung vor jedem Lauf, unter der Sperre
             reached = _budget_reached(t) if t["attempt"] else None
             if reached:
                 raise BudgetExceeded(f"Budget ausgeschöpft ({reached})")
@@ -1131,6 +1483,26 @@ class TaskStore:
                     task = self._commit_guarded(rfd, tid, loaded, [hit[1]])
                     reason = hit[0]
             return copy.deepcopy(task), reason
+
+    def record_loop(self, tid: str, n: int, hit: dict | None, *, confirmed: bool) -> tuple[dict, str | None]:
+        """Ergebnis der Schleifenprüfung nach dem Aufruf Nummer n festhalten. hit None: kein Verdacht (mehr). Angehalten
+        wird nur bestätigt, mit level 2 und nur aus planning/running. (Aufgabe, Grund oder None wie record). Hat sich
+        seit der Prüfung etwas geändert (neuer Aufruf, anderer Zustand), passiert nichts."""
+        with self._mutex() as rfd:
+            loaded = self._load_or_lock(rfd, tid)
+            t = loaded.task
+            lp = t.get("loop")
+            if not lp or lp["n"] != n or t["state"] not in ACTIVE:
+                return copy.deepcopy(t), None
+            stop = bool(hit and hit["level"] == 2 and confirmed and t["state"] in CLOCKED)
+            data: dict[str, Any] = {"kind": None, "next": n + loops.RECHECK}
+            if hit:
+                data.update(kind=hit["kind"], count=hit["count"], limit=hit["limit"], confirmed=confirmed,
+                            level=2 if stop else 1)
+            evs = [{"type": "loop.mark", "data": data}]
+            if stop:
+                evs.append(_tr(t["state"], PAUSED, LOOP_REASON))
+            return copy.deepcopy(self._commit_guarded(rfd, tid, loaded, evs)), LOOP_REASON if stop else None
 
     def record_diff(self, tid: str, text: str, source: str = "workspace") -> dict:
         """Diff der Aufgabe festhalten (für den Code-Bereich, nur lesend angezeigt). Gekürzt auf MAX_DIFF."""
@@ -1220,6 +1592,7 @@ class TaskStore:
                 os.close(qfd)
             self._locked.pop(tid, None)
             self._cache.pop(tid, None)
+            self.revision += 1
             return name
 
     # ---------------- Absturz
@@ -1306,6 +1679,15 @@ def _line_bytes(rec: dict) -> bytes:
     return json.dumps(rec, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+def _foreign(src: dict, new: dict) -> bool:
+    """Gehört die Quelle einem Gerät und die neue Aufgabe jemand anderem?"""
+    return _is_device(src.get("created_by")) and src.get("created_by") != new.get("created_by")
+
+
+def _link(kind: str, src: dict, new: dict) -> dict:
+    return {"type": kind, "data": {"task": new["id"], **({"other": True} if _foreign(src, new) else {})}}
+
+
 def _tr(src: str, dst: str, reason: str, error: str | None = None) -> dict:
     d = {"from": src, "to": dst, "reason": reason}
     if error:
@@ -1339,7 +1721,8 @@ class RunsTransport(Protocol):
     def stop(self, run_id: str) -> dict: ...
     def approval(self, run_id: str, body: dict) -> dict: ...
     def get_run(self, run_id: str) -> dict: ...
-    # optional (Steer, Rückfrage, Abzweigen, Sitzungen): steer, clarify, fork_session, get_session, session_messages
+    # optional (Steer, Rückfrage, Abzweigen, Sitzungen, Schleifenprüfung): steer, clarify, fork_session, get_session,
+    # session_messages, recent_messages
 
 
 def parse_sse(lines: Iterable[bytes]) -> Iterator[dict]:
@@ -1377,7 +1760,11 @@ class HttpTransport:
     gelesen und auf GENAU diesem Socket gesendet wird. Nur sie schließt das Fenster zwischen Prüfung und Verbindung.
     Gibt eine der beiden einen Grund zurück (fremde uid, nichts lauscht, nicht prüfbar) oder scheitert sie, geht der
     Schlüssel nicht raus (TransportError, definite=False wie bei einem Netzfehler: nichts wurde gesendet, die Aufgabe
-    bleibt fortsetzbar)."""
+    bleibt fortsetzbar).
+
+    Review 3b X8: Auch Fehler nach dem Antwortkopf (Abbruch, Frist, kein JSON-Objekt) sind TransportError mit
+    definite=False. Ein Schlüssel mit Zeilenumbruch oder anderen unerlaubten Zeichen wird nie gesendet und steht nie
+    in einer Meldung (http.client nennt ihn sonst im ValueError)."""
 
     def __init__(self, base: str = "http://127.0.0.1:8642", key: str | Callable[[], str] = "", timeout: float = 30.0,
                  listener_check: Callable[[int], str | None] | None = None,
@@ -1403,7 +1790,7 @@ class HttpTransport:
             raise TransportError(f"Schlüssel nicht gesendet: {why}")
 
     def _req(self, method: str, path: str, body: dict | None = None, headers: dict | None = None,
-             stream: bool = False):
+             stream: bool = False, max_bytes: int = 1 << 20):
         import http.client
         self._refuse(self.listener_check, self.port)
         conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
@@ -1413,6 +1800,8 @@ class HttpTransport:
             self._refuse(self.peer_check, conn.sock)
             conn.sock.settimeout(None if stream else self.timeout)
             key = self.key() if callable(self.key) else self.key
+            if not re.fullmatch(r"[\x21-\x7e]*", key):
+                raise TransportError("Schlüssel nicht gesendet: er enthält unerlaubte Zeichen (Zeilenumbruch, Leerzeichen?)")
             h = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "Connection": "close",
                  **(headers or {})}
             conn.request(method, path, body=None if body is None else json.dumps(body).encode(), headers=h)
@@ -1423,6 +1812,9 @@ class HttpTransport:
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
             raise TransportError(f"Netzfehler: {exc}") from None
+        except ValueError:   # Kopfzeile oder Body ungültig: der Text der Ausnahme nennt den Wert
+            conn.close()
+            raise TransportError("Anfrage ungültig, nicht vollständig gesendet") from None
         except BaseException:
             conn.close()
             raise
@@ -1433,8 +1825,14 @@ class HttpTransport:
             conn.sock = None
         if stream:
             return resp
-        with resp:
-            return json.loads(resp.read(1 << 20) or b"{}")
+        try:
+            with resp:
+                data = json.loads(resp.read(max_bytes) or b"{}")   # abgeschnitten = kein JSON = nicht lesbar
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
+            raise TransportError(f"Antwort nicht lesbar ({exc.__class__.__name__})") from None
+        if not isinstance(data, dict):
+            raise TransportError("Antwort nicht lesbar (kein Objekt)")
+        return data
 
     def start_run(self, body: dict, idempotency_key: str) -> dict:
         return self._req("POST", "/v1/runs", body, {"Idempotency-Key": idempotency_key})
@@ -1445,7 +1843,16 @@ class HttpTransport:
             h["Last-Event-ID"] = str(int(last_seq))
         resp = self._req("GET", f"/v1/runs/{run_id}/events", headers=h, stream=True)
         with resp:
-            yield from parse_sse(resp)
+            yield from parse_sse(self._lines(resp))
+
+    @staticmethod
+    def _lines(resp) -> Iterator[bytes]:
+        """Zeilen des Ereignisstroms. Nur Fehler beim Lesen werden umgewandelt, nicht die des Verbrauchers."""
+        import http.client
+        try:
+            yield from resp
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise TransportError(f"Ereignisstrom abgebrochen ({exc.__class__.__name__})") from None
 
     def stop(self, run_id: str) -> dict:
         return self._req("POST", f"/v1/runs/{run_id}/stop", {})
@@ -1477,6 +1884,13 @@ class HttpTransport:
         d = self._req("GET", f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/messages?order=latest&limit=500")
         return d.get("data") if isinstance(d.get("data"), list) else []
 
+    def recent_messages(self, session_id: str, limit: int) -> list[dict]:
+        """Wie session_messages, aber nur die letzten limit (höchstens 500) und bis 8 MiB (Schleifenprüfung)."""
+        import urllib.parse
+        d = self._req("GET", f"/api/sessions/{urllib.parse.quote(session_id, safe='')}/messages"
+                             f"?order=latest&limit={max(1, min(500, int(limit)))}", max_bytes=8 << 20)
+        return d.get("data") if isinstance(d.get("data"), list) else []
+
 
 class HermesRunsAdapter:
     """Bildet eine Aufgabe auf Hermes-Runs ab. Hermes kennt keine Pause: Pausieren stoppt den Run, Fortsetzen startet
@@ -1492,8 +1906,10 @@ class HermesRunsAdapter:
     SHELL_NOTE = "terminal: Änderungen durch Shell-Befehle sind nicht enthalten"
 
     def __init__(self, store: TaskStore, transport: RunsTransport, *, local_provider: bool = True,
-                 cost_per_1k_tokens: float = 0.0, transports: dict[str, RunsTransport] | None = None):
+                 cost_per_1k_tokens: float = 0.0, transports: dict[str, RunsTransport] | None = None,
+                 loop_limits: dict | None = None):
         self.store, self.transport = store, transport
+        self.loop_limits = loops.normalize_limits(loop_limits)
         # Weg je Aufgabe (run_route): voice = Sprach-Gateway (transport), coding = Coding-Gateway (Sandbox)
         self.transports: dict[str, RunsTransport] = {"voice": transport, **(transports or {})}
         self.local_provider, self.cost_per_1k = local_provider, cost_per_1k_tokens
@@ -1658,8 +2074,12 @@ class HermesRunsAdapter:
                 failed = name == "tool.failed" or bool(ev.get("error"))
                 out.append({"type": "action.finished", "data": {"id": aid, "tool": ev.get("tool"),
                                                                 "error": failed, "preview": ev.get("preview")}})
+                a = task["actions"][aid]
+                out.append({"type": "loop.call", "data": loops.event_call(
+                    task["id"], ev.get("tool_call_id"), ev.get("tool") or a["tool"], a.get("preview"),
+                    ev.get("preview"), failed, unique=aid)})
                 if not failed:
-                    out += self._diff_events(task, aid, ev.get("tool") or task["actions"][aid]["tool"], ev.get("preview"))
+                    out += self._diff_events(task, aid, ev.get("tool") or a["tool"], ev.get("preview"))
             else:
                 out.append({"type": "note", "data": {"text": f"{name} ohne bekannten Start: {ev.get('tool')}"}})
         elif name == "approval.request":
@@ -1680,8 +2100,11 @@ class HermesRunsAdapter:
             if st == WAITING:
                 out.append(_tr(WAITING, RUNNING, "approval_settled"))
         elif name in self.TERMINAL_EVENTS:
-            out += self._usage(ev.get("usage"))
-            target = self.TERMINAL_EVENTS[name]
+            usage = self._usage(ev.get("usage"))
+            out += usage
+            if usage and usage[0]["data"]["tokens_in"] + usage[0]["data"]["tokens_out"]:
+                out.append({"type": "run.usage", "data": {}})   # bei run.cancelled meldet Hermes keinen Verbrauch
+            target =self.TERMINAL_EVENTS[name]
             out += [{"type": "action.unknown", "data": {"id": a}} for a in open_actions(task)]
             out.append({"type": "run.ended", "data": {"status": name.split(".", 1)[1], "error": ev.get("error")}})
             if ev.get("pending_steer"):   # Hermes: Zusatzanweisung kam nicht mehr an
@@ -1774,7 +2197,9 @@ class HermesRunsAdapter:
         try:
             fetch = getattr(self._t(task), "session_messages", None)
             msgs = fetch(task["session_id"]) if fetch else None
-        except TransportError:
+            # nach dem Lesen: Kennungen der Aufrufe sind nicht sitzungsweit eindeutig, ein fremdes Ergebnis passte sonst
+            self.store.check_session(task)
+        except (TransportError, SessionNotUsable):
             msgs = None
         for m in msgs or []:
             if isinstance(m, dict) and m.get("role") == "tool" and isinstance(m.get("tool_call_id"), str):
@@ -1807,11 +2232,39 @@ class HermesRunsAdapter:
     def handle_event(self, tid: str, ev: dict) -> tuple[dict, str | None]:
         task = self.store.get(tid)
         task, stop = self.store.record(tid, self.map_event(task, ev))
+        if not stop and ev.get("event") in ("tool.completed", "tool.failed"):
+            task, stop = self.check_loop(task)
         if stop:
             self._stop_run(task)
         if ev.get("event") in self.TERMINAL_EVENTS and (task.get("diff") or {}).get("pending"):
             task = self.fill_pending_diffs(tid)
         return task, stop
+
+    def check_loop(self, task: dict) -> tuple[dict, str | None]:
+        """Schleifen erkennen (M32-06, nuorb_task_loops). Verdacht aus den Ereignissen, dann Abgleich mit den vollen
+        Argumenten und Ergebnissen der Sitzung. Markiert zuerst, hält nur bestätigt und erst ab der höheren Grenze an
+        (paused, Grund loop_detected, fortsetzbar). Höchstens eine Abfrage je RECHECK Aufrufe."""
+        lp = task.get("loop")
+        if not lp or task["state"] not in ACTIVE:
+            return task, None
+        hit, mark, sure = loops.find(lp["calls"], self.loop_limits), lp["mark"], False
+        if hit is None:
+            return self.store.record_loop(task["id"], lp["n"], None, confirmed=False) if mark else (task, None)
+        if lp["n"] < lp["next"] or (mark and mark["confirmed"] and hit["level"] == 1):
+            return task, None
+        real = self._loop_evidence(task, lp["calls"])
+        if real is not None:
+            hit, sure = loops.find(real, self.loop_limits), True
+        return self.store.record_loop(task["id"], lp["n"], hit, confirmed=sure)
+
+    def _loop_evidence(self, task: dict, calls: list[list]) -> list[list] | None:
+        """Bestätigte Aufrufe oder None. Je Aufruf entstehen höchstens zwei Nachrichten, dazu etwas Luft für Text."""
+        try:
+            fetch = getattr(self._t(task), "recent_messages", None)
+            msgs = fetch(task["session_id"], 2 * len(calls) + 100) if fetch else None
+        except TransportError:
+            return None
+        return loops.confirmed(task["id"], calls, msgs)
 
     def pump(self, tid: str) -> dict:
         """Ereignisse des aktuellen Runs lesen, bis Hermes ihn beendet oder der Strom abreißt."""
@@ -1840,11 +2293,41 @@ class HermesRunsAdapter:
             raise TaskError(f"Gateway kann {method} nicht")
         return fn
 
-    def steer(self, tid: str, text: str, *, key: str | None = None) -> tuple[Result, bool, str]:
+    @staticmethod
+    def _stored(task: dict, key: str | None) -> tuple[Result, str, str]:
+        """Antwort auf eine Wiederholung: das gespeicherte Ergebnis. Fehlt es (Absturz oder noch unterwegs), ist der
+        Ausgang unklar; erneut gesendet wird nie."""
+        r = (task["commands"].get(key) or {}).get("result") or {"outcome": "unknown", "msg": "kein Ergebnis gespeichert"}
+        return Result(task, replayed=True), r["outcome"], r["msg"]
+
+    def _send(self, tid: str, key: str | None, what: str, call: Callable[[], Any]) -> tuple[str, str]:
+        """Genau einmal an Hermes senden, Ergebnis zum Schlüssel festhalten. rejected nur bei sicherer Ablehnung (4xx
+        oder accepted: false), jeder andere Fehler ist unknown."""
+        try:
+            r = call()
+            ok = not isinstance(r, dict) or bool(r.get("accepted", True))
+            outcome, msg = ("accepted", "") if ok else ("rejected", "nicht angenommen")
+        except TransportError as exc:
+            outcome, msg = "rejected" if exc.definite else "unknown", _text(str(exc), 200)
+        evs: list[dict] = []
+        if key is not None:
+            evs.append({"type": "command.result", "data": {"key": key, "outcome": outcome, "msg": msg}})
+        if outcome != "accepted":
+            wie = "abgelehnt" if outcome == "rejected" else "mit unklarem Ausgang gesendet"
+            evs.append({"type": "note", "data": {"text": f"{what} {wie}: {msg}"}})
+        with contextlib.suppress(LogFull):    # fehlt das Ergebnis, meldet eine Wiederholung „unklar“
+            self.store.record(tid, evs, check_budget=False)
+        return outcome, msg
+
+    def steer(self, tid: str, text: str, *, key: str | None = None) -> tuple[Result, str, str]:
         """Zusatzanweisung an den laufenden Run (POST /v1/runs/{id}/steer). Hermes nimmt sie nur im Status running an.
-        (Ergebnis, angenommen, Meldung). Wiederholung mit gleichem Schlüssel schickt nichts erneut."""
+        (Ergebnis, Ausgang aus OUTCOMES, Meldung). Wiederholung mit gleichem Schlüssel: gespeichertes Ergebnis, auch wenn
+        die Aufgabe inzwischen beendet ist oder einen neuen Run hat."""
         if not isinstance(text, str) or not text.strip() or len(text) > 8000:
             raise TaskError("Zusatzanweisung: 1 bis 8000 Zeichen")
+        done = self.store.replay(tid, "steer", {"text": text}, key)
+        if done is not None:
+            return self._stored(done, key)
         t0 = self.store.get(tid)
         if t0["state"] != RUNNING or not t0.get("run_active") or not t0.get("run_id"):
             raise InvalidTransition("Zusatzanweisung nur, solange die Aufgabe läuft")
@@ -1853,53 +2336,68 @@ class HermesRunsAdapter:
         def build(task):
             if task["state"] != RUNNING or task.get("run_id") != t0["run_id"]:
                 raise InvalidTransition("Aufgabe läuft nicht mehr")
+            self.store.check_session(task)
             return [{"type": "steer", "data": {"text": _text(text, 2000)}}]
-        res = self.store._run_command(tid, "steer", {"text": text, "run": t0["run_id"]}, key, build)
+        res = self.store._run_command(tid, "steer", {"text": text}, key, build)
         if res.replayed:
-            return res, True, ""
-        try:
-            r = fn(t0["run_id"], text)
-            ok = bool(r.get("accepted", True)) if isinstance(r, dict) else True
-            msg = "" if ok else "nicht angenommen"
-        except TransportError as exc:
-            ok, msg = False, str(exc)
-        if not ok:
-            self.store.record(tid, [{"type": "note", "data": {"text": f"Zusatzanweisung abgelehnt: {msg}"}}],
-                              check_budget=False)
-        return Result(self.store.get(tid)), ok, msg
+            return self._stored(res.task, key)
+        outcome, msg = self._send(tid, key, "Zusatzanweisung", lambda: fn(t0["run_id"], text))
+        return Result(self.store.get(tid)), outcome, msg
 
-    def answer(self, tid: str, answer: str, *, key: str | None = None) -> tuple[Result, bool, str]:
-        """Antwort auf eine Rückfrage (POST /v1/runs/{id}/clarify {request_id, execution_generation, answer}).
-        Angenommen: Rückfrage erledigt, Lauf geht weiter. Abgelehnt: Aufgabe wartet weiter, Meldung im Protokoll."""
+    def answer(self, tid: str, answer: str, *, request_id: Any, execution_generation: Any = None,
+               key: str | None = None) -> tuple[Result, str, str]:
+        """Antwort auf GENAU die gezeigte Rückfrage (POST /v1/runs/{id}/clarify). request_id ist Pflicht und muss unter
+        der Sperre die offene Rückfrage treffen, execution_generation ebenso, wenn mitgeschickt: sonst ApprovalMismatch
+        und nichts wird gesendet. Ein Client ohne request_id könnte eine ältere Frage meinen, darum gibt es keinen
+        Ersatzwert. Angenommen: Rückfrage erledigt, Lauf geht weiter. Sonst wartet die Aufgabe weiter. Wiederholung mit
+        gleichem Schlüssel: gespeichertes Ergebnis, vor jeder Zustandsprüfung."""
         if not isinstance(answer, str) or not answer.strip() or len(answer) > 4000:
             raise TaskError("Antwort: 1 bis 4000 Zeichen")
+        if not isinstance(request_id, str) or not request_id:
+            raise ApprovalMismatch("request_id der gezeigten Rückfrage fehlt")
+        if execution_generation is not None and (isinstance(execution_generation, bool)
+                                                 or not isinstance(execution_generation, (int, str))):
+            raise ApprovalMismatch("execution_generation ungültig")
+        args = {"answer": answer, "request_id": request_id}
+        done = self.store.replay(tid, "answer", args, key)
+        if done is not None:
+            return self._stored(done, key)
+
+        def check(task) -> dict:
+            pi = task.get("pending_input")
+            if task["state"] != WAITING or not pi:
+                raise InvalidTransition("keine offene Rückfrage")
+            if pi["request_id"] != request_id or (execution_generation is not None
+                                                  and str(execution_generation) != str(pi["execution_generation"])):
+                raise ApprovalMismatch("die Antwort gehört zu einer anderen Rückfrage")
+            return pi
         t0 = self.store.get(tid)
-        pi = t0.get("pending_input")
-        if t0["state"] != WAITING or not pi:
-            raise InvalidTransition("keine offene Rückfrage")
+        pi = check(t0)
         fn = self._need(t0, "clarify")
 
         def build(task):
-            if task.get("pending_input") != pi:
-                raise InvalidTransition("Rückfrage hat sich geändert")
+            if check(task) != pi or task.get("run_id") != t0["run_id"]:
+                raise ApprovalMismatch("die Rückfrage hat sich geändert")
+            self.store.check_session(task)
             return [{"type": "note", "data": {"text": "Antwort auf Rückfrage gesendet"}}]
-        res = self.store._run_command(tid, "answer", {"answer": answer, "request_id": pi["request_id"]}, key, build)
+        res = self.store._run_command(tid, "answer", args, key, build)
         if res.replayed:
-            return res, True, ""
+            return self._stored(res.task, key)
         body = {"request_id": pi["request_id"], "execution_generation": pi["execution_generation"], "answer": answer}
-        try:
-            fn(t0["run_id"], body)
-        except TransportError as exc:
-            self.store.record(tid, [{"type": "note", "data": {"text": f"Antwort nicht angenommen: {exc}"}}],
-                              check_budget=False)
-            return Result(self.store.get(tid)), False, str(exc)
+
+        def send() -> dict:      # Hermes: 200 mit status already_resolved heißt, die Antwort wurde nicht verwendet
+            r = fn(t0["run_id"], body)
+            return {"accepted": not (isinstance(r, dict) and r.get("status") == "already_resolved")}
+        outcome, msg = self._send(tid, key, "Antwort", send)
+        if outcome != "accepted":
+            return Result(self.store.get(tid)), outcome, msg
         evs = [{"type": "input.settled", "data": {}}]
         cur = self.store.get(tid)
         if cur["state"] == WAITING and cur.get("pending_input") == pi and not cur.get("pending_approval"):
             evs.append(_tr(WAITING, RUNNING, "clarify_answered"))
         if cur.get("pending_input") == pi:
             self.store.record(tid, evs, check_budget=False)
-        return Result(self.store.get(tid)), True, ""
+        return Result(self.store.get(tid)), "accepted", ""
 
     def fork(self, tid: str, *, title: str, prompt: str, from_seq: int | None = None, key: str) -> Result:
         """Neue Aufgabe in neuer Hermes-Sitzung, abgezweigt von dieser. Hermes (POST /api/sessions/{id}/fork) kopiert
@@ -1908,32 +2406,52 @@ class HermesRunsAdapter:
         _check_key(key)
         if key is None:
             raise TaskError("Abzweigen braucht einen Schlüssel")
-        src = self.store.get(tid)
+        src, me = self.store.get(tid), self.store._source()
+        old = self.store.own_by_key(key)
+        if old is not None and (old.get("forked_from") or {}).get("task") not in (None, tid):
+            raise IdempotencyConflict(f"Schlüssel {key!r} wurde für eine andere Aufgabe benutzt")
+        if old is None:      # zuerst, die Meldungen darunter verrieten sonst fremde Aufgaben
+            with self.store._mutex() as rfd:
+                self.store._guard_sessions(rfd, [src["session_id"]], me)
         if src["state"] in ACTIVE:
             raise InvalidTransition("Abzweigen erst, wenn die Aufgabe nicht läuft (pausieren oder warten)")
+        if old is None and self.store.session_busy(tid):   # Hermes beendete deren Sitzung mit
+            raise InvalidTransition("in dieser Sitzung ist noch eine andere Aufgabe offen")
         if from_seq is not None and (not isinstance(from_seq, int) or isinstance(from_seq, bool) or from_seq < 1):
             raise TaskError("from_seq muss eine positive Zahl sein")
-        new_sid = "nuorb-fork-" + _sha(f"{tid}:{key}".encode())[:16]   # fest je Schlüssel: Wiederholung = gleiche Sitzung
-        if src.get("attempt"):   # es gibt eine Sitzung bei Hermes
+        # fest je Schlüssel und Gerät: Wiederholung = gleiche Sitzung, aber nie die eines anderen Besitzers
+        new_sid = "nuorb-fork-" + _sha(_canon([tid, key, me]) if _is_device(me) else f"{tid}:{key}".encode())[:16]
+        if old is not None:      # schon angelegt, also schon kopiert: die Quelle kann inzwischen mehr enthalten
+            new_sid = old["session_id"]
+        elif src.get("attempt"):   # es gibt eine Sitzung bei Hermes
             fn = self._need(src, "fork_session")
             try:
-                fn(src["session_id"], new_sid, _text(title, 200))
+                # Hermes erlaubt jeden Sitzungstitel nur einmal und höchstens 100 Zeichen, setzt ihn aber erst nach dem
+                # Kopieren: Sonst käme danach 400. Darum kurz und mit fester Kennung. Der Aufgabentitel bleibt.
+                fn(src["session_id"], new_sid, f"{_text(title, 80)} · {new_sid[-8:]}")
             except TransportError as exc:
                 if exc.status != 409:   # 409 session_exists: schon abgezweigt (Wiederholung)
                     raise TaskError(f"Hermes konnte die Sitzung nicht abzweigen: {exc}") from None
+        # create prüft die Quelle unter der Sperre noch einmal: Seit dem Kopieren kann der Admin sie weitergeführt haben.
+        # Ist sie jetzt sauber, war sie es auch beim Kopieren. Der Verweis auf sie steht schon in der ersten Zeile.
+        session = src["session_id"] if src.get("attempt") else ""
         res = self.store.create(title, prompt, budget=src["budget"], kind=src.get("kind") or "coding",
-                                session_id=new_sid, key=key, project=src.get("project"))
-        if not res.replayed:
-            self.store.link_fork(tid, res.task["id"], from_seq, src["session_id"] if src.get("attempt") else "")
-            if src.get("attempt"):
-                self.store.record(tid, [{"type": "note", "data": {"text": "Sitzung abgezweigt; Hermes beendet die Quelle "
-                                                                         "als branched"}}], check_budget=False)
+                                session_id=new_sid, key=key, project=src.get("project"), guard=[src["session_id"]],
+                                also=[{"type": "fork.from", "data": {"task": tid, "seq": from_seq, "session": session}}])
+        forks = src.get("forks") or []
+        if not res.task.get("forked_from"):      # von einer älteren Version angelegt, Absturz vor den Verweisen
+            self.store.link_fork(tid, res.task["id"], from_seq, session)
+        elif res.task["id"] not in forks and len(forks) < 50:      # auch nachgeholt nach einem Absturz dazwischen
+            self.store.record(tid, [_link("fork.to", src, res.task)], check_budget=False)
+        if not res.replayed and src.get("attempt") and not _foreign(src, res.task):
+            self.store.record(tid, [{"type": "note", "data": {"text": FORK_NOTE}}], check_budget=False)
         return Result(self.store.get(res.task["id"]), replayed=res.replayed)
 
-    def sessions(self, tid: str) -> list[dict]:
+    def sessions(self, tid: str, owner: str = "admin") -> list[dict]:
         """Hermes-Sitzungen dieser Aufgabe (eigene, Quelle einer Abzweigung, Abzweigungen) über GET /api/sessions/{id}.
-        Nur die sicheren Felder, die Hermes selbst ausgibt."""
-        task = self.store.get(tid)
+        Nur die sicheren Felder, die Hermes selbst ausgibt. Ein Gerät bekommt nur eigene Aufgaben (own_links) und Werte
+        nur, wenn kein anderer die Sitzung benutzt hat (session_private), sonst den Stand „unknown“."""
+        task = self.store.own_links(self.store.get(tid), owner)
         ids: list[tuple[str, str, str | None]] = [(task["session_id"], "own", tid)]
         ff = task.get("forked_from") or {}
         if ff.get("session"):
@@ -1943,8 +2461,8 @@ class HermesRunsAdapter:
                 ids.append((self.store.get(child)["session_id"], "fork", child))
         fn = getattr(self._t(task), "get_session", None)
         out = []
-        for sid, rel, owner in ids:
-            row: dict[str, Any] = {"id": sid, "relation": rel, "task": owner}
+        for sid, rel, of in ids:
+            row: dict[str, Any] = {"id": sid, "relation": rel, "task": of}
             if not task.get("attempt") and rel == "own":
                 row["status"] = "not_started"
             elif fn is None:
@@ -1953,6 +2471,8 @@ class HermesRunsAdapter:
                 try:
                     r = fn(sid)
                     sess = r.get("session") if isinstance(r, dict) else None
+                    if not self.store.session_private(sid, owner):     # nach dem Lesen, der Admin kann dazwischenkommen
+                        sess = None
                     row["status"] = "ok" if isinstance(sess, dict) else "unknown"
                     if isinstance(sess, dict):
                         row["session"] = {k: sess.get(k) for k in (
@@ -2076,6 +2596,12 @@ class FakeTransport:
         if self.fail_messages:
             raise self.fail_messages
         return list(self.sessions.get(session_id, []))
+
+    def recent_messages(self, session_id: str, limit: int) -> list[dict]:
+        self.calls.append(("recent", session_id, limit))
+        if self.fail_messages:
+            raise self.fail_messages
+        return list(self.sessions.get(session_id, []))[-limit:]
 
     def get_run(self, run_id: str) -> dict:
         self.calls.append(("get", run_id))

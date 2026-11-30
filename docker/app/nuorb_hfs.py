@@ -33,6 +33,7 @@ import sys
 import time
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
+from typing import Any
 
 HOME = os.path.normpath(os.environ.get("HERMES_HOME", "/opt/data"))
 SOCKET = os.environ.get("NUORB_HFS_SOCKET", "/run/nuorb-hfs/hfs.sock")
@@ -359,38 +360,119 @@ def make_server(path: str = SOCKET, clients: set[int] | None = None) -> Server:
 
 
 # ------------------------------------------------------------------ Client und HPath (im Panel, als nuorb)
+def _is_int(v, lo: int, hi: int) -> bool:
+    return type(v) is int and lo <= v <= hi        # kein bool, keine Kommazahl
+
+
+def _is_path_under(v, base: str) -> bool:
+    """Absoluter, schon bereinigter Pfad unterhalb von base."""
+    return isinstance(v, str) and "\0" not in v and v.startswith(base.rstrip("/") + "/") and os.path.normpath(v) == v
+
+
+def _answer_problem(op: str, res: dict, kw: dict) -> str | None:
+    """Antwort prüfen, bevor das Panel oder der Proxy ein Feld benutzt (Review 3d Z11). Der Dienst läuft als hermes und
+    kann alles schicken. Gibt das erste unpassende Feld zurück, sonst None."""
+    if op == "stat":
+        if type(res.get("exists")) is not bool:
+            return "exists"
+        if not res["exists"]:
+            return None
+        if not isinstance(res.get("type"), str):
+            return "type"
+        if type(res.get("link", False)) is not bool:
+            return "link"
+        if not _is_int(res.get("size"), 0, 1 << 62):
+            return "size"
+        if not _is_int(res.get("mode"), 0, 0o777777):
+            return "mode"
+        mt = res.get("mtime")                      # Jahr 68 bis 5138, passt in datetime. NaN fällt beim Vergleich durch
+        return None if isinstance(mt, (int, float)) and not isinstance(mt, bool) and -6e10 <= mt <= 1e11 else "mtime"
+    if op == "read":
+        return None if isinstance(res.get("data"), str) else "data"
+    if op == "list":
+        e = res.get("entries")
+        ok = isinstance(e, list) and len(e) <= 10000 and all(
+            isinstance(x, dict) and isinstance(x.get("name"), str) and x["name"] not in ("", ".", "..")
+            and "/" not in x["name"] and "\0" not in x["name"] for x in e)
+        return None if ok else "entries"
+    if op == "glob":
+        e, base = res.get("paths"), os.path.normpath(str(kw.get("path") or "/"))
+        return None if isinstance(e, list) and len(e) <= 10000 and all(_is_path_under(x, base) for x in e) else "paths"
+    if op == "tail":
+        e = res.get("lines")
+        return None if isinstance(e, list) and len(e) <= 20000 and all(isinstance(x, str) for x in e) else "lines"
+    if op in ("hermes", "smarthome_probe"):        # ein fehlender Code darf nie als Erfolg (0) gelten
+        if not _is_int(res.get("code"), -255, 255):
+            return "code"
+        return None if isinstance(res.get("output"), str) else "output"
+    if op == "gateway" and kw.get("action") == "status":
+        slot = res.get("slot")
+        if not (slot is None or (isinstance(slot, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,127}", slot))):
+            return "slot"
+        return None if isinstance(res.get("status"), str) else "status"
+    if op == "narrow_reset":
+        n = res.get("notes")
+        if not (isinstance(n, list) and len(n) <= 200 and all(isinstance(x, str) for x in n)):
+            return "notes"
+        return None if type(res.get("kill", False)) is bool else "kill"
+    return None                                    # write, unlink, rmdir, mkdir, fetch_voice, restart: kein Feld benutzt
+
+
 class Client:
     def __init__(self, path: str = SOCKET):
         self.path = path
+        self.deadline: Any = None   # ContextVar mit der Frist der ganzen Anfrage (install), begrenzt jeden Aufruf (Z9)
 
-    def call(self, op: str, timeout: float = 30, **kw) -> dict:
+    def call(self, op: str, timeout: float = 30, max_answer: int = MAX_REQ * 2, **kw) -> dict:
+        """timeout gilt für den ganzen Aufruf: verbinden, senden und alle Lesevorgänge zusammen (Review 3c Y2). Die
+        Gegenseite läuft als hermes und könnte sonst mit einem Byte je Frist beliebig lange hinhalten. Nur bei „hermes“
+        (Hermes-CLI) ist timeout die Laufzeit des Befehls, dort kommen 15 s dazu. max_answer: größte Antwort."""
+        end = time.monotonic() + timeout + (15 if op == "hermes" else 0)
+        whole = self.deadline.get() if self.deadline is not None else None
+        if whole is not None:
+            end = min(end, whole)
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(timeout + 15)
+
+        def rest() -> None:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise OSError(errno.ETIMEDOUT, "Hermes-Dateidienst antwortet nicht rechtzeitig")
+            s.settimeout(left)
         try:
             try:
+                rest()
                 s.connect(self.path)
             except OSError as exc:
                 raise OSError(exc.errno or errno.ECONNREFUSED, f"Hermes-Dateidienst nicht erreichbar ({exc.strerror})") from None
             body = {"op": op, **kw}
             if op == "hermes":
                 body["timeout"] = timeout
-            s.sendall(json.dumps(body).encode() + b"\n")
-            buf = b""
+            rest()
+            s.sendall(json.dumps(body).encode() + b"\n")   # die Frist des Sockets gilt für das ganze Senden
+            buf = bytearray()
             while not buf.endswith(b"\n"):
+                rest()
                 b = s.recv(1 << 20)
                 if not b:
                     break
                 buf += b
-                if len(buf) > MAX_REQ * 2:
+                if len(buf) > max_answer:
                     raise OSError(errno.E2BIG, "Antwort zu groß")
         finally:
             s.close()
         try:
             res = json.loads(buf)
-        except ValueError:
+            if not isinstance(res, dict):
+                raise ValueError("kein Objekt")
+        except (ValueError, RecursionError):
             raise OSError(errno.EIO, "Hermes-Dateidienst: keine Antwort") from None
-        if not res.get("ok"):
-            raise OSError(int(res.get("errno") or errno.EIO), str(res.get("error") or "Fehler"))
+        if res.get("ok") is not True:
+            num, text = res.get("errno"), res.get("error")
+            raise OSError(num if _is_int(num, 1, 4095) else errno.EIO,
+                          text[:300] if isinstance(text, str) and text else "Fehler")
+        bad = _answer_problem(op, res, kw)
+        if bad:
+            raise OSError(errno.EIO, f"Hermes-Dateidienst: Antwort ungültig ({bad})")
         return res
 
 
@@ -430,7 +512,11 @@ class HPath(PurePosixPath):
         return SimpleNamespace(st_size=st["size"], st_mtime=st["mtime"], st_mode=st["mode"])
 
     def read_bytes(self) -> bytes:
-        return base64.b64decode(self._c().call("read", path=str(self))["data"])
+        data = self._c().call("read", path=str(self), timeout=10)["data"]
+        try:
+            return base64.b64decode(data, validate=True)
+        except ValueError:
+            raise OSError(errno.EIO, "Hermes-Dateidienst: Antwort ungültig (data)") from None
 
     def read_text(self, encoding: str | None = "utf-8", errors: str | None = None) -> str:
         return self.read_bytes().decode(encoding or "utf-8", errors or "strict")
@@ -472,6 +558,7 @@ def install(adm, socket_path: str = SOCKET, home: str | None = None) -> Client:
     """nuorb-admin/server.py (adm) auf den Hermes-Dateidienst umstellen. Alles unter HERMES_HOME wird HPath."""
     home = os.path.normpath(home or str(adm.HERMES_HOME))
     c = Client(socket_path)
+    c.deadline = getattr(adm, "REQUEST_DEADLINE", None)   # fehlt nur in Tests mit nachgebildetem Panel
     HPath.client = c
     root = HPath(home)
 
@@ -518,7 +605,7 @@ def install(adm, socket_path: str = SOCKET, home: str | None = None) -> Client:
             r = await asyncio.to_thread(c.call, "hermes", timeout=timeout, args=list(args))
         except OSError as exc:
             return 127, str(exc.strerror or exc)
-        return int(r.get("code") or 0), adm.redact_text(str(r.get("output") or ""))[-6000:]
+        return r["code"], adm.redact_text(r["output"])[-6000:]
 
     adm.run_hermes = run_hermes
 

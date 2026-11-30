@@ -8,6 +8,7 @@ import time
 import unittest
 
 from pathlib import Path
+from unittest import mock
 
 from _lade import APP, lade, temp_ordner
 
@@ -752,6 +753,35 @@ class GegenstelleW9(unittest.TestCase):
         zu = socket.socket()
         zu.close()
         self.assertIn("not checkable", jc.peer_problem(zu, 10020, wait=0.05))
+
+    def test_mehrere_uids_und_root(self):
+        """Review 3b X3: bestätigte Menge von uids. uid 0 zählt nur, wenn sie ausdrücklich erwartet wird."""
+        s, c = self.SRV, self.CLI
+        self.assertIsNone(self.lauf((s, c, "01", 33, 77), uid={0, 33}))
+        self.assertIsNone(self.lauf((s, c, "01", 0, 77), uid={0, 33}))
+        self.assertIsNone(self.lauf((s, c, "01", 0, 77), uid=0))
+        self.assertIn("not checkable", self.lauf((s, c, "01", 0, 0), uid={0}))       # nie ohne Inode
+        self.assertIn("not checkable", self.lauf((s, c, "01", 0, 77), uid={33}))
+        self.assertIn("uid 10000", self.lauf((s, c, "01", 10000, 77), uid={0, 33}))
+        self.assertIn("uid 33,10000", self.lauf((s, c, "01", 33, 77), (s, c, "01", 10000, 78), uid={0, 33}))
+        self.assertIn("expected owner unknown", self.lauf((s, c, "01", 33, 77), uid=set()))
+
+    def test_zeile_mitten_im_annehmen(self):
+        """Während accept() kann eine Zeile noch die alte uid (0 oder die des Lauschers) zeigen, aber schon eine Inode.
+        Darum zählt nur, was zweimal nacheinander gleich ist. Auch für 8643 (erwartete uid 10020)."""
+        for alt, erwartet in ((0, {0}), (10020, 10020), (0, 0)):
+            with self.subTest(erwartet=erwartet):
+                folge = [(alt, 77), (10000, 77)]
+
+                def zeilen(files, folge=folge):
+                    uid, ino = folge.pop(0) if len(folge) > 1 else folge[0]
+                    return [f"0: {self.SRV} {self.CLI} 01 a b c {uid} 0 {ino}".split()]
+                with mock.patch.object(jc, "_proc_rows", zeilen):
+                    self.assertIn("uid 10000", jc.peer_problem(self.Sock(), erwartet, wait=0.05))
+        with mock.patch.object(jc, "_proc_rows", lambda f: [f"0: {self.SRV} {self.CLI} 01 a b c 0 0 77".split()]):
+            self.assertEqual(jc.peer_uids(self.Sock(), wait=0.05), {0})
+        with mock.patch.object(jc, "_proc_rows", lambda f: []), self.assertRaises(OSError):
+            jc.peer_uids(self.Sock(), wait=0.05)
 
     def test_echt_wartet_auf_das_annehmen(self):
         if not os.path.exists("/proc/net/tcp"):

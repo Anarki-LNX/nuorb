@@ -535,6 +535,7 @@ async function viewSkills(view) {
         <select id="scat"><option value="">Alle Kategorien</option>${d.categories.map((c) => `<option ${c === skillFilter.cat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
         <select id="sonly"><option value="">Alle</option><option value="on">Nur aktive</option><option value="off">Nur deaktivierte</option><option value="own">Nur eigene</option></select>
         <span class="grow"></span><span class="tag cyan">${on} von ${d.items.length} aktiv</span></div>
+      ${d.truncated ? `<div class="note warn">Es gibt sehr viele Skills. Die Liste zeigt nur die ersten 500.</div>` : ""}
       <div class="skill-grid" id="sgrid"></div></div>`);
   $("#sonly").value = skillFilter.only;
   const draw = () => {

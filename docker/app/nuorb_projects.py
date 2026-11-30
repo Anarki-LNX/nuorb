@@ -143,7 +143,11 @@ def check_relpath(path) -> str:
     """Arbeitsordner relativ zur Workspace-Wurzel. Gibt die Komponenten-Form 'a/b/c' zurück."""
     if not isinstance(path, str) or not path:
         raise ProjectError("Arbeitsordner fehlt")
-    if len(path.encode("utf-8", "surrogateescape")) > MAX_PATH:
+    try:
+        size = len(path.encode("utf-8"))
+    except UnicodeEncodeError:   # einzelne Surrogate ließen sich im Register nicht speichern
+        raise ProjectError("Arbeitsordner: ungültige Zeichen") from None
+    if size > MAX_PATH:
         raise ProjectError("Arbeitsordner zu lang")
     if path.startswith("/") or path.startswith("~"):
         raise ProjectError("Arbeitsordner muss relativ zur Workspace-Wurzel sein")
@@ -175,7 +179,7 @@ def check_abs_remote(path) -> str:
 def check_token(v, what: str) -> str | None:
     if v is None or v == "":
         return None
-    if not isinstance(v, str) or not _TOKEN.match(v):
+    if not isinstance(v, str) or not _TOKEN.fullmatch(v):
         raise ProjectError(f"{what}: nur Buchstaben, Ziffern und ._:/@+- (höchstens 128)")
     return v
 
@@ -200,14 +204,14 @@ def check_git_remote(url) -> str | None:
     m = re.match(r"^(https|ssh)://(?:([^/@?#]*)@)?([^/@?#]+)(/[^?#]*)?$", url)
     if m:
         scheme, user, hostport = m.group(1), m.group(2), m.group(3)
-        if user is not None and (scheme == "https" or not _USER.match(user)):
+        if user is not None and (scheme == "https" or not _USER.fullmatch(user)):
             raise ProjectError("Git-Remote: keine Zugangsdaten in der URL")
         h = re.match(r"^(\[[0-9A-Fa-f:.]+\]|[^:\[\]]+)(?::(\d{1,5}))?$", hostport)
         if not h or (h.group(2) and not 1 <= int(h.group(2)) <= 65535):
             raise ProjectError("Git-Remote: Host oder Port ungültig")
         check_host(h.group(1).strip("[]"))
         return url
-    if _SCP.match(url):
+    if _SCP.fullmatch(url):
         check_host(url.split("@", 1)[1].split(":", 1)[0])
         return url
     raise ProjectError("Git-Remote: nur https://, ssh:// oder user@host:pfad")
@@ -216,12 +220,16 @@ def check_git_remote(url) -> str | None:
 def check_host(host) -> str:
     if not isinstance(host, str) or not host or host.startswith("-"):
         raise ProjectError("Host: ungültig")
+    if "%" in host:   # IPv6-Zone: ipaddress nimmt dort auch Leerzeichen und Zeilenumbrüche an
+        raise ProjectError("Host: keine IPv6-Zone")
     try:
         return str(ipaddress.ip_address(host))
     except ValueError:
         pass
-    if not _HOST.match(host):
+    if not _HOST.fullmatch(host):
         raise ProjectError("Host: nur Name oder IP-Adresse")
+    if re.fullmatch(r"[0-9]+|0[xX][0-9A-Fa-f]*", host.rsplit(".", 1)[-1]):   # 2130706433, 0x7f000001, 127.1 = IPv4-Kurzformen
+        raise ProjectError("Host: Zahlenschreibweise nicht erlaubt")
     return host.lower()
 
 
@@ -253,6 +261,15 @@ def parse_host_key(line) -> tuple[str, str]:
         raise ProjectError("Host-Schlüssel: Typ im Schlüssel passt nicht")
     if typ == "ssh-ed25519" and len(blob) != 51:
         raise ProjectError("Host-Schlüssel: ed25519 hat die falsche Länge")
+    if typ.startswith("ecdsa-sha2-"):   # Kurvenname, dann unkomprimierter Punkt 0x04 || X || Y
+        kurve = typ.rsplit("-", 1)[1].encode()
+        punkt = {b"nistp256": 65, b"nistp384": 97, b"nistp521": 133}[kurve]
+        kopf = len(kurve).to_bytes(4, "big") + kurve + punkt.to_bytes(4, "big") + b"\x04"
+        rest = blob[4 + n:]
+        if not rest.startswith(kopf) or len(rest) != len(kopf) - 1 + punkt:
+            raise ProjectError("Host-Schlüssel: ECDSA-Schlüssel unvollständig oder falsch aufgebaut")
+    if len(blob) <= 4 + n + 8:
+        raise ProjectError("Host-Schlüssel: keine Schlüsseldaten")
     if typ == "ssh-rsa" and len(blob) < 256:
         raise ProjectError("Host-Schlüssel: RSA unter 2048 Bit")
     return typ, base64.b64encode(blob).decode()
@@ -499,7 +516,7 @@ class Registry:
         if not isinstance(ws, dict) or not isinstance(pr, dict) or len(ws) > MAX_REMOTES or len(pr) > MAX_PROJECTS:
             raise RegistryError("Registerdatei: Listen ungültig")
         for k, w in ws.items():
-            if not isinstance(w, dict) or set(w) != REMOTE_KEYS or w["id"] != k or not _ID_R.match(k):
+            if not isinstance(w, dict) or set(w) != REMOTE_KEYS or w["id"] != k or not _ID_R.fullmatch(k):
                 raise RegistryError(f"Remote-Workspace {k!r} ungültig")
             want = self._remote_entry(w["name"], w["host"], w["user"], w["root"], w["host_key"], w["port"], k,
                                       w["created"])
@@ -507,7 +524,7 @@ class Registry:
                 raise RegistryError(f"Remote-Workspace {k!r} nicht in Normalform")
         names: set[str] = set()
         for k, p in pr.items():
-            if not isinstance(p, dict) or set(p) != PROJECT_KEYS or p["id"] != k or not _ID_P.match(k):
+            if not isinstance(p, dict) or set(p) != PROJECT_KEYS or p["id"] != k or not _ID_P.fullmatch(k):
                 raise RegistryError(f"Projekt {k!r} ungültig")
             if p["kind"] not in KINDS:
                 raise RegistryError(f"Projekt {k!r}: Typ unbekannt")
@@ -561,7 +578,7 @@ class Registry:
     def _remote_entry(name, host, user, root, host_key, port, rid, created) -> dict:
         if type(port) is not int or not 1 <= port <= 65535:
             raise ProjectError("Port 1 bis 65535")
-        if not isinstance(user, str) or not _USER.match(user):
+        if not isinstance(user, str) or not _USER.fullmatch(user):
             raise ProjectError("Benutzer: Kleinbuchstaben, Ziffern, _.- (höchstens 32)")
         if type(created) is not int or created < 0:
             raise ProjectError("created ungültig")
@@ -618,7 +635,7 @@ class Registry:
 
     def known_hosts_path(self, rid: str) -> str:
         """Pfad der known_hosts-Datei eines Remote-Workspaces (für UserKnownHostsFile, StrictHostKeyChecking=yes)."""
-        if not isinstance(rid, str) or not _ID_R.match(rid):
+        if not isinstance(rid, str) or not _ID_R.fullmatch(rid):
             raise ProjectError("Remote-Workspace unbekannt")
         return f"{self.state_dir}/{REG_DIR}/{KH_DIR}/{rid}"
 
@@ -906,11 +923,11 @@ def api(reg: Registry, op: str, body: dict | None = None, ref: str | None = None
     if op == "remote_remove":
         _only(body, {"confirm"})
         _confirmed(body)
-        if not isinstance(ref, str) or not _ID_R.match(ref):
+        if not isinstance(ref, str) or not _ID_R.fullmatch(ref):
             raise ProjectError("Remote-Workspace unbekannt")
         reg.remove_remote(ref)
         return {"removed": ref}
-    if not isinstance(ref, str) or not _ID_P.match(ref):
+    if not isinstance(ref, str) or not _ID_P.fullmatch(ref):
         raise ProjectError("Projekt unbekannt")
     if op == "get":
         return {"project": reg.details(ref)}

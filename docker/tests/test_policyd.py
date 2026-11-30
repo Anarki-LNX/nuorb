@@ -210,6 +210,13 @@ class Regeln(unittest.TestCase):
         self.assertEqual((st["status"], st["degraded"]), ("missing", False))
         self.assertIsNone(aktion(entscheide("memory", rules=st)))
 
+    def test_json_ohne_parserfehler_ist_auch_kaputt(self):
+        # CI-Auswertung 30.11.: ein einfacher ValueError (zu lange Zahl) hat kein .msg, RecursionError ist kein ValueError
+        for text in ('{"rules": [], "x": ' + "9" * 5000 + "}", "[" * 200_000, '{"rules": ' + "[" * 200_000):
+            with self.subTest(text=text[:20]):
+                st = pd.rules_state(text)
+                self.assertEqual((st["status"], st["degraded"], st["rules"]), ("broken", True, []))
+
     def test_kaputtes_json_alles_mit_wirkung_bestaetigen(self):
         st = pd.rules_state("{kaputt")
         self.assertTrue(st["degraded"])
@@ -1051,6 +1058,7 @@ class Ausstehend(unittest.TestCase):
         used = list((self.dir / "state/grants/used").glob(f"*.{g['id']}.json"))
         self.assertEqual(len(used), 1, "post hat die Karten-Freigabe entwertet")
         self.assertIn("grant-executed", self.log_text())
+        self.assertNotIn(rk, self.log_text(), "das Panel zeigt das Protokoll, nicht den Schlüssel der Karte")
         self.assertEqual(self.frage()["directive"]["action"], "approve")
 
 

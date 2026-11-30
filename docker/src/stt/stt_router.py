@@ -94,7 +94,7 @@ def pc_erreichbar() -> bool:
 def pc_erkennen(roh: bytes, content_type: str) -> str:
     req = urllib.request.Request(PC_STT_URL, data=roh, method="POST",
                                  headers={"Content-Type": content_type})
-    with urllib.request.urlopen(req, timeout=PC_TIMEOUT) as r:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=PC_TIMEOUT) as r:
         body = r.read().decode("utf-8", "replace")
     try:
         return json.loads(body).get("text", "").strip()

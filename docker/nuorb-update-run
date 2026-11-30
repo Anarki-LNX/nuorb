@@ -242,7 +242,7 @@ elif [ "${NUORB_AUTO_ROLLBACK:-1}" = 1 ]; then
     status rolled_back "$REL did not start cleanly, back on $cur with the data from before the update"
   else
     log "rollback failed"
-    status failed "$REL did not start cleanly and the rollback failed, see update.log"
+    status failed "$REL did not start cleanly and the rollback did not happen (failed, or refused because a send or device lock is set: then nothing was changed), see update.log"
   fi
 else
   status failed "$REL did not start cleanly. Going back: install.sh --rollback"

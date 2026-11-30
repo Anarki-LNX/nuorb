@@ -190,14 +190,72 @@ begrenzt nur der freie Platz der Docker-Partition.
     Standard `allow` ohne Karte, Zeitlimit per Regel (`TIMEOUT_ARG`). Der Heimnetz-Filter (`NET_TOOLS`) bleibt als
     Protokoll-Hinweis, ist hier aber nicht mehr die Grenze; die Grenze ist das Netz.
   - Pflichtkarte (Threat Model 5.3 B4) für alles, was die Sandbox verlässt: neue Egress-Namen (Allowlist nur über das
-    Panel, nie aus der Sandbox), später `git push` über den Broker, Unteragenten über Budget.
+    Panel, nie aus der Sandbox), später `git push` über den Broker. Unteragenten über dem Budget sind gesperrt (nächster Abschnitt).
   - Immer gesperrt (zweite Schicht zu `agent.disabled_toolsets`): `browser_*`, `web_*` (laufen lokal im NuOrb-Netz:
     SSRF ins Heimnetz), `execute_code` (Datei-RPC zurück ins Gateway, `H:tools/code_execution_tool.py:338`, erst nach
-    eigener Prüfung), `cronjob_manage`, `delegate_task` (bis Marke und Budget vererbt werden), MCP, `memory`,
-    `skill_manage`.
+    eigener Prüfung), `cronjob_manage`, MCP, `memory`, `skill_manage`. `delegate_task` ist ohne Opt-in gesperrt (nächster Abschnitt).
 - **M4 im Coding-Profil:** Die Sandbox erreicht weder 8642 noch 8643 und hat keinen Schlüssel. Eine Karte im
   Coding-Profil kann also nicht von den eigenen Werkzeugen beantwortet werden. Das gilt nur, solange das
   Coding-Gateway selbst keine lokale Ausführung hat (Toolsets oben).
+
+### Unteragenten (`delegate_task`, Gate E): Standard aus
+Es braucht **beide** Schalter. Fehlt einer, bleibt `delegate_task` gesperrt:
+1. `NUORB_CODING_DELEGATION=1` bis `4` in der Container-Umgebung (Compose, root). Andere Werte heißen „aus“. Der Wert
+   ist die Zahl gleichzeitiger Kinder. Der Guard verlangt den Abschnitt `delegation` genau so, wie NuOrb ihn schreibt,
+   auch beim Typ der Werte.
+2. Die Regel `{"match": "delegate_task", "level": "allow" oder "confirm", "budget": 1 bis 10}` in `rules.json` (Panel).
+   Außerhalb des Coding-Modus lockert sie nie: Dort gilt die strengere Stufe aus ihr und dem, was ohne sie gälte.
+
+**Erlaubte Formen:** entweder `goal` mit optionalem `context`, oder `tasks` als echte Liste von Objekten mit `goal` und
+optionalem `context`, nie beides. Dazu `action: list` und `action: stop` mit `subagent_id`. Alles andere ist gesperrt:
+`tasks` als Text (Hermes läse ihn als Liste, Review E1), `steer`, `continue`, `images` (läse das Gateway außerhalb der
+Sandbox, Review E2), `output_schema`, `role`, `group` und jedes unbekannte Feld. Zusätzlich steht
+`agent.image_input_mode` auf `text`.
+
+**Grenzen für die Zahl der Kinder:** Budget je Unterhaltung, dazu fest höchstens 20 in 60 Minuten und 60 in 24 Stunden
+über alle Unterhaltungen. Der Zähler steht in `/opt/nuorb-policy/state/delegations.json` und übersteht einen Neustart.
+Er enthält nur SHA-256-Werte der Kennungen. Das sind Pseudonyme: Wer eine Kennung kennt, kann sie nachrechnen. Ist die
+Datei kaputt, zu groß, nicht schreibbar oder nicht vertrauenswürdig, wird `delegate_task` gesperrt und die Datei nicht
+überschrieben. Gebucht wird vor der Ausführung. Auch eine abgelehnte Karte und ein von Hermes abgelehnter Aufruf
+verbrauchen Budget. Das Budget einer Unterhaltung kommt 30 Tage nach der letzten Buchung zurück. Gezielt früher
+zurücksetzen soll es nur root: Policy-Dienst stoppen und die Datei beiseitelegen. Fehlt sie, beginnt die Zählung bei 0.
+
+**Was NICHT begrenzt ist (Review E6):**
+- **Laufzeit:** `child_timeout_seconds: 900` greift nur ohne Fortschritt. Eine Gesamtfrist je Kind gibt es nicht. Auch die
+  Lese-Frist des LLM-Proxys (300 s) gilt nur je Lesevorgang.
+- **Iterationen:** `max_iterations: 40` gilt je Kind, jedes Kind beginnt neu.
+- **Token und Kosten:** Der LLM-Proxy kann je Zugang Anfragen, Token und Kosten am Tag begrenzen (`requests_day`,
+  `tokens_day`, `cost_day`). Den Zugang „coding“ legt `nuorb-init` aber **ohne** Tagesgrenzen an. Wer Unteragenten
+  einschaltet, sollte im Panel einen Zugang mit Grenzen ausgeben. Token und Kosten können die Grenze überschreiten, weil
+  die Antwort vorher nicht bekannt ist. Ohne eigene Einstellung begrenzt der Proxy nur die gleichzeitigen Anfragen
+  (Standard 4 je Zugang).
+- **Uhr:** Es gilt die Systemzeit. Springt sie vor, laufen die Fristen früher ab. Springt sie nur zurück, bleibt alles
+  belegt. Wird während eines Vorsprungs über die Frist hinaus **gebucht**, sind die alten Einträge endgültig weg: Nach dem
+  Zurückspringen ist das Budget der alten Unterhaltungen wieder frei. Die neuen Einträge zählen bis zu ihrem späteren
+  Zeitpunkt weiter und können so lange sperren. Beheben kann das nur root.
+- **Vertrauen:** Wer Code als `hermescode` ausführt, kann Kennungen fälschen und damit das Budget je Unterhaltung umgehen
+  oder das Stunden- und Tagesbudget aller Coding-Unterhaltungen aufbrauchen (die Sprache nutzt den Zähler nicht). Die
+  Grenzen gelten nur für Aufrufe, die den Policy-Hook durchlaufen. Solcher Code kann Kinder auch ohne Hook starten und
+  den LLM-Proxy direkt benutzen. Davor schützt der Zähler nicht.
+- **Zurücksetzen ohne root:** `nuorb` besitzt den Ordner über `state/` und kann `state/` umbenennen. Bis zum nächsten Start
+  ist `delegate_task` dann gesperrt, danach beginnt die Zählung bei 0. Auch eine zurückgespielte Sicherung bringt den
+  Zähler auf den Stand der Sicherung.
+
+**Freigaben:** Im Gateway landet eine Rückfrage eines Kindes als Karte im Lauf der Eltern. `subagent_auto_approve: false`
+wirkt dort nicht (`H:tools/delegate_tool_config.py:36-37`). Kinder und Eltern teilen den Freigabeschlüssel: „session“
+oder „always“ gälte auch für Geschwister (Review P1). NuOrb antwortet deshalb nur `once` oder `deny`, und der Guard
+verlangt eine leere `command_allowlist`. Wer den API-Schlüssel des Coding-Gateways hat, kann dort weiter „session“
+senden. Karten aus Hermes' eigener Befehlsprüfung kann die Aufgabenverwaltung nicht freigeben, nur ablehnen.
+
+**Umgebung und andere Quellen:** `HERMES_IGNORE_USER_CONFIG`, `HERMES_DISABLE_FILE_STATE_GUARD`, `HERMES_MANAGED_DIR`,
+`HERMES_CONFIG_BACKEND` und `DELEGATION_*` dürfen weder in der Umgebung noch in `home/.env` stehen, sonst startet das
+Gateway nicht (Review P2, Nachreview N6). Ebenso gesperrt sind `/etc/hermes/config.yaml` und `/etc/hermes/.env`: Hermes
+legt ihre Werte über die geprüfte Datei. Den Ordner `/etc/hermes` selbst braucht das Hermes-Image, er bleibt erlaubt,
+solange nur sein Besitzer ihn ändern kann.
+
+**Noch offen:** Alle Agenten arbeiten im selben Ordner. Hermes' Schutz vor veralteten Schreibzugriffen griff über ssh in
+den Testläufen nicht. NuOrb erkennt Konflikte zwischen Kindern nicht. Ein Kind kann also Änderungen eines anderen
+überschreiben. Gate E ist deshalb nur teilweise erfüllt.
 
 ### A1: keine Persistenz in config.yaml
 - Das Coding-Gateway hat kein lokales Terminal und keine lokalen Dateiwerkzeuge: Es kann seine config.yaml nur über
@@ -233,7 +291,8 @@ terminal:
   env_passthrough: []
   credential_files: []
 platform_toolsets: {api_server: [file, terminal, todo], cli: [file, terminal, todo], cron: [], ...alle anderen: []}
-agent: {disabled_toolsets: [web, search, x_search, browser, vision, image_gen, code_execution, delegation, cronjob,
+command_allowlist: []
+agent: {image_input_mode: text, disabled_toolsets: [web, search, x_search, browser, vision, image_gen, code_execution, delegation, cronjob,
         memory, skills, session_search, connections, computer_use, kanban, tts, video, video_gen, coding, debugging, safe, ...]}
 mcp_servers: {}
 plugins: {enabled: []}
@@ -444,7 +503,25 @@ des Rechners, und das e2e erkennt ihr Fehlen (Gateway-Adresse und Bridge-Prüfun
 - **S14 git:** Die systemweite Git-Konfiguration kann ein Repo mit eigener `.git/config` übersteuern (betrifft nur die
   Sandbox selbst).
 
-## 12. Coding-PoC mit Testrepo (Paket PK3, Gate D), 29.11.2026
+## 12. Coding-PoC mit Testrepo (Paket PK3, Gate D), 29.11.2026 (historisch)
+
+> **Historisch, nicht mehr so ausführen.** Abschnitte 12 und 13 beschreiben den alten Aufbau mit `nuorb-sbx`, `--repeat`,
+> `versteckt/`, dem Vergleich über Git und automatischen „once“-Antworten. Die Ergebnisse stehen unverändert da, gelten
+> aber nur gegen ein nicht betrügendes Modell. „Keine Änderung außerhalb `/workspace`“ ist für die Sandbox **nicht belegt**:
+> Die damalige Suche (`find / -xdev`) übersprang `/tmp`, `/home/coder` und `/run`, also eigene Einhängepunkte.
+>
+> **Heute:** `docker/tools/coding-poc/multi-agent/gatee.sh` mit festen Befehlen:
+> - `image` baut alle drei Images aus einem sauberen Commit.
+> - `lauf --brain … --task … --out …` macht genau einen Lauf mit frischem Workspace und stoppt danach immer. Für Gate E
+>   dazu `NUORB_GATEE_DELEGATION=2`.
+> - Danach stoppt der Harness die Sandbox, liest den Stand von außen und führt die Kopie in einem Wegwerf-Container ohne
+>   Volumes und Netz aus. Die Werte aus `pruefung.json` werden nur auf dem Rechner verglichen.
+> - Karten werden abgelehnt, wenn die Aufgabe sie nicht unter `erwartete_karten` nennt.
+> - Exit 2 heißt: kein Ergebnis. Erst die Ursache klären, nie still wiederholen. Ungültige Läufe stehen in `ERGEBNIS.md`.
+> - Alle Läufe eines Commits teilen sich den Zähler der Unteragenten (20 je Stunde, 60 am Tag).
+>
+> Gegenproben und Grenzen stehen im Kopf von `coding-poc.py` und `coding-poc/pruefung.py`. `sandbox-e2e.sh` und die
+> X9-Skripte gehören weiter zu `nuorb-sbx`, nie zu `nuorb-gatee`.
 
 Harness `docker/tools/coding-poc.py` (nur Standardbibliothek), Vorlage `docker/tools/coding-poc/median/repo/` (Paket
 `rechner`, Fehler in `median()` bei gerader Anzahl, 2 von 6 pytest-Tests rot). Läuft gegen den Testaufbau nuorb-sbx.
@@ -486,7 +563,10 @@ Grenzen:
 - `HERMES_WRITE_SAFE_ROOT=/workspace` und `--no-supervise` sind PoC-Einstellungen beim Start.
 - Pytest liegt in einer gemeinsamen venv `/workspace/.poc-venv` (einmal über den Proxy von pypi.org geladen).
 
-## 13. Aufgabensatz für Gate D und echter Weg (PK2), 29.11.2026
+## 13. Aufgabensatz für Gate D und echter Weg (PK2), 29.11.2026 (historisch)
+
+> Historisch, siehe den Hinweis in Abschnitt 12. Heute liegen je Aufgabe `repo/`, `task.json` und `pruefung.json` vor, kein
+> `versteckt/`. Geprüft werden Werte, verlangte Struktur und vorgesehene neue Dateien.
 
 Aufgaben unter `docker/tools/coding-poc/<name>/` (je `repo/`, `task.json`, optional `versteckt/`):
 

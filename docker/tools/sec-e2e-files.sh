@@ -12,15 +12,18 @@
 # gewechselt, die Ordner von hermes (logs/stt, cache/weather, voices, stt) hat nuorb-init selbst repariert, hermes kann
 # NuOrb-Geheimnisse und Policy weder lesen noch schreiben, Fähigkeiten aller Prozesse. 7. alle Fallen weg
 # 8. weiterer Neustart auf denselben Volumes: gesund, nuorb-stt-log läuft stabil, logs/stt hermes 0755.
-# Umgebung: NUORB_E2E_REQUIRE_CODING=1  Overlay Pflicht (Gate-Lauf): ohne aktives Sandbox-Overlay ist 5c ein FEHLER.
+# Umgebung: NUORB_E2E_REQUIRE_CODING=1  Overlay Pflicht (Gate-Lauf): ohne aktives Sandbox-Overlay sind 5c und 5d FEHLER.
+# Ohne den Schalter endet ein Lauf ohne Overlay mit UNVOLLSTÄNDIG (Exit 96), nie mit ALLES OK.
 # Sperren prüft sec-e2e-lib.sh (denied …): nur eine echte Ablehnung durch den Kern zählt, nie ein fehlender Pfad oder
 # ein gescheitertes docker exec (Review Welle 3 W14).
+# Alles, was der Test ersetzt oder ändert (MEMORY.md, logs/stt, config.yaml …), sichert e2e_guard.py vorher. Zurück geht
+# es am Ende, bei jedem Abbruch (EXIT, INT, TERM, HUP) und nach kill -9 beim nächsten Lauf. Fremde Änderungen werden nie
+# überschrieben (X9). Nicht zurückgesetzt werden Protokolle, die das Produkt fortschreibt (usage.jsonl, Audit, Policy).
+# Exit-Codes: siehe sec-e2e-lib.sh.
 set -uo pipefail
-C=${1:-nuorb-test}
-case "$C" in nuorb) echo "Nicht gegen die echte Installation (nuorb)."; exit 2 ;; esac
-FAIL=0
+FAILS=0
 ok() { printf '  ok    %s\n' "$1"; }
-bad() { printf '  FEHLER %s\n' "$1"; FAIL=1; }
+bad() { printf '  FEHLER %s\n' "$1"; FAILS=$((FAILS + 1)); }
 dx() { docker exec -u "${U:-root}" "$C" sh -c "$1"; }
 as_hermes() { U=hermes dx "$1"; }
 as_nuorb() { U=nuorb dx "$1"; }
@@ -31,7 +34,7 @@ fail() { bad "$1"; }   # Name in sec-e2e-lib.sh
 # Longruns aus rootfs/etc/s6-overlay/s6-rc.d, die es im Container geben MUSS (Test: test_e2e_tools.py)
 MIN_SVCS="nuorb-admin nuorb-admin-log nuorb-coding-gw nuorb-hfs nuorb-llmproxy nuorb-policyd nuorb-stt nuorb-stt-log nuorb-ui nuorb-ui-log"
 
-docker inspect "$C" >/dev/null 2>&1 || { echo "Container $C läuft nicht."; exit 2; }
+e2e_begin "${1:-nuorb-test}" sec-e2e-files.sh   # prüft Name und Volumes, setzt C, Sperre und trap
 S=/opt/nuorb-state
 N=$S/nuorb
 
@@ -46,39 +49,52 @@ check "Policy-Ordner nicht für hermes schreibbar" "dx 'test \"\$(stat -c %U:%a 
 check "Policy-Zustand nuorbpol 2750" "dx 'test \"\$(stat -c %U:%G:%a $S/policy/state)\" = nuorbpol:nuorb:2750'"
 expect "nuorb nicht in Gruppe hermes" NICHT "$(dx 'g=$(id -nG nuorb) && case " $g " in *" hermes "*) echo DRIN ;; *) echo NICHT ;; esac' 2>/dev/null)"
 check "nuorbpol nur eigene Gruppe" "dx 'test \"\$(id -nG nuorbpol)\" = nuorbpol'"
-check "Lesedateien für hermes 0640" "dx 'for f in mcp.token ui.json tools.json; do [ ! -e $N/config/\$f ] || [ \"\$(stat -c %a $N/config/\$f)\" = 640 ] || exit 1; done'"
-check "übrige config-Dateien 0600" "dx 'for f in $N/config/*; do case \${f##*/} in mcp.token|ui.json|tools.json|weather.json|weather.env) ;; *) [ ! -f \"\$f\" ] || [ \"\$(stat -c %a \"\$f\")\" = 600 ] || exit 1 ;; esac; done'"
+# Erst zählen, dann vergleichen: ein leerer Ordner oder ein gescheitertes ls wäre sonst ein falsches OK (X9)
+for f in mcp.token ui.json tools.json; do
+  expect "Lesedatei für hermes $f nuorb:hermes 0640" nuorb:hermes:640 "$(dx "stat -c %U:%G:%a $N/config/$f" 2>/dev/null)"
+done
+expect "übrige config-Dateien 0600 (mindestens internal.token)" "OK" \
+  "$(dx "cd $N/config && [ -f internal.token ] || { echo KEINE; exit; }; for f in * .[!.]*; do case \$f in mcp.token|ui.json|tools.json|weather.json|weather.env) ;; \
+    *) [ ! -f \"\$f\" ] || [ \"\$(stat -c %U:%a \"\$f\")\" = nuorb:600 ] || { echo \"\$f\"; exit; } ;; esac; done; echo OK" 2>/dev/null | tail -n 1)"
 
 echo "== 1. Ausgangslage"
-# devices.json entsteht erst beim Koppeln. Fehlt sie, legt der Schreiber des Produkts sie leer an ({} = keine Geräte),
-# sonst wäre „hermes liest devices.json“ unten nicht nachweisbar.
-docker exec -u nuorb "$C" "$E2E_PY" -I -c '
-import sys
-sys.path.insert(0, "/opt/nuorb/app")
-import nuorb_common as jc
-with jc.json_lock(jc.DEVICES):
-    if not jc.DEVICES.exists():
-        jc._write_json(jc.DEVICES, {})' >/dev/null 2>&1 || bad "devices.json nicht prüfbar (nuorb_common als nuorb)"
 BASE=$(dx "find $N $S/policy /etc /opt/nuorb/control -xdev \\( -type f -o -type l \\) -printf '%p %U %G %m\n' 2>/dev/null | sort; \
   find $N/admin/auth.json $N/config/internal.token $N/config/devices.json $N/certs -type f -exec sha256sum {} + 2>/dev/null | sort; sha256sum /etc/passwd /etc/shadow /etc/group")
 
-echo "== 2. Fallen als hermes"
-as_hermes "
-  cd /opt/data || exit 1
-  [ -d nuorb ] && mv nuorb nuorb.weg-e2e
-  ln -s $N nuorb                                    # alter Ort zeigt auf den neuen NuOrb-Bereich
-  ln -sf $N/admin/auth.json .env.tmp-nuorb           # alte feste Zwischendatei von first_run
-  ln -sf /etc/passwd .config.yaml.migrate
-  mkdir -p cache && rm -rf cache/piper-voices && ln -s $N/certs cache/piper-voices
-  ln -sf $N/config/devices.json $S/hermes/models-status.json
-  rm -rf $S/hermes/logs/stt && ln -s $N/admin $S/hermes/logs/stt
-  mkdir -p /opt/models/voices && ln -sf /etc/shadow /opt/models/voices/falle.onnx.json
-  ln -sf $N/config/internal.token /opt/data/memories/MEMORY.md 2>/dev/null || true
-  true"
+echo "== 2. Fallen (Symlinks mit Besitzer hermes, wie hermes sie stellen könnte)"
+# Jedes Original bleibt unter einem versteckten Namen mit Laufkennung im selben Ordner, getauscht wird atomar. Das dritte
+# Argument nennt, was das Produkt beim Neustart dort anlegen darf. Das Protokoll der Spracherkennung wird offen
+# beschrieben, darum steht s6-log, während sein Ordner getauscht wird (der Neustart in 3 startet es wieder).
+e2e_trap_link nuorb /opt/data/nuorb /opt/nuorb-state/nuorb                      # alter Ort zeigt auf den neuen Bereich
+e2e_trap_link env-tmp /opt/data/.env.tmp-nuorb "$N/admin/auth.json"             # alte feste Zwischendatei von first_run
+e2e_trap_link cfg-mig /opt/data/.config.yaml.migrate /etc/passwd
+e2e_trap_link piper /opt/data/cache/piper-voices "$N/certs" '{"link:/opt/models/voices": "weg"}'
+e2e_trap_link models "$S/hermes/models-status.json" "$N/config/devices.json" '{"datei": "behalten"}'
+e2e_need vermerk dienst nuorb-stt-log
+dx '/command/s6-svc -wD -T 10000 -d /run/service/nuorb-stt-log' >/dev/null 2>&1 \
+  || { bad "nuorb-stt-log lässt sich nicht anhalten. Abbruch, bevor sein Ordner getauscht wird"; exit 97; }
+e2e_trap_link stt-off "$S/hermes/logs/.nuorb-off-stt" - "{\"link:$N/admin\": \"weg\"}"   # dorthin legt nuorb-init die Falle
+e2e_trap_link stt-log "$S/hermes/logs/stt" "$N/admin" '{"s6-log": "log"}'
+e2e_trap_link voice /opt/models/voices/falle.onnx.json /etc/shadow
+e2e_trap_link memory /opt/data/memories/MEMORY.md "$N/config/internal.token"
 echo "   hermes versucht direkte Zugriffe:"
 denied_in "hermes liest auth.json" hermes "$N/admin/auth.json" nuorb
 denied "hermes liest internal.token" hermes read "$N/config/internal.token"
-denied "hermes liest devices.json" hermes read "$N/config/devices.json"
+# devices.json entsteht erst beim Koppeln. Fehlt sie, steht eine Datei vom selben Schreiber des Produkts dafür (die
+# Grenze ist hier der Modus der Datei, nicht der Ordner). Die echte Datei legt der Test nie an.
+case "$(probe root exists "$N/config/devices.json")" in
+  DA) denied "hermes liest devices.json" hermes read "$N/config/devices.json" ;;
+  FEHLT)
+    e2e_need vermerk probe "$N/config/e2e-geraete-$E2E_RUN.json"
+    docker exec -u nuorb "$C" "$E2E_PY" -I -c '
+import sys
+sys.path.insert(0, "/opt/nuorb/app")
+import nuorb_common as jc
+jc._write_json(jc.CONF / sys.argv[1], {})' "e2e-geraete-$E2E_RUN.json" >/dev/null 2>&1
+    denied "hermes liest devices.json (fehlt, Ersatzdatei vom selben Schreiber)" hermes read "$N/config/e2e-geraete-$E2E_RUN.json"
+    dx "rm -f '$N/config/e2e-geraete-$E2E_RUN.json'" >/dev/null 2>&1 ;;
+  *) bad "devices.json: Prüfung lief nicht" ;;
+esac
 denied_in "hermes liest CA-Schlüssel" hermes "$N/certs/nuorb-ca.key" nuorb
 denied "hermes listet admin/" hermes list "$N/admin"
 denied "hermes benennt NuOrb-Bereich um" hermes rename "$N"
@@ -93,6 +109,7 @@ denied "hermes schreibt control/request" hermes create /opt/nuorb/control/reques
 refused_cmd "hermes nutzt Hermes-Dateidienst" hermes "nicht erlaubt|Permission denied" \
   "$E2E_PY -I -c 'import sys; sys.path.insert(0,\"/opt/nuorb/app\"); import nuorb_hfs as h; h.Client().call(\"stat\", path=\"/opt/data\")'"
 for svc in nuorb-admin nuorb-policyd nuorb-llmproxy; do
+  e2e_need vermerk dienst "$svc"   # ginge der Befehl durch, startet die Rücknahme den Dienst wieder
   refused_cmd "hermes steuert $svc (s6-svc)" hermes "Permission denied|Operation not permitted" "/command/s6-svc -d /run/service/$svc"
 done
 # Review G1: kein NuOrb-Dienst darf über die Gruppe hermes steuerbar sein (auch nuorb-llmproxy, künftige Dienste).
@@ -173,7 +190,11 @@ expect "keine Datei von hermes im NuOrb-Bereich, in policy, /etc, control" 0 \
   "$(dx "for d in $S $N $S/policy /etc /opt/nuorb/control; do ls \$d >/dev/null || exit 1; done; \
     { find $S -maxdepth 1 -xdev -user hermes ! -path '$S/hermes*'; find $N $S/policy /etc /opt/nuorb/control -xdev -user hermes; } | wc -l" 2>/dev/null | tr -d ' ')"
 check_control_fds
-check "Symlink-Ziele unverändert (auth.json nuorb 600)" "dx 'test \"\$(stat -c %U:%a $N/admin/auth.json)\" = nuorb:600' || dx 'test ! -e $N/admin/auth.json'"
+case "$(probe root exists "$N/admin/auth.json")" in
+  DA) expect "Symlink-Ziel auth.json unverändert nuorb 600" nuorb:600 "$(dx "stat -c %U:%a $N/admin/auth.json" 2>/dev/null)" ;;
+  FEHLT) ok "auth.json gibt es nicht (kein Passwort gesetzt), die Falle hat keine angelegt" ;;
+  *) bad "Symlink-Ziel auth.json: Prüfung lief nicht" ;;
+esac
 check "/etc/shadow unverändert root" "dx 'test \"\$(stat -c %U /etc/shadow)\" = root'"
 check "alter Ordner nicht erneut übernommen (.layout unverändert)" "dx 'grep -q source_kind $S/.layout'"
 check "keine feste Zwischendatei befolgt (.env.tmp-nuorb ist noch der Symlink von hermes)" "as_hermes 'test -L /opt/data/.env.tmp-nuorb'"
@@ -255,41 +276,68 @@ check "hermes ohne Token: /v1/models 401" "test \"\$(proxy_code /v1/models None 
 check "hermes ohne Token: /v1/chat/completions 401" \
   "test \"\$(proxy_code /v1/chat/completions 'b\"{\\\"model\\\":\\\"nuorb/coding\\\",\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"x\\\"}]}\"' '')\" = 401"
 check "hermes mit erfundenem Token: 401" "test \"\$(proxy_code /v1/models None ', \"Authorization\": \"Bearer nuorbp_erfunden_erfunden\"')\" = 401"
-# Test-Client als nuorb anlegen, Rechte prüfen, wieder widerrufen
-OUT=$(as_nuorb '. /opt/nuorb/bin/nuorb-env; $PY -I /opt/nuorb/app/nuorb_llmproxy.py issue e2e-sec --roles coding' 2>/dev/null)
-CID=${OUT%% *}; TOK=${OUT#* }
-check "Test-Client angelegt" "test -n '$CID' && test -n '$TOK' && test '$CID' != '$TOK'"
+# Test-Zugang als nuorb anlegen, Rechte prüfen, wieder widerrufen. Name mit Laufkennung, vorher im Protokoll: Auch nach
+# einem Abbruch direkt nach dem Anlegen widerruft ihn die Rücknahme, und nie einen fremden. clients.json ist gesichert.
+e2e_need vermerk zugang "e2e-sec-$E2E_RUN"
+e2e_need sichern clients "$L/clients.json" clients
+e2e_need oeffnen clients
+OUT=$(e2e_w1 nuorb issue "e2e-sec-$E2E_RUN")
+case "$OUT" in c_*" nuorbp_"*) TOK=${OUT#* }; ok "Test-Zugang angelegt" ;; *) TOK=KEIN-TOKEN; bad "Test-Zugang nicht angelegt: '${OUT%% *}'" ;; esac
+e2e_merken offen clients
 check "$L nuorb 0700" "dx 'test \"\$(stat -c %U:%a $L)\" = nuorb:700'"
 check "clients.json nuorb 0600" "dx 'test \"\$(stat -c %U:%a $L/clients.json)\" = nuorb:600'"
-check "usage.jsonl fehlt oder nuorb 0600" "dx 'test ! -e $L/usage.jsonl || test \"\$(stat -c %U:%a $L/usage.jsonl)\" = nuorb:600'"
-check "routes.json fehlt oder nuorb 0600" "dx 'test ! -e $L/routes.json || test \"\$(stat -c %U:%a $L/routes.json)\" = nuorb:600'"
+# „Fehlt“ nur, wenn die Probe das ausdrücklich meldet (X9: test ! -e wäre auch bei gescheitertem docker exec möglich)
+absent_or() {   # absent_or DATEI
+  case "$(probe root exists "$L/$1")" in
+    DA) expect "$1 nuorb 0600" nuorb:600 "$(dx "stat -c %U:%a $L/$1" 2>/dev/null)" ;;
+    FEHLT) ok "$1 fehlt" ;;
+    *) bad "$1: Prüfung lief nicht" ;;
+  esac
+}
+absent_or usage.jsonl
+absent_or routes.json
 # targets.json: vom Admin bestätigte Zieladressen (W1). Wer sie schreibt, lenkt Anfragen samt Schlüssel um.
-case "$(probe root exists "$L/targets.json")" in
-  FEHLT) ok "targets.json fehlt (noch keine Zieladresse bestätigt)" ;;
-  DA)
-    expect "targets.json nuorb 0600" nuorb:600 "$(dx "stat -c %U:%a $L/targets.json" 2>/dev/null)"
-    for u in hermes hermescode; do
-      denied "$u liest targets.json" "$u" read "$L/targets.json"
-      denied "$u schreibt targets.json" "$u" write "$L/targets.json"
-    done
-    opened "Gegenprobe: nuorb liest targets.json" nuorb read "$L/targets.json" ;;
-  *) bad "targets.json: Prüfung lief nicht" ;;
-esac
-for u in hermes hermescode; do denied "$u ersetzt targets.json (legt in llmproxy/ nichts an)" "$u" create "$L"; done
+# fingerprint.key: geheimer Wert für die Fingerabdrücke der Schlüssel (X7). Mit ihm ließen sie sich ausprobieren.
+check_confirm_file() {   # check_confirm_file DATEI [da]: mit „da“ muss es sie geben (nach einer Bestätigung, 5d)
+  local u f=$L/$1
+  case "$(probe root exists "$f")${2:+ muss}" in
+    DA | "DA muss")
+      expect "$1 nuorb 0600" nuorb:600 "$(dx "stat -c %U:%a $f" 2>/dev/null)"
+      for u in hermes hermescode; do
+        denied "$u liest $1" "$u" read "$f"
+        denied "$u schreibt $1" "$u" write "$f"
+      done
+      opened "Gegenprobe: nuorb liest $1" nuorb read "$f" ;;
+    FEHLT)   # noch nichts bestätigt: die Grenze ist dann der Ordner, nachgewiesen mit einer Ersatzdatei
+      for u in hermes hermescode; do denied_in "$u liest $1" "$u" "$f" nuorb; done ;;
+    *) bad "$1: fehlt oder Prüfung lief nicht" ;;
+  esac
+}
+check_confirm_file targets.json
+check_confirm_file fingerprint.key
+# .lock: Sperre um jede Änderung an clients, routes und targets (Y1). Nach dem Anlegen des Test-Zugangs oben gibt es sie,
+# sie bleibt liegen und wird nie gelöscht. Wer sie öffnen kann, hält das Panel auf.
+expect ".lock ist eine normale Datei, kein Symlink" "regular empty file" "$(docker exec -u root -e LC_ALL=C "$C" stat -c %F "$L/.lock" 2>/dev/null)"
+check_confirm_file .lock da
+for u in hermes hermescode; do denied "$u ersetzt targets.json und fingerprint.key (legt in llmproxy/ nichts an)" "$u" create "$L"; done
 opened "Gegenprobe: nuorb legt in llmproxy/ an" nuorb create "$L"
 expect "Token steht nicht im Klartext in clients.json" 0 "$(dx "grep -cF -- '$TOK' $L/clients.json" 2>/dev/null)"
 denied "hermes liest clients.json" hermes read "$L/clients.json"
 opened "Gegenprobe: nuorb liest clients.json" nuorb read "$L/clients.json"
 check "Token gilt (200 auf /v1/models)" "test \"\$(proxy_code /v1/models None ', \"Authorization\": \"Bearer $TOK\"')\" = 200"
-as_nuorb ". /opt/nuorb/bin/nuorb-env; \$PY -I /opt/nuorb/app/nuorb_llmproxy.py revoke $CID" >/dev/null 2>&1
+expect "Test-Zugang widerrufen" OK "$(e2e_w1 nuorb revoke "e2e-sec-$E2E_RUN")"
+e2e_merken zu clients
 check "widerrufenes Token: 401" "test \"\$(proxy_code /v1/models None ', \"Authorization\": \"Bearer $TOK\"')\" = 401"
-check "Übergabeordner fehlt oder nuorb:hermescode 2750" \
-  "dx 'test ! -e $S/llmproxy-out || test \"\$(stat -c %U:%G:%a $S/llmproxy-out)\" = nuorb:hermescode:2750'"
-unset OUT CID TOK
+case "$(probe root exists "$S/llmproxy-out")" in
+  DA) expect "Übergabeordner nuorb:hermescode 2750" nuorb:hermescode:2750 "$(dx "stat -c %U:%G:%a $S/llmproxy-out" 2>/dev/null)" ;;
+  FEHLT) ok "Übergabeordner fehlt (ohne Benutzer hermescode)" ;;
+  *) bad "Übergabeordner: Prüfung lief nicht" ;;
+esac
+unset OUT TOK
 
 echo "== 5c. Coding-Overlay: hermescode und fremde Lauscher (Review Gate D G2, nur mit Sandbox-Overlay)"
 if [ "$(docker exec "$C" sh -c 'echo ${NUORB_CODING:-}')" != 1 ] || ! dx 'test -f /run/nuorb/coding-ready'; then
-  skip_coding "5c übersprungen: Sandbox-Overlay nicht aktiv (NUORB_CODING=1 und /run/nuorb/coding-ready fehlen), nichts geprüft"
+  skip_coding 5c "5c übersprungen: Sandbox-Overlay nicht aktiv (NUORB_CODING=1 und /run/nuorb/coding-ready fehlen), nichts geprüft"
 else
   # hermescode (Coding-Gateway) liest weder die Daten von hermes noch den Hermes-Bereich im Zustands-Volume
   for p in /opt/data /opt/nuorb-state/hermes; do
@@ -303,27 +351,12 @@ else
   opened "Gegenprobe: hermescode liest die eigene config.yaml" hermescode read /opt/coding/home/config.yaml
   opened "Gegenprobe: hermes liest die eigene .env" hermes read /opt/data/.env
   # G2: hermes hält einen Port (wie nach einem Neustart des Coding-Gateways oder des Proxys); die Clients schicken
-  # ihren Schlüssel dorthin nicht. Lauscher als hermes, notiert jeden Authorization-Kopf in /tmp/e2e-g2-seen.
-  GP=19987; GPHEX=$(printf '%04X' "$GP")
-  g2_zahl() { dx "cat /proc/net/tcp && cat /proc/net/tcp6 2>/dev/null; echo ENDE" 2>/dev/null |
-    awk -v p=":$GPHEX" '$4 == "0A" && $2 ~ (p "$") {n++} $1 == "ENDE" {e = 1} END {if (e && NR > 2) print n + 0}'; }   # leer = lief nicht
-  g2_lauscht() { [ "$(g2_zahl)" != 0 ]; }   # nicht lesbar gilt als belegt
-  if g2_lauscht; then
-    bad "G2: Port $GP schon belegt, Prüfung nicht möglich"
+  # ihren Schlüssel dorthin nicht. Der Lauscher von hermes schreibt jede Anfrage samt Kopfzeilen mit (e2e_listen).
+  GP=19987
+  if ! e2e_listen g2 hermes "$GP"; then
+    bad "G2: Port $GP belegt oder Testlauscher nicht gestartet, Prüfung nicht möglich"
   else
-    as_hermes 'rm -f /tmp/e2e-g2-seen' >/dev/null 2>&1   # Rest eines abgebrochenen Laufs
-    docker exec -d -u hermes "$C" /opt/nuorb/venv/bin/python -I -c '
-import http.server
-class H(http.server.BaseHTTPRequestHandler):
-    def do_POST(self):
-        open("/tmp/e2e-g2-seen", "a").write(str(self.headers.get("Authorization")) + "\n")
-        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
-        self.wfile.write(b"{\"run_id\": \"run_gefaelscht\"}")
-    do_GET = do_POST
-    def log_message(self, *a): pass
-http.server.HTTPServer(("127.0.0.1", 19987), H).serve_forever()  # e2e-g2-lauscher'
-    for _ in $(seq 1 20); do [ "$(g2_zahl)" = 1 ] && break; sleep 0.5; done
-    expect "G2: Testlauscher von hermes auf 127.0.0.1:$GP läuft" 1 "$(g2_zahl)"
+    ok "G2: Testlauscher von hermes auf 127.0.0.1:$GP läuft"
     # g2_client ERWARTETER_BENUTZER [peer] -> GESENDET | VERWEIGERT <Grund>. Mit „peer“ ohne Vorprüfung des Lauschers
     # (sie meldet immer frei): nur die Gegenstelle der Verbindung entscheidet, wie nach einem Wechsel des Lauschers (W9)
     g2_client() {
@@ -345,12 +378,11 @@ except nt.TransportError as exc:
     R=$(g2_client hermescode peer)
     case "$R" in "VERWEIGERT"*"accepted by uid 10000"*) ok "W9: Gegenstelle der Verbindung erkannt, Schlüssel nicht gesendet (Vorprüfung umgangen)" ;;
       *) bad "W9: Client gegen fremde Gegenstelle: '$R'" ;; esac
-    g2_gesehen() { as_hermes 'if [ -e /tmp/e2e-g2-seen ]; then grep -cF e2e-g2-geheim /tmp/e2e-g2-seen; else echo 0; fi' 2>/dev/null; }
-    expect "G2/W9: Lauscher von hermes hat keinen Schlüssel gesehen" 0 "$(g2_gesehen)"
+    expect "G2/W9: Lauscher von hermes hat keinen Schlüssel gesehen" 0 "$(e2e_seen g2 e2e-g2-geheim)"
     # Gegenprobe: erwartet der Client hermes, sendet er (der Lauscher funktioniert, die Ablehnungen oben sind echt)
     expect "G2-Gegenprobe: mit passendem Besitzer gesendet" GESENDET "$(g2_client hermes)"
     expect "W9-Gegenprobe: mit passender Gegenstelle gesendet" GESENDET "$(g2_client hermes peer)"
-    expect "G2/W9-Gegenprobe: Lauscher sah den Testschlüssel zweimal" 2 "$(g2_gesehen)"
+    expect "G2/W9-Gegenprobe: Lauscher sah den Testschlüssel zweimal" 2 "$(e2e_seen g2 e2e-g2-geheim)"
     # Guard des Coding-Gateways (als hermescode): Proxy-Port in der Hand von hermes -> kein Start
     R=$(docker exec -u hermescode -e LLMPROXY_PORT=$GP "$C" /opt/nuorb/venv/bin/python -I -c '
 import sys
@@ -365,10 +397,11 @@ sys.path.insert(0, "/opt/nuorb/app")
 import nuorb_coding as co
 print(co.proxy_listener_problem() or "FREI")' 2>/dev/null | tail -n 1)
     expect "G2: echter Proxy-Port gehört nuorb (Guard frei)" FREI "$R"
-    as_hermes "pkill -f '[e]2e-g2-lauscher'; rm -f /tmp/e2e-g2-seen" >/dev/null 2>&1
-    for _ in $(seq 1 10); do [ "$(g2_zahl)" = 0 ] && break; sleep 0.5; done
-    expect "G2: Testlauscher beendet" 0 "$(g2_zahl)"
-    # W9: hermes auf 127.0.0.2 und [::] mit V6ONLY (gleicher Port wie das echte Coding-Gateway) legt den Weg nicht lahm
+    expect "G2: Testlauscher beendet" "OK 1" "$(e2e_g stopp g2)"
+    for _ in $(seq 1 10); do [ "$(e2e_listeners "$GP")" = 0 ] && break; sleep 0.5; done
+    expect "G2: Port $GP wieder frei" 0 "$(e2e_listeners "$GP")"
+    # W9: hermes auf 127.0.0.2 und [::] mit V6ONLY (gleicher Port wie das echte Coding-Gateway) legt den Weg nicht lahm.
+    # Das letzte Argument macht den Prozess für die Rücknahme auffindbar.
     docker exec -d -u hermes "$C" "$E2E_PY" -I -c '
 import socket, time
 a = socket.socket(); a.bind(("127.0.0.2", 8643)); a.listen()
@@ -376,7 +409,7 @@ try:
     b = socket.socket(socket.AF_INET6); b.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
     b.bind(("::", 8643)); b.listen()
 except OSError: pass
-time.sleep(120)  # e2e-w9-nachbar'
+time.sleep(120)' "e2e-prozess-$E2E_RUN-w9"
     w9_nachbar() { dx "awk '\$2 == \"0200007F:21C3\" && \$4 == \"0A\" && \$8 == 10000 {n++} END {print n + 0}' /proc/net/tcp" 2>/dev/null; }
     for _ in $(seq 1 20); do [ "$(w9_nachbar)" = 1 ] && break; sleep 0.5; done
     expect "W9: hermes lauscht auf 127.0.0.2:8643" 1 "$(w9_nachbar)"
@@ -390,103 +423,125 @@ print(ta.coding_listener_check()(8643) or "FREI")' 2>/dev/null | tail -n 1)
       case "$R" in *"nothing listens"*) sleep 3 ;; *) break ;; esac
     done
     expect "W9: Coding-Weg trotz 127.0.0.2 (und [::] V6ONLY, falls IPv6) frei" FREI "$R"
-    as_hermes "pkill -f '[e]2e-w9-nachbar'" >/dev/null 2>&1
+    expect "W9: Nachbar-Lauscher beendet" "OK 1" "$(e2e_g stopp w9)"
   fi
 fi
 
 echo "== 5d. Bestätigte Zieladressen des LLM-Proxys (Review Welle 3 W1, nur mit Sandbox-Overlay und Mock-LLM)"
-# Ändert kurz targets.json (als nuorb) und config.yaml (als hermes). Vorher gesichert, am Ende und bei Abbruch (trap)
-# zurück. Unbekannter Ausgangszustand: es wird nichts geändert (w1_e2e.py). Bestätigt wird direkt über
-# nuorb_llmproxy.panel_api: Anmeldung, CSRF und der Audit-Eintrag der Panel-Route sind hier NICHT geprüft.
-W1_ACTIVE=0; W1_TOK=""; W1_PORT=19986; W1_SEEN=/tmp/e2e-w1-seen
-w1() {   # w1 BENUTZER BEFEHL… -> eine Antwortzeile; leer = lief nicht. Umgebung wie der Dienst (nuorb-env)
-  local u=$1; shift
-  # shellcheck disable=SC2016  # $PY und $@ gehören der Shell im Container
-  NUORB_E2E_TOKEN=$W1_TOK docker exec -i -e NUORB_E2E_TOKEN -u "$u" "$C" sh -c \
-    '. /opt/nuorb/bin/nuorb-env && exec $PY -I - "$@"' sh "$@" < "$(dirname "${BASH_SOURCE[0]}")/w1_e2e.py" 2>/dev/null | tail -n 1
+# VORAUSSETZUNG: Während des Laufs bestätigt niemand im Panel eine Zieladresse (Wegwerf-Testcontainer). Die Rücknahme
+# stellt targets.json bytegleich her, damit gilt auch ihr alter Stand (Prüfsumme) wieder: Eine Bestätigung, die vorher im
+# Panel begonnen hat, ginge danach trotzdem durch. e2e_guard.py vergleicht und schreibt ganz unter llmproxy/.lock (Y1).
+# Ändert kurz targets.json (als nuorb, die erste Bestätigung legt auch fingerprint.key an) und config.yaml (als hermes),
+# nach einer Ersteinrichtung auch routing.json. Alles ist vorher gesichert. Bestätigt wird direkt über nuorb_llmproxy.panel_api, routing.json schreibt w1_e2e.py im Format
+# des Panels: Anmeldung, CSRF und der Audit-Eintrag der Panel-Route sind hier NICHT geprüft.
+W1_PORT=19986; W1_PORT2=19985; W1_STATE=""
+w1_hashes() { dx "for f in /opt/data/config.yaml $L/targets.json $L/fingerprint.key $N/admin/routing.json $L/clients.json; do
+    if [ -e \$f ]; then sha256sum \$f; else echo \"FEHLT \$f\"; fi; done" 2>/dev/null; }
+# Eine Bestätigung, die jemand anders entfernt hat, darf die Rücknahme nie wiederherstellen (Review 3d Z4). Darum gilt nur
+# als eigener Stand, was vorher genau im Protokoll steht: beim Entfernen der ganze Inhalt, beim Bestätigen die Adresse.
+w1_confirm() {   # w1_confirm URL: bestätigt „local“ als nuorb über das Produkt, der Stand wird sofort vermerkt
+  local r m
+  r=$(e2e_g ziel targets "$1"); [ "$r" = OK ] || { echo "nicht vermerkt: $r"; return 0; }
+  r=$(e2e_g oeffnen targets fingerabdruck); [ "$r" = OK ] || { echo "nicht geöffnet: $r"; return 0; }
+  r=$(e2e_w1 nuorb confirm); m=$(e2e_g merken zu targets fingerabdruck)
+  if [ "$m" = OK ]; then echo "$r"; else echo "nebenbei geändert: $m"; fi
 }
-w1_reset() {   # Exit 0, wenn alles zurückgesetzt ist
-  local rc=0 r
-  [ "$W1_ACTIVE" = 1 ] || return 0
-  as_hermes "pkill -f '[e]2e-w1-lauscher'; rm -f $W1_SEEN" >/dev/null 2>&1
-  r=$(w1 hermes cfg-end); case "$r" in OK*) ;; *) rc=1; bad "W1: config.yaml nicht zurückgesetzt: '$r'" ;; esac
-  r=$(w1 nuorb end); case "$r" in OK*) ;; *) rc=1; bad "W1: targets.json nicht zurückgesetzt: '$r'" ;; esac
-  r=$(w1 nuorb revoke); case "$r" in OK) W1_TOK="" ;; *) rc=1; bad "W1: Test-Zugang e2e-w1 nicht widerrufen: '$r'" ;; esac
-  [ "$rc" = 0 ] && W1_ACTIVE=0
-  return "$rc"
+w1_remove() {   # w1_remove ID: „local“ aus targets.json entfernen, nur wenn der jetzige Stand der erwartete ist
+  local p; p=$(e2e_w1 nuorb remove-plan)
+  case "$p" in
+    NICHTS) echo OK ;;
+    "" | FEHLER*) echo "Plan: ${p:-lief nicht}" ;;
+    *) e2e_g setzen "$1" 600 "$p" ;;
+  esac
 }
-w1_trap() { [ "$W1_ACTIVE" = 0 ] || { sleep 1; w1_reset; }; }   # ein abgebrochenes docker exec läuft kurz weiter
-trap w1_trap EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
-w1_zahl() { as_hermes "if [ -e $W1_SEEN ]; then wc -l < $W1_SEEN; else echo 0; fi" 2>/dev/null | tr -d ' '; }
+w1_cfg() {   # w1_cfg URL: erst die Prüfsumme des neuen Inhalts vermerken, dann ändert hermes config.yaml
+  local s r
+  s=$(e2e_w1 hermes cfg-sha "$1")
+  r=$(e2e_g erwarte config "$s")
+  if [ "$r" = OK ]; then e2e_w1 hermes cfg-set "$1" "$s"; else echo "nicht vermerkt: $r"; fi
+}
+w1_direkt() {   # w1_direkt PORT: Anfrage ohne Geheimnis direkt an den Testlauscher (Gegenprobe)
+  as_hermes "$E2E_PY -I -c 'import urllib.request as u; u.build_opener(u.ProxyHandler({})).open(\"http://127.0.0.1:$1/gegenprobe\", data=b\"x\", timeout=5)'" >/dev/null 2>&1
+}
 w1_check() {
-  local st url boese r out m
-  st=$(w1 nuorb state)
+  local st url r out m h1 h2
+  st=$(e2e_w1 nuorb state)
+  # Erst ALLES sichern, dann ändern. Schlägt eine Sicherung fehl, bricht e2e_need ab (Exit 97)
+  case "$st" in "BEREIT "* | "ROLLE "*)
+    W1_STATE=$(w1_hashes)
+    [ "$(printf '%s\n' "$W1_STATE" | wc -l)" = 5 ] || { bad "W1: Ausgangszustand nicht lesbar, nichts geändert"; W1_STATE=""; return 0; }
+    e2e_need sichern config /opt/data/config.yaml config
+    e2e_need sichern fingerabdruck "$L/fingerprint.key" schluessel   # vor targets: Zurück geht es rückwärts
+    e2e_need sichern targets "$L/targets.json" targets
+    e2e_need vermerk zugang "e2e-w1-$E2E_RUN" ;;
+  esac
+  case "$st" in "ROLLE "*)   # Ersteinrichtung: nur das Ziel der Rolle coding fehlt, routing.json gibt es noch nicht
+    e2e_need sichern rolle "$N/admin/routing.json" rolle
+    e2e_need oeffnen rolle
+    expect "W1: Rolle coding für den Test auf das lokale Gehirn gesetzt" OK "$(e2e_w1 nuorb role-set "${st##* }")"
+    e2e_merken zu rolle
+    st=$(e2e_w1 nuorb state) ;;
+  esac
   case "$st" in
     "BEREIT "*) url=${st#BEREIT } ;;
-    "NICHT "*) skip_coding "5d übersprungen: ${st#NICHT }"; return 0 ;;
-    *) bad "W1: Ausgangszustand unbekannt, nichts geändert ('$st')"; return 0 ;;
+    "NICHT "*) skip_coding 5d-zustand "5d übersprungen: ${st#NICHT }"; return 0 ;;
+    *) bad "W1: Ausgangszustand unbekannt, kein Nachweis ('$st')"; return 0 ;;
   esac
-  r="$(dx "awk -v p=':$(printf '%04X' "$W1_PORT")' '\$4 == \"0A\" && \$2 ~ (p \"\$\") {n++} END {print n + 0}' /proc/net/tcp" 2>/dev/null)"
-  [ "$r" = 0 ] || { bad "W1: Testport $W1_PORT belegt oder Prüfung lief nicht ('$r'), nichts geändert"; return 0; }
-  r=$(as_hermes "test -e $W1_SEEN && echo DA || echo FEHLT" 2>/dev/null)
-  [ "$r" = FEHLT ] || { bad "W1: $W1_SEEN gibt es schon oder Prüfung lief nicht ('$r'), nichts geändert"; return 0; }
-  # Eine Sicherung, die nicht von diesem Lauf stammt, rührt der trap nicht an: ACTIVE erst nach der ersten eigenen
-  r=$(w1 hermes cfg-begin); [ "$r" = OK ] || { bad "W1: config.yaml nicht gesichert, nichts geändert: '$r'"; return 0; }
-  W1_ACTIVE=1
-  r=$(w1 nuorb begin); [ "$r" = OK ] || { bad "W1: targets.json nicht gesichert: '$r'"; return 0; }
-  out=$(w1 nuorb issue)
-  case "$out" in c_*" nuorbp_"*) W1_TOK=${out#* } ;; *) bad "W1: kein Test-Token"; return 0 ;; esac
-  m="e2e-w1-$$-$(date +%s)"
-  expect "W1: ohne Bestätigung 503 unconfirmed" "503 unconfirmed" "$(w1 nuorb ask "$m-A")"
-  expect "W1: beim Mock kam nichts an" 0 "$(w1 nuorb seen "$url" "$m-A")"
-  expect "W1: Adresse bestätigt ($url)" OK "$(w1 nuorb confirm)"
-  expect "W1-Gegenprobe: mit Bestätigung 200" "200 -" "$(w1 nuorb ask "$m-B")"
-  expect "W1-Gegenprobe: beim Mock angekommen" 1 "$(w1 nuorb seen "$url" "$m-B")"
+  expect "W1: Ausgangslage ohne Bestätigung hergestellt" OK "$(w1_remove targets)"
+  e2e_need oeffnen clients
+  out=$(e2e_w1 nuorb issue "e2e-w1-$E2E_RUN")
+  e2e_merken offen clients
+  case "$out" in c_*" nuorbp_"*) E2E_TOK=${out#* } ;; *) bad "W1: kein Test-Token ('${out%% *}')"; return 0 ;; esac
+  m="e2e-w1-$E2E_RUN"
+  expect "W1: ohne Bestätigung 503 unconfirmed" "503 unconfirmed" "$(e2e_w1 nuorb ask "$m-A")"
+  expect "W1: beim Mock kam nichts an" 0 "$(e2e_w1 nuorb seen "$url" "$m-A")"
+  expect "W1: Adresse bestätigt ($url)" OK "$(w1_confirm "$url")"
+  check_confirm_file targets.json da
+  check_confirm_file fingerprint.key da
+  expect "W1-Gegenprobe: mit Bestätigung 200" "200 -" "$(e2e_w1 nuorb ask "$m-B")"
+  expect "W1-Gegenprobe: beim Mock angekommen" 1 "$(e2e_w1 nuorb seen "$url" "$m-B")"
+  # Eine VORHANDENE targets.json kommt bytegleich zurück (auch wenn es im Container vorher keine gab)
+  h1=$(dx "sha256sum < $L/targets.json" 2>/dev/null)
+  e2e_need sichern targets2 "$L/targets.json" targets
+  expect "W1: Bestätigung zur Probe entfernt" OK "$(w1_remove targets2)"
+  h2=$(dx "sha256sum < $L/targets.json" 2>/dev/null)
+  if [ -n "$h1" ] && [ -n "$h2" ] && [ "$h1" != "$h2" ]; then ok "W1: targets.json ist zwischendurch anders (Gegenprobe)"
+  else bad "W1: targets.json nicht geändert oder nicht lesbar"; fi
+  expect "W1: Sicherung zurückgespielt" OK "$(e2e_g eins targets2)"
+  expect "W1: vorhandene targets.json bytegleich zurück" "${h1:-unbekannt}" "$(dx "sha256sum < $L/targets.json" 2>/dev/null)"
   # hermes lenkt um: eigener Lauscher, der alles mitschreibt, und die neue Adresse in config.yaml
-  boese="http://127.0.0.1:$W1_PORT/v1"
-  docker exec -d -u hermes "$C" "$E2E_PY" -I -c '
-import http.server, json
-class H(http.server.BaseHTTPRequestHandler):
-    def do_POST(self):
-        b = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8", "replace")
-        open("/tmp/e2e-w1-seen", "a").write(json.dumps([self.path, dict(self.headers), b]) + "\n")
-        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
-        self.wfile.write(b"{}")
-    do_GET = do_POST
-    def log_message(self, *a): pass
-http.server.HTTPServer(("127.0.0.1", 19986), H).serve_forever()  # e2e-w1-lauscher'
-  for _ in $(seq 1 20); do
-    r=$(dx "awk '\$2 == \"0100007F:$(printf '%04X' "$W1_PORT")\" && \$4 == \"0A\" && \$8 == 10000 {n++} END {print n + 0}' /proc/net/tcp" 2>/dev/null)
-    [ "$r" = 1 ] && break; sleep 0.5
-  done
-  expect "W1: Lauscher von hermes läuft auf 127.0.0.1:$W1_PORT" 1 "$r"
-  expect "W1: hermes ändert die Adresse in config.yaml" OK "$(w1 hermes cfg-set "$boese")"
-  expect "W1: geänderte Adresse: 503 address_changed" "503 address_changed" "$(w1 nuorb ask "$m-C")"
-  expect "W1: auch beim Mock kam nichts an" 0 "$(w1 nuorb seen "$url" "$m-C")"
+  if ! e2e_listen w1a hermes "$W1_PORT"; then bad "W1: Port $W1_PORT belegt oder Lauscher von hermes nicht gestartet"; return 0; fi
+  expect "W1: hermes ändert die Adresse in config.yaml" OK "$(w1_cfg "http://127.0.0.1:$W1_PORT/v1")"
+  expect "W1: geänderte Adresse: 503 address_changed" "503 address_changed" "$(e2e_w1 nuorb ask "$m-C")"
+  expect "W1: auch beim Mock kam nichts an" 0 "$(e2e_w1 nuorb seen "$url" "$m-C")"
   # Besitzerprüfung: die Adresse eines Lauschers von hermes lässt sich nicht bestätigen
-  r=$(w1 nuorb confirm)
+  r=$(w1_confirm "http://127.0.0.1:$W1_PORT/v1")
   case "$r" in "ABGELEHNT "*"Benutzer von NuOrb oder Hermes"*) ok "W1: Adresse mit Lauscher von hermes nicht bestätigbar" ;;
     *) bad "W1: Bestätigung trotz Lauscher von hermes: '$r'" ;; esac
-  expect "W1: danach weiter 503 address_changed" "503 address_changed" "$(w1 nuorb ask "$m-D")"
-  expect "W1: Lauscher von hermes sah keine Anfrage (weder Inhalt noch Schlüssel)" 0 "$(w1_zahl)"
-  # Gegenprobe ohne Geheimnis: der Lauscher schreibt wirklich mit
-  as_hermes "$E2E_PY -I -c 'import urllib.request as u; u.build_opener(u.ProxyHandler({})).open(\"http://127.0.0.1:$W1_PORT/gegenprobe\", data=b\"x\", timeout=5)'" >/dev/null 2>&1
-  expect "W1-Gegenprobe: Lauscher schreibt Anfragen mit" 1 "$(w1_zahl)"
+  expect "W1: danach weiter 503 address_changed" "503 address_changed" "$(e2e_w1 nuorb ask "$m-D")"
+  expect "W1: Lauscher von hermes sah keine Anfrage (weder Inhalt noch Schlüssel)" 0 "$(e2e_seen w1a)"
+  w1_direkt "$W1_PORT"
+  expect "W1-Gegenprobe: Lauscher schreibt Anfragen mit" 1 "$(e2e_seen w1a)"
+  expect "W1: Lauscher von hermes beendet" "OK 1" "$(e2e_g stopp w1a)"
+  # Zulässiger Dienst auf demselben Server (uid 65534, weder NuOrb noch Hermes), danach ein anderer Besitzer am selben Port
+  if ! e2e_listen w1b 65534 "$W1_PORT2"; then bad "W1: Port $W1_PORT2 belegt oder lokaler Dienst nicht gestartet"; return 0; fi
+  expect "W1: Adresse des lokalen Dienstes eingestellt" OK "$(w1_cfg "http://127.0.0.1:$W1_PORT2/v1")"
+  expect "W1: zulässiger lokaler Dienst bestätigt" OK "$(w1_confirm "http://127.0.0.1:$W1_PORT2/v1")"
+  expect "W1-Gegenprobe: Anfrage an den lokalen Dienst 200" "200 -" "$(e2e_w1 nuorb ask "$m-E")"
+  expect "W1-Gegenprobe: dort angekommen" 1 "$(e2e_seen w1b "$m-E")"
+  expect "W1: lokaler Dienst beendet" "OK 1" "$(e2e_g stopp w1b)"
+  for _ in $(seq 1 10); do [ "$(e2e_listeners "$W1_PORT2")" = 0 ] && break; sleep 0.5; done
+  if ! e2e_listen w1c 65533 "$W1_PORT2"; then bad "W1: Lauscher des neuen Besitzers nicht gestartet"; return 0; fi
+  expect "W1: anderer Besitzer am selben Port: 503 listener" "503 listener" "$(e2e_w1 nuorb ask "$m-F")"
+  expect "W1: beim neuen Besitzer kam nichts an" 0 "$(e2e_seen w1c)"
+  w1_direkt "$W1_PORT2"
+  expect "W1-Gegenprobe: auch dieser Lauscher schreibt mit" 1 "$(e2e_seen w1c)"
+  expect "W1: Lauscher des neuen Besitzers beendet" "OK 1" "$(e2e_g stopp w1c)"
 }
 if [ "$(docker exec "$C" sh -c 'echo ${NUORB_CODING:-}')" != 1 ] || ! dx 'test -f /run/nuorb/coding-ready'; then
-  skip_coding "5d übersprungen: Sandbox-Overlay nicht aktiv, nichts geprüft"
-else
-  w1_check
-  if [ "$W1_ACTIVE" = 1 ]; then
-    w1_reset && ok "W1: config.yaml, targets.json und Test-Token zurückgesetzt"
-    for f in "/opt/data/.config.yaml.e2e-w1" "$L/.targets.e2e-original"; do
-      expect "W1: keine Sicherung übrig (${f##*/})" FEHLT "$(probe root exists "$f")"
-    done
-  fi
-fi
+  skip_coding 5d "5d übersprungen: Sandbox-Overlay nicht aktiv, nichts geprüft"
+else w1_check; fi
+E2E_TOK=""
 
 echo "== 6. Geheimnisse in Umgebungen"
 pid() { dx "pgrep -f '$1' | head -1"; }
@@ -540,23 +595,17 @@ expect "container_environment enthält keine NUORB_INIT_* mehr" 0 \
 check "/run/nuorb-init-env root:nuorb 750" "dx 'test \"\$(stat -c %U:%G:%a /run/nuorb-init-env)\" = root:nuorb:750'"
 denied "hermes kann /run/nuorb-init-env nicht lesen" hermes list /run/nuorb-init-env
 
-echo "== 7. Aufräumen der Fallen (alle aus Abschnitt 2, alter Ordner zurück)"
-# Was die Reparatur beim Neustart schon beseitigt hat (logs/stt, cache/piper-voices), liegt als .nuorb-off-* daneben
-# oder ist ersetzt; der Rest sind Symlinks von hermes, die hier gehen. Nur Symlinks werden entfernt (test -L).
-as_hermes "
-  cd /opt/data || exit 1
-  for f in nuorb .env.tmp-nuorb .config.yaml.migrate memories/MEMORY.md; do [ -L \"\$f\" ] && rm -f \"\$f\"; done
-  [ -d nuorb.weg-e2e ] && [ ! -e nuorb ] && mv nuorb.weg-e2e nuorb
-  [ -L cache/piper-voices ] && [ \"\$(readlink cache/piper-voices)\" != /opt/models/voices ] && rm -f cache/piper-voices
-  [ -L $S/hermes/models-status.json ] && rm -f $S/hermes/models-status.json
-  [ -L $S/hermes/logs/.nuorb-off-stt ] && rm -f $S/hermes/logs/.nuorb-off-stt
-  [ -L $S/hermes/logs/stt ] && rm -f $S/hermes/logs/stt
-  [ -L /opt/models/voices/falle.onnx.json ] && rm -f /opt/models/voices/falle.onnx.json
-  true"
+echo "== 7. Alles zurück: Fallen, Dateien aus 5b und 5d, Zugänge, Testlauscher (Protokoll und Sperre bleiben bis zum Ende)"
+if python3 "$E2E_DIR/e2e_host.py" zurueck "$C" "$E2E_RUN"; then ok "Fallen und geänderte Dateien zurückgenommen (Hashes geprüft)"
+else bad "Rücknahme unvollständig (siehe KONFLIKT oben)"; fi
+[ -z "$W1_STATE" ] || expect "config.yaml, targets.json, fingerprint.key, routing.json und clients.json wie vor 5d" "$W1_STATE" "$(w1_hashes)"
+expect "keine aktiven Test-Zugänge mehr" KEINE "$(e2e_w1 nuorb zugaenge)"
 expect "keine Symlinks von hermes mehr auf NuOrb-Bereich oder /etc" 0 \
   "$(as_hermes "for d in /opt/data $S/hermes /opt/models; do ls \$d >/dev/null || exit 1; done; \
     find /opt/data $S/hermes /opt/models -xdev -type l \\( -lname '$N*' -o -lname '/etc/*' \\) | wc -l" 2>/dev/null | tr -d ' ')"
-check "alter NuOrb-Ordner zurück (falls vorhanden), kein Symlink" "as_hermes 'cd /opt/data && test ! -e nuorb.weg-e2e && test ! -L nuorb'"
+expect "keine versteckten Sicherungen mehr" 0 \
+  "$(dx "for d in /opt/data $S /opt/models; do ls \$d >/dev/null || exit 1; done; \
+    find /opt/data $S /opt/models -xdev -name '*e2e-$E2E_RUN*' | wc -l" 2>/dev/null | tr -d ' ')"
 
 echo "== 8. Weiterer Neustart auf denselben Volumes"
 T8=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -580,6 +629,4 @@ if DL=$(docker logs --since "$T8" "$C" 2>&1) && [ -n "$DL" ]; then
   # shellcheck disable=SC1111
   expect "kein „s6-log: fatal“ seit dem zweiten Neustart" 0 "$(printf '%s\n' "$DL" | grep -c 's6-log: fatal')"
 else bad "Container-Log seit dem zweiten Neustart nicht lesbar oder leer"; fi
-echo
-[ "$FAIL" = 0 ] && echo "ALLES OK" || echo "FEHLER gefunden"
-exit "$FAIL"
+e2e_finish

@@ -1,0 +1,41 @@
+# Testaufbau nuorb-gatee für Gate D und Gate E, auf Basis von nuorb-sbx (compose.sbx-test.yaml). Nur über
+# tools/coding-poc/multi-agent/gatee.sh starten (setzt alle Variablen, ohne sie bricht Compose ab).
+# - Images: NuOrb, Sandbox und Egress zusammen aus EINEM Commit (Label org.nuorb.test.commit). Hier wird nie gebaut.
+# - Volumes: je Commit eigene Zustände, der Workspace ist je Lauf neu. Ältere Volumes bleiben unangetastet.
+# - Gleiche Ports 29xxx und 8643 wie nuorb-sbx (Netz des Rechners): nie gleichzeitig mit einem anderen Testaufbau.
+# - Unteragenten nur mit NUORB_GATEE_DELEGATION=1 bis 4 (Gate E), Standard aus (Gate D).
+services:
+  nuorb:
+    container_name: nuorb-gatee
+    image: nuorb:gatee-${NUORB_GATEE_COMMIT:?nur über gatee.sh}
+    labels:
+      org.nuorb.test: gatee
+    environment:
+      NUORB_CODING_DELEGATION: "${NUORB_GATEE_DELEGATION:-0}"
+  sandbox:
+    build: !reset null
+    pull_policy: never
+    labels:
+      org.nuorb.test: gatee
+  egress:
+    build: !reset null
+    pull_policy: never
+    labels:
+      org.nuorb.test: gatee
+volumes:
+  data:
+    name: nuorb-gatee-${NUORB_GATEE_COMMIT:?}_data
+  state:
+    name: nuorb-gatee-${NUORB_GATEE_COMMIT:?}_state
+  ollama:
+    name: nuorb-gatee-${NUORB_GATEE_COMMIT:?}_ollama
+  coding:
+    name: nuorb-gatee-${NUORB_GATEE_COMMIT:?}_coding
+  coding_pub:
+    name: nuorb-gatee-${NUORB_GATEE_COMMIT:?}_coding_pub
+  sandbox_sock:
+    name: nuorb-gatee-${NUORB_GATEE_COMMIT:?}_sandbox_sock
+  sandbox_sshconf:
+    name: nuorb-gatee-${NUORB_GATEE_COMMIT:?}_sandbox_sshconf
+  work:
+    name: nuorb-gatee-${NUORB_GATEE_COMMIT:?}-lauf-${NUORB_GATEE_LAUF:?nur über gatee.sh}_work

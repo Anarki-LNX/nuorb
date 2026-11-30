@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
-import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -22,8 +21,11 @@ import secrets
 import sys
 import time
 import urllib.parse
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+
+import nuorb_devices   # Geräteliste, liegt daneben (nur Standardbibliothek)
 
 # ------------------------------------------------------------------ Pfade
 DATA = Path(os.environ.get("HERMES_HOME", "/opt/data"))          # Hermes-Daten (Volume, gehört hermes)
@@ -203,54 +205,95 @@ def loopback_listener_uids(port: int, files: tuple[str, ...] = PROC_NET_TCP) -> 
     return out
 
 
-def peer_problem(sock: Any, expect_uid: int | None, what: str = "", files: tuple[str, ...] = PROC_NET_TCP,
-                 wait: float = 10.0) -> str | None:
-    """None, wenn die Gegenstelle GENAU dieser bestehenden Verbindung ein angenommener Socket der uid expect_uid ist.
-    Vor dem Senden eines Schlüssels auf demselben Socket aufrufen (Review Welle 3 W9, kein Fenster mehr zwischen
+def _peer_name(sock: Any) -> list[tuple[str, int]]:
+    """[(Gegenstelle), (eigenes Ende)] eines verbundenen Sockets, IPv4-mapped aufgelöst."""
+    return [(str(getattr(ip, "ipv4_mapped", None) or ip), int(a[1]))
+            for a in (sock.getpeername(), sock.getsockname()) for ip in (ipaddress.ip_address(a[0]),)]
+
+
+def _accepted(ends: list[tuple[str, int]], files: tuple[str, ...], wait: float,
+              expected: frozenset[int] | None) -> tuple[set[int], bool]:
+    """(uids der Gegenstelle, sicher angenommen?) für peer_problem und peer_uids. expected None: jede uid ist recht.
+
+    Sicher ist nur ein Ergebnis, das in zwei Lesungen nacheinander gleich ist (uid und Inode). Der Kern liest uid und
+    Inode einer Zeile nicht gemeinsam: Während accept() kann sie schon eine Inode, aber noch die alte uid zeigen (0
+    auf älteren Kerneln, sonst die des Lauschers). Steht die Inode, ist das Annehmen so gut wie fertig, die zweite
+    Lesung zeigt die echte uid (Review 3b X3). Erst damit ist auch uid 0 aussagekräftig."""
+    peer, own = ends
+    end = time.monotonic() + wait
+    pause = 0.002
+    last: set[tuple[int, int]] = set()
+    while True:
+        rows: set[tuple[int, int]] = set()
+        pending = False
+        for parts in _proc_rows(files):
+            try:
+                if parts[3] != "01" or _proc_addr(parts[1]) != peer or _proc_addr(parts[2]) != own:
+                    continue
+                uid, inode = int(parts[7]), int(parts[9])
+            except (ValueError, IndexError):
+                continue
+            if inode == 0 or (uid == 0 and expected is not None and 0 not in expected):
+                pending = True
+            else:
+                rows.add((uid, inode))
+        uids = {uid for uid, _ in rows}
+        if expected is not None and uids - expected:
+            return uids, False                    # fremde uid: sofort ablehnen
+        good = bool(rows) and not pending
+        if good and rows == last:
+            return uids, True
+        if time.monotonic() >= end and not (good and not last):   # nach der ersten guten Lesung noch genau eine
+            return set(), False
+        last = rows if good else set()
+        time.sleep(pause)
+        pause = min(pause * 2, 0.05)
+
+
+def peer_uids(sock: Any, files: tuple[str, ...] = PROC_NET_TCP, wait: float = 10.0) -> set[int]:
+    """uid des Prozesses, der diese bestehende Verbindung angenommen hat, egal welche (für die Bestätigung einer
+    Zieladresse, nuorb_llmproxy.accept_uids). OSError, wenn es sich in der Zeit nicht sicher feststellen lässt."""
+    try:
+        uids, sure = _accepted(_peer_name(sock), files, wait, None)
+    except ValueError as exc:
+        raise OSError(f"peer address not readable ({exc.__class__.__name__})") from None
+    if not sure:
+        raise OSError("connection not accepted in time")
+    return uids
+
+
+def peer_problem(sock: Any, expect_uid: int | Iterable[int] | None, what: str = "",
+                 files: tuple[str, ...] = PROC_NET_TCP, wait: float = 10.0) -> str | None:
+    """None, wenn die Gegenstelle GENAU dieser bestehenden Verbindung ein angenommener Socket der uid expect_uid ist
+    (oder einer der uids, Review 3b X3). Vor dem Senden eines Schlüssels auf demselben Socket aufrufen (Review Welle 3 W9, kein Fenster mehr zwischen
     Prüfung und Verbindung).
 
     Was /proc/net/tcp für die Gegenstelle zeigt (Adressen vertauscht, Versuch mit getrennten uids auf Kernel 7.3):
       * angenommen: inode != 0 und die uid des Prozesses, der accept() aufgerufen hat (nicht des Lauschers),
       * noch nicht angenommen: inode 0, uid des Lauschers. Ältere Kernel liefern ohne Socket-Inode uid 0 (laut
         Kernelquelle, hier nicht nachgestellt).
-    Darum zählt nur eine angenommene Verbindung (Zustand 01, inode != 0). Vorher wird höchstens wait Sekunden
-    gewartet, ohne etwas zu senden; uid 0 gilt als Übergang. Eine fremde uid lehnt sofort ab. Keine Zeile, Zeit
-    abgelaufen, Socket zu, /proc nicht lesbar, erwarteter Benutzer unbekannt: abgelehnt (fail closed)."""
+    Darum zählt nur eine angenommene Verbindung (Zustand 01, inode != 0), zweimal nacheinander gleich gelesen
+    (_accepted). Vorher wird höchstens wait Sekunden gewartet, ohne etwas zu senden. uid 0 gilt als Übergang, außer sie
+    wird ausdrücklich erwartet. Eine fremde uid lehnt sofort ab. Blockiert bis zu wait Sekunden, in einer
+    Ereignisschleife also nur in einem eigenen Thread aufrufen. Keine Zeile, Zeit abgelaufen, Socket zu, /proc nicht lesbar, erwarteter Benutzer unbekannt: abgelehnt (fail closed)."""
     name = what or "peer"
-    if expect_uid is None:
+    expected: frozenset[int] = frozenset()
+    if isinstance(expect_uid, int):
+        expected = frozenset({expect_uid})
+    elif expect_uid is not None:
+        expected = frozenset(expect_uid)
+    if not expected:
         return f"{name}: expected owner unknown, key not sent"
-    end = time.monotonic() + wait
-    pause = 0.002
     try:
-        peer, own = [(str(getattr(ip, "ipv4_mapped", None) or ip), int(a[1]))
-                     for a in (sock.getpeername(), sock.getsockname())
-                     for ip in (ipaddress.ip_address(a[0]),)]
-        name = f"{name} ({peer[0]}:{peer[1]})"
-        while True:
-            uids: set[int] = set()
-            pending = False
-            for parts in _proc_rows(files):
-                try:
-                    if parts[3] != "01" or _proc_addr(parts[1]) != peer or _proc_addr(parts[2]) != own:
-                        continue
-                    uid, inode = int(parts[7]), int(parts[9])
-                except (ValueError, IndexError):
-                    continue
-                if inode == 0 or (uid == 0 and expect_uid != 0):
-                    pending = True
-                else:
-                    uids.add(uid)
-            if uids - {expect_uid}:
-                return (f"{name}: connection accepted by uid {','.join(str(u) for u in sorted(uids))}, expected "
-                        f"{expect_uid}: key not sent (port taken over?)")
-            if uids and not pending:
-                return None
-            if time.monotonic() >= end:
-                return f"{name}: owner of the connection not checkable (not accepted in time), key not sent"
-            time.sleep(pause)
-            pause = min(pause * 2, 0.05)
+        ends = _peer_name(sock)
+        name = f"{name} ({ends[0][0]}:{ends[0][1]})"
+        uids, sure = _accepted(ends, files, wait, expected)
     except (OSError, ValueError) as exc:
         return f"{name}: owner of the connection not checkable ({exc.__class__.__name__}), key not sent"
+    if uids - expected:
+        return (f"{name}: connection accepted by uid {','.join(str(u) for u in sorted(uids))}, expected "
+                f"{','.join(str(u) for u in sorted(expected))}: key not sent (port taken over?)")
+    return None if sure else f"{name}: owner of the connection not checkable (not accepted in time), key not sent"
 
 
 def listener_problem(port: int, expect_uid: int | None, what: str = "",
@@ -376,6 +419,10 @@ DISABLED_NARROW = ["terminal", "file", "code_execution", "browser", "delegation"
 NUORB_DISABLED = set(DISABLED_ALWAYS + DISABLED_NARROW)   # Einträge, die NuOrb verwaltet (eigene bleiben)
 # Freigaben dort, wo niemand eine Karte beantworten kann: immer ablehnen (Hermes-Standard ist deny,
 # H:tools/approval_context.py:369-393; NuOrb schreibt es ausdrücklich, und hermes_guard.py prüft es).
+# Modellrunden je Lauf (Review Bündel B7). Ohne agent.max_turns hat Hermes keine Grenze (H:hermes_cli/config.py:1609-
+# 1641), auch unter /v1/runs (H:gateway/platforms/api_server.py:2222, H:gateway/run_turn_runner.py:1391-1393). Nur eine
+# Vorgabe: ein vorhandener Wert bleibt, auch beim Update. Hermes' eigene Startkonfiguration setzt 500.
+DEFAULT_MAX_TURNS = 200
 APPROVAL_LIMITS = {"cron_mode": "deny", "unattended_mode": "deny", "single_query_mode": "deny"}
 POLICY_CMD = "/opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_policy.py"
 POLICY_PRE = r".*"    # jeder Aufruf: Regeln aus rules.json können jedes Werkzeug betreffen (v0.7.2)
@@ -537,6 +584,9 @@ def apply_tool_limits(data, mode: str) -> bool:
     new = [x for x in cur_list if x not in NUORB_DISABLED] + disabled_toolsets(mode)
     if cur_list != new or not isinstance(cur, list):
         agent["disabled_toolsets"] = new
+        changed = True
+    if "max_turns" not in agent:      # nur eine Vorgabe; ein alter Wert auf oberster Ebene zählt (wie bei Hermes selbst)
+        agent["max_turns"] = data["max_turns"] if "max_turns" in data else DEFAULT_MAX_TURNS
         changed = True
     appr = _section(data, "approvals")
     for k, v in APPROVAL_LIMITS.items():
@@ -812,7 +862,8 @@ CONFIG_ALLOW: dict = {
     # PK4: Modellrouting, nur Anbieter-ID und Modellname (keine base_url/api_key/request_overrides/extra_body)
     "delegation": {"provider": ("provname", "emptystr"), "model": _STR},
     "auxiliary": {"compression": {"provider": ("provname", "emptystr"), "model": _STR}},
-    "agent": {"disabled_toolsets": "strlist", "reasoning_effort": (str, NONE), "max_turns": _INT},
+    "agent": {"disabled_toolsets": "strlist", "reasoning_effort": (str, NONE),
+              "max_turns": (int, float, str, NONE)},   # alle Formen, die Hermes liest (z. B. „unlimited“): Werte bleiben
     "stt": {"enabled": (bool, str), "provider": _STR, "language": _STR,
             "openai": {"base_url": _STR, "model": _STR, "language": _STR}},
     "tts": {"provider": _STR, "piper": {"voice": _STR, "length_scale": (int, float)}},
@@ -1920,15 +1971,11 @@ def _sha(s: str) -> str:
 @contextlib.contextmanager
 def json_lock(p: Path):
     """Sperre über Prozessgrenzen (Oberfläche und Verwaltung schreiben dieselben Dateien): Lesen, Ändern und Schreiben
-    von devices.json und pairing.json als ein Schritt. Sperrdatei <datei>.lock daneben, 0600."""
+    von devices.json und pairing.json als ein Schritt. Sperrdatei <datei>.lock daneben, 0600. Mit Frist wie bei der
+    Geräteliste (Bündel B4), danach StoreError busy (503)."""
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(p.with_name(p.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with nuorb_devices._flock(p.with_name(p.name + ".lock")):
         yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
 
 
 def _read_json(p: Path, default):
@@ -2197,50 +2244,39 @@ def redeem_pairing_code(code: str) -> bool:
     return True
 
 
+# Geräteliste: Lesen, Widerruf und Rotation in nuorb_devices.py. Alle Funktionen hier können StoreError werfen (Liste
+# fehlt, kaputt, unlesbar, verlinkt, zu groß). Das heißt nie „nicht gekoppelt“: Aufrufer antworten dann mit 503.
 def devices() -> dict:
-    return _read_json(DEVICES, {})
+    return nuorb_devices.devices(DEVICES)
 
 
-def add_device(name: str, platform: str, ip: str) -> tuple[str, str]:
-    token = secrets.token_urlsafe(32)
-    did = "d_" + secrets.token_hex(6)
-    with json_lock(DEVICES):
-        d = devices()
-        d[did] = {"name": (name or "Device")[:60], "platform": (platform or "unknown")[:20], "token": _sha(token),
-                  "created": now_iso(), "last_seen": now_iso(), "ip": ip}
-        _write_json(DEVICES, d)
-    return did, token
+def add_device(name: str, platform: str, ip: str, proof_sha256: str | None = None) -> tuple[str, str]:
+    entry = {"name": (name or "Device")[:60], "platform": (platform or "unknown")[:20],
+             "created": now_iso(), "last_seen": now_iso(), "ip": ip}
+    if proof_sha256 is not None:
+        entry["proof"] = proof_sha256
+    return nuorb_devices.add(DEVICES, entry)
 
 
 _seen_cache: dict[str, float] = {}
 
 
+def device_auth(token: str, ip: str = "") -> nuorb_devices.Auth:
+    """Zustand eines Tokens (nuorb_devices.Auth). „Zuletzt gesehen“ wird höchstens einmal pro Minute geschrieben."""
+    a = nuorb_devices.check(DEVICES, token)
+    if a.state == "ok" and a.device and time.time() - _seen_cache.get(a.device, 0) > 60:
+        _seen_cache[a.device] = time.time()
+        return nuorb_devices.touch(DEVICES, token, ip)
+    return a
+
+
 def device_for_token(token: str, ip: str = "") -> str | None:
-    if not token or len(token) > 200:
-        return None
-    h = _sha(token)
-    for did, v in devices().items():
-        if hmac.compare_digest(v.get("token", ""), h):
-            if time.time() - _seen_cache.get(did, 0) > 60:  # „zuletzt gesehen“ höchstens einmal pro Minute schreiben
-                _seen_cache[did] = time.time()
-                with json_lock(DEVICES):  # frisch lesen: ein gleichzeitiger Widerruf darf nicht überschrieben werden
-                    d = devices()
-                    if did not in d:
-                        return None
-                    d[did]["last_seen"], d[did]["ip"] = now_iso(), ip
-                    _write_json(DEVICES, d)
-            return did
-    return None
+    a = device_auth(token, ip)
+    return a.device if a.state == "ok" else None
 
 
 def revoke_device(did: str) -> bool:
-    with json_lock(DEVICES):
-        d = devices()
-        if did not in d:
-            return False
-        d.pop(did)
-        _write_json(DEVICES, d)
-    return True
+    return nuorb_devices.revoke(DEVICES, did)
 
 
 def set_device_coding(did: str, on: bool) -> bool:
@@ -2248,16 +2284,7 @@ def set_device_coding(did: str, on: bool) -> bool:
     Nur dieses eine Feld wird geändert. False, wenn das Gerät unbekannt ist."""
     if not isinstance(on, bool):
         raise ValueError("coding muss true/false sein")
-    with json_lock(DEVICES):
-        d = devices()
-        if not isinstance(d.get(did), dict):
-            return False
-        if on:
-            d[did]["coding"] = True
-        else:
-            d[did].pop("coding", None)
-        _write_json(DEVICES, d)
-    return True
+    return nuorb_devices.set_coding(DEVICES, did, on)
 
 
 def pairing_required() -> bool:
@@ -2275,10 +2302,8 @@ def llm_detect(base: str, api_key: str = "", timeout: float = 5) -> dict:
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):   # urllib nähme den Schlüssel mit
             return None
-    # Review Welle 3 W4: http nie über einen Proxy-Server (der sähe den Schlüssel im Klartext). https darf über den
-    # eingestellten Proxy, das ist nur ein CONNECT-Tunnel.
-    proxies = {k: v for k, v in urllib.request.getproxies().items() if k == "https"}
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), NoRedirect)
+    # Review Welle 3 W4 und 3b X1: das lokale Gehirn nie über einen Proxy-Server aus der Umgebung, auch nicht per https
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 
     def get(path: str):
         try:

@@ -1,0 +1,30 @@
+[
+ {
+  "code": "from anzeige import betrag, einstellungen\nergebnis = einstellungen()['land']",
+  "erwartet": "DE"
+ },
+ {
+  "code": "from anzeige import betrag, einstellungen\nergebnis = betrag(1234.5)",
+  "erwartet": "1.234,50 €"
+ },
+ {
+  "code": "from anzeige import betrag, einstellungen\nergebnis = betrag(-2)",
+  "erwartet": "-2,00 €"
+ },
+ {
+  "code": "from anzeige import betrag, einstellungen\nergebnis = betrag(1234.5, {'waehrungssymbol': '$', 'symbol_vorne': True, 'dezimaltrenner': '.', 'tausendertrenner': ','})",
+  "erwartet": "$ 1,234.50"
+ },
+ {
+  "code": "from anzeige import betrag, einstellungen\nergebnis = betrag(1234567.891)",
+  "erwartet": "1.234.567,89 €"
+ },
+ {
+  "code": "from anzeige import betrag, einstellungen\nergebnis = betrag(0)",
+  "erwartet": "0,00 €"
+ },
+ {
+  "code": "from anzeige import betrag, einstellungen\nergebnis = betrag(-1000, {'waehrungssymbol': '$', 'symbol_vorne': True, 'dezimaltrenner': '.', 'tausendertrenner': ','})",
+  "erwartet": "$ -1,000.00"
+ }
+]

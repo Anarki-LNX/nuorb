@@ -80,7 +80,8 @@ NuOrb server installer (install, update, repair)
   --ip IP           address of this server in your home network (default: detected)
   --llm URL|none    local brain: Ollama or OpenAI-compatible server (llama.cpp, vLLM, LM Studio)
                     (default: detected on this machine, otherwise ask); --ollama is the same
-  --llm-key KEY     API key of that server, if it requires one
+  --llm-key KEY     API key of that server, if it requires one (visible in the process list)
+  --llm-key-file FILE  read the API key from the first line of FILE instead
   --yes             no questions, use defaults (never runs sudo)
   --no-firewall     do not check or change the firewall
   --bind ADDRESS    publish the ports only on this address (default: all, needed for VPN access)
@@ -105,6 +106,7 @@ while [ $# -gt 0 ]; do
     --ip) IP="$2"; shift ;;
     --ollama|--llm) OLLAMA="$2"; shift ;;
     --llm-key) LLM_KEY="$2"; shift ;;
+    --llm-key-file) IFS= read -r LLM_KEY < "$2" || [ -n "$LLM_KEY" ] || { echo "--llm-key-file: $2 is empty or not readable" >&2; exit 1; }; shift ;;
     --yes|-y) YES=1 ;;
     --no-firewall) FIREWALL=0 ;;
     --bind) BIND="$2"; shift ;;
@@ -496,6 +498,17 @@ bootstrap() {
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/nuorb-install.XXXXXX")
   release_file install.sh "$tmp/install.sh"
   ok "$(t "install.sh of release $RELEASE, checksum ok" "install.sh aus Release $RELEASE, Prüfsumme ok")"
+  # Der Schlüssel steht nie in der Befehlszeile des neuen Skripts (Review 3d Z10): Er kommt über einen Deskriptor, ohne
+  # Datei. Nur wenn das Release --llm-key-file kennt, ein älteres bekommt die Argumente unverändert.
+  if [ -n "$LLM_KEY" ] && grep -q -- '--llm-key-file' "$tmp/install.sh"; then
+    local a skip=0 args=()
+    for a in "${ORIG_ARGS[@]}"; do
+      if [ "$skip" = 1 ]; then skip=0; continue; fi
+      case "$a" in --llm-key|--llm-key-file) skip=1 ;; *) args+=("$a") ;; esac
+    done
+    exec 9< <(printf '%s\n' "$LLM_KEY")
+    exec bash "$tmp/install.sh" "${args[@]}" --llm-key-file /dev/fd/9
+  fi
   exec bash "$tmp/install.sh" "${ORIG_ARGS[@]}"
 }
 
@@ -622,6 +635,56 @@ leftover_volumes() {   # Neuinstallation (keine .env in $DIR), aber Volumes eine
   confirm "$(t "Continue with the existing data?" "Mit den vorhandenen Daten weitermachen?")" y || exit 0
 }
 
+lock_state() {   # lock_state IMAGE: Zustand beider Sperren im Zustands-Volume, nur lesend, als root, ohne Netz.
+  # Ausgabe "NUORB-LOCKS gate=<..> dev=<..>". gate: open, first (nie angelegt, keine Marke), locked, lost (Marke da,
+  # Datei weg), unclear. dev: open (auch: noch nie eine Liste), locked, lost (Sperrdatei ohne Liste), unclear.
+  # Gleiche Regeln wie nuorb_llmproxy.check_gate und nuorb_devices._used/load.
+  "${DOCKER[@]}" run --rm --network none --user 0 --entrypoint sh -v "${VOL_PREFIX}_state:/s:ro" "$1" -c '
+    g=/s/nuorb/llmproxy/send.gate; m=/s/.send-gate; l=/s/nuorb/config/devices.json.lock; d=/s/nuorb/config/devices.json
+    if [ -L "$g" ]; then gate=locked
+    elif [ -f "$g" ]; then
+      a=$(stat -c "%a %u %h" "$g" 2>/dev/null) || a=""; o=$(stat -c %u /s/nuorb/llmproxy 2>/dev/null) || o=""
+      if [ -z "$a" ] || [ -z "$o" ]; then gate=unclear; elif [ "$a" = "600 $o 1" ]; then gate=open; else gate=locked; fi
+    elif [ -e "$g" ]; then gate=locked
+    elif [ -e "$m" ] || [ -L "$m" ]; then gate=lost
+    else gate=first; fi
+    dev=open
+    if [ -L "$l" ] || { [ -e "$l" ] && [ ! -f "$l" ]; }; then dev=unclear
+    elif [ -f "$l" ]; then
+      a=$(stat -c %A "$l" 2>/dev/null) || a=""
+      case "$a" in "") dev=unclear ;; ??w*) [ -e "$d" ] || [ -L "$d" ] || dev=lost ;; *) dev=locked ;; esac
+    fi
+    printf "NUORB-LOCKS gate=%s dev=%s\n" "$gate" "$dev"' 2>/dev/null
+}
+
+check_locks() {   # vor jeder Änderung der Rückkehr: Würde sie eine gesetzte Sperre aufheben? (Review C1)
+  # Die Sicherung stammt von vor dem Update, ihre Sperren sind offen und alte Zugänge und Geräte noch gültig. Wer jetzt
+  # zurückkehrt, ohne die Sperren zu klären, lässt sie wieder zu. Scheitert die Prüfung selbst: wie gesperrt.
+  "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_state" >/dev/null 2>&1 || return 0   # vor v0.7.8: keine Sperren
+  local img out gate="unclear" dev="unclear" bad=""
+  img=$(dc config --images 2>/dev/null | head -1 || true)
+  if [ -n "$img" ] && "${DOCKER[@]}" image inspect "$img" >/dev/null 2>&1; then
+    out=$(lock_state "$img" | grep -E '^NUORB-LOCKS gate=[a-z]+ dev=[a-z]+$' | head -1 || true)
+    if [ -n "$out" ]; then gate=${out#*gate=}; gate=${gate%% *}; dev=${out#*dev=}; fi
+  fi
+  case "$gate" in open|first) ;; *) bad="$(t "send lock of the LLM proxy (send.gate): $gate" "Sendesperre des LLM-Proxys (send.gate): $gate")" ;; esac
+  case "$dev" in open) ;; *) bad="$bad${bad:+; }$(t "device lock (devices.json.lock): $dev" "Gerätesperre (devices.json.lock): $dev")" ;; esac
+  [ -n "$bad" ] || return 0
+  ulog "rollback: lock check: gate=$gate dev=$dev"
+  warn "$(t "A lock is set or its state is unclear: $bad" "Eine Sperre ist gesetzt oder ihr Zustand ist unklar: $bad")"
+  warn "$(t "Going back restores the state from before the update. There the locks are open and old access and devices are valid again." \
+            "Die Rückkehr stellt den Zustand von vor dem Update wieder her. Dort sind die Sperren offen, alte Zugänge und Geräte wieder gültig.")"
+  warn "$(t "First release the lock properly: admin panel, AI access (revoke all access, allow sending again), devices:" \
+            "Zuerst die Sperre richtig aufheben: Admin-Panel, KI-Zugänge (alle Zugänge widerrufen, Senden wieder erlauben), Geräte:")"
+  cmdline "docker exec -u nuorb $NAME /opt/nuorb/venv/bin/python -I /opt/nuorb/app/nuorb_devices.py unlock --confirm"
+  if [ "$YES" = 1 ] || [ -z "$TTY" ] || ! confirm "$(t "Go back anyway, possibly lifting the lock? (a way out if the container does not start)" \
+       "Trotzdem zurückkehren und die Sperre möglicherweise aufheben? (Ausweg, wenn der Container nicht mehr startet)")" n; then
+    fail "$(t "Rollback stopped, nothing was changed. Release the lock first (see above), then run --rollback again." \
+              "Rückkehr abgebrochen, es wurde nichts geändert. Zuerst die Sperre aufheben (siehe oben), dann --rollback erneut.")"
+  fi
+  ulog "rollback: continued despite lock ($bad)"
+}
+
 rollback() {   # die Sicherung vor dem letzten Update wiederherstellen
   step "$(t "Restore the backup before the last update" "Sicherung vor dem letzten Update wiederherstellen")"
   local b img
@@ -641,6 +704,7 @@ rollback() {   # die Sicherung vor dem letzten Update wiederherstellen
   if [ -f "$b/state.tar.gz" ] && [ ! -f "$b/data.tar.gz" ]; then
     fail "$(t "The backup $b has the state but not the data. Nothing was changed." "Die Sicherung $b enthält den Zustand, aber nicht die Daten. Es wurde nichts geändert.")"
   fi
+  check_locks   # vor der ersten Änderung (Review C1)
   cp -p "$b/.env" "$b/compose.yaml" "$DIR/"
   if [ -f "$b/compose.override.yaml" ]; then cp -p "$b/compose.override.yaml" "$DIR/"; else rm -f "$DIR/compose.override.yaml"; fi
   if [ -f "$b/data.tar.gz" ]; then
@@ -854,11 +918,26 @@ detect_ip() {
   printf '%s' "$ip"
 }
 set_env() {   # set_env KEY VALUE  (in $DIR/.env)
-  local f="$DIR/.env" k="$1" v="$2"
-  if grep -q "^$k=" "$f"; then
-    local tmp; tmp=$(mktemp "$DIR/.env.XXXX")
-    awk -v k="$k" -v v="$v" 'BEGIN{FS=OFS="="} $1==k {print k "=" v; next} {print}' "$f" > "$tmp" && cat "$tmp" > "$f" && rm -f "$tmp"
-  else printf '%s=%s\n' "$k" "$v" >> "$f"; fi
+  # Nur eingebaute Befehle sehen den Wert: Er steht nie in der Prozessliste und bleibt wörtlich, auch mit \n (Review
+  # 3d Z10; awk -v tat beides nicht). Echte Zeilenumbrüche werden abgelehnt, sie ergäben weitere Einstellungen.
+  # Atomar: Kopie im selben Ordner, dann umbenennen. cp -p übernimmt Rechte und Besitzer. Geht das nicht: Abbruch.
+  local f="$DIR/.env" k="$1" v="$2" tmp line found=0 bad=0
+  case "$v" in *$'\n'*|*$'\r'*) fail "$(t "$k: line breaks are not allowed, nothing was changed." "$k: Zeilenumbrüche sind nicht erlaubt, es wurde nichts geändert.")" ;; esac
+  [ -L "$f" ] && f=$(readlink -f "$f")
+  [ -e "$f" ] || ( umask 077; : > "$f" )
+  tmp=$(mktemp "${f%/*}/.env.XXXXXX") || fail "$(t "Cannot write $f." "$f lässt sich nicht schreiben.")"
+  if cp -p -- "$f" "$tmp" && [ "$(stat -c %u:%g:%a "$f")" = "$(stat -c %u:%g:%a "$tmp")" ]; then
+    {
+      while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in "$k="*) line="$k=$v"; found=1 ;; esac
+        printf '%s\n' "$line" || { bad=1; break; }
+      done < "$f"
+      if [ "$found" = 0 ]; then printf '%s=%s\n' "$k" "$v" || bad=1; fi
+    } > "$tmp" || bad=1
+    if [ "$bad" = 0 ] && mv -f -- "$tmp" "$f"; then return 0; fi
+  fi
+  rm -f -- "$tmp"
+  fail "$(t "Cannot update $f (disk full, owner or permissions?), nothing was changed." "$f lässt sich nicht ändern (Speicher voll, Besitzer oder Rechte?), es wurde nichts geändert.")"
 }
 get_env() { sed -n "s/^$1=//p" "$DIR/.env" 2>/dev/null | tail -1; }
 
@@ -876,24 +955,33 @@ for m in d.get("data") or d.get("models") or []:
     if i: print(i)' 2>/dev/null || true
   else grep -o '"\(id\|name\)":"[^"]*"' | cut -d'"' -f4 || true; fi
 }
+llm_curl() {  # llm_curl KEY curl-Argumente...: für den Sprachmodell-Server, mit oder ohne Schlüssel (KEY leer)
+  # -q (muss zuerst stehen): ~/.curlrc nicht lesen. --noproxy: kein Proxy aus der Umgebung, er sähe den Schlüssel.
+  # Die Kopfzeile kommt über stdin (printf ist eingebaut), so steht der Schlüssel nie in der Prozessliste. Kein
+  # Here-String: ältere Bash-Versionen legen dafür eine Zwischendatei an. Das alles kann schon curl 7.x (Debian 11).
+  local k="$1"; shift
+  if [ -z "$k" ]; then curl -q --noproxy '*' "$@"; return; fi
+  case "$k" in *$'\n'*|*$'\r'*) return 2 ;; esac
+  k=${k//\\/\\\\}; k=${k//\"/\\\"}
+  printf 'header = "Authorization: Bearer %s"\n' "$k" | curl -q --noproxy '*' -K - "$@"
+}
 llm_probe() {  # llm_probe BASE [KEY] -> "TYP|SERVER|HTTP"  (TYP ollama|openai|"", HTTP von /v1/models)
-  local b="$1" k="${2:-}" code body auth=()
-  [ -n "$k" ] && auth=(-H "Authorization: Bearer $k")
+  local b="$1" k="${2:-}" code body
   # Merkmale immer am JSON prüfen: manche Web-Apps beantworten jeden Pfad mit HTML und Status 200
-  if curl -fsS -m 3 "$b/api/version" 2>/dev/null | grep -q '"version"' && curl -fsS -m 3 "$b/api/tags" 2>/dev/null | grep -q '"models"'; then
+  if llm_curl "" -fsS -m 3 "$b/api/version" 2>/dev/null | grep -q '"version"' && llm_curl "" -fsS -m 3 "$b/api/tags" 2>/dev/null | grep -q '"models"'; then
     echo "ollama|Ollama|200"; return
   fi
-  body=$(curl -s -m 4 -w '\n%{http_code}' "${auth[@]}" "$b/v1/models" 2>/dev/null || true)
+  body=$(llm_curl "$k" -s -m 4 -w '\n%{http_code}' "$b/v1/models" 2>/dev/null || true)
   code=${body##*$'\n'}; body=${body%$'\n'*}
   case "$code" in
     401|403) echo "openai|OpenAI-kompatibel|$code"; return ;;
     200) printf '%s' "$body" | grep -q '"data"' || { echo "||nojson"; return; } ;;
     *) echo "||${code:-000}"; return ;;
   esac
-  if printf '%s' "$body" | grep -q '"owned_by":"llamacpp"' || curl -fsS -m 3 "${auth[@]}" "$b/props" 2>/dev/null | grep -q default_generation_settings; then echo "openai|llama.cpp|200"
-  elif printf '%s' "$body" | grep -q '"owned_by":"vllm"' || curl -fsS -m 3 "${auth[@]}" "$b/version" 2>/dev/null | grep -q '"version"'; then echo "openai|vLLM|200"
-  elif curl -fsS -m 3 "${auth[@]}" "$b/api/v0/models" 2>/dev/null | grep -q '"data"'; then echo "openai|LM Studio|200"
-  elif curl -fsS -m 3 -o /dev/null "$b/readyz" 2>/dev/null; then echo "openai|LocalAI|200"
+  if printf '%s' "$body" | grep -q '"owned_by":"llamacpp"' || llm_curl "$k" -fsS -m 3 "$b/props" 2>/dev/null | grep -q default_generation_settings; then echo "openai|llama.cpp|200"
+  elif printf '%s' "$body" | grep -q '"owned_by":"vllm"' || llm_curl "$k" -fsS -m 3 "$b/version" 2>/dev/null | grep -q '"version"'; then echo "openai|vLLM|200"
+  elif llm_curl "$k" -fsS -m 3 "$b/api/v0/models" 2>/dev/null | grep -q '"data"'; then echo "openai|LM Studio|200"
+  elif llm_curl "" -fsS -m 3 -o /dev/null "$b/readyz" 2>/dev/null; then echo "openai|LocalAI|200"
   else echo "openai|OpenAI-kompatibel|200"; fi
 }
 local_llms() {  # Server auf diesem Rechner: "PORT|TYP|SERVER|BIND" je Zeile
@@ -981,10 +1069,9 @@ configure() {
   fi
   set_env NUORB_INIT_LLM_TYPE "$ltype"; set_env NUORB_INIT_OLLAMA_URL "$url"
   [ -n "$key" ] && set_env NUORB_INIT_LLM_API_KEY "$key"
-  local models model auth=()
-  [ -n "$key" ] && auth=(-H "Authorization: Bearer $key")
-  if [ "$ltype" = ollama ]; then models=$(curl -fsS -m 4 "$url/api/tags" 2>/dev/null | json_ids)
-  else models=$(curl -fsS -m 4 "${auth[@]}" "$url/v1/models" 2>/dev/null | json_ids); fi
+  local models model
+  if [ "$ltype" = ollama ]; then models=$(llm_curl "" -fsS -m 4 "$url/api/tags" 2>/dev/null | json_ids)
+  else models=$(llm_curl "$key" -fsS -m 4 "$url/v1/models" 2>/dev/null | json_ids); fi
   if [ -n "$models" ]; then
     printf '%s\n' "$models" | head -12 | sed 's/^/      · /'
     model=$(ask "$(t "Model" "Modell")" "$(printf '%s\n' "$models" | head -1)")
@@ -1099,13 +1186,16 @@ start() {
 }
 
 finish() {
-  local code
+  local code host="$IP" bind again
+  # Nur an eine Adresse gebunden (--bind): dann gilt diese, unter der Heimnetz-Adresse antwortet nichts
+  bind=$(get_env NUORB_BIND 2>/dev/null || true)
+  case "$bind" in ""|0.0.0.0|::|"[::]") ;; "["*) host=$bind ;; *:*) host="[$bind]" ;; *) host=$bind ;; esac
   code=$("${DOCKER[@]}" exec "$CNAME" sh -c 'cat /opt/nuorb-state/nuorb/admin/setup-code.txt 2>/dev/null || cat /opt/data/nuorb/admin/setup-code.txt 2>/dev/null' || true)
   printf '\n%s' "$B$G"
   printf '  ══════════════════════════════════════════════════════════════\n'
   printf '   NuOrb %s\n' "$(t "is ready" "ist bereit")"
   printf '  ══════════════════════════════════════════════════════════════%s\n' "$N"
-  printf '   %s  %shttps://%s:%s%s\n' "$(t "Admin panel:" "Verwaltung: ")" "$B" "$IP" "$ADMIN_PORT" "$N"
+  printf '   %s  %shttps://%s:%s%s\n' "$(t "Admin panel:" "Verwaltung: ")" "$B" "$host" "$ADMIN_PORT" "$N"
   if [ -n "$code" ]; then
     printf '   %s  %s%s%s\n\n' "$(t "Setup code: " "Einrichtungscode:")" "$B$Y" "$code" "$N"
     printf '   1. %s\n' "$(t "Open the address in a browser. The certificate warning is expected (own certificate). Continue." \
@@ -1123,7 +1213,18 @@ finish() {
                              "Die Sprachmodelle (~530 MB) laden noch. Die Einrichtung zeigt den Fortschritt; Sprache geht danach.")" ;;
   esac
   printf '\n   %s %s\n' "$(t "Folder:" "Ordner:")" "$DIR"
-  printf '   %s curl -fsSL https://github.com/%s/releases/latest/download/install.sh | bash\n' "$(t "Update/repair:" "Update/Reparatur:")" "$REPO"
+  # Der Befehl muss genau diese Installation treffen, nie die Standardinstallation auf demselben Rechner
+  if [ -n "$SOURCE$IMAGE" ]; then
+    printf '   %s %s\n' "$(t "Update/repair:" "Update/Reparatur:")" \
+      "$(t "run the same install.sh command again with all its options (--source, --image, --name, --dir)." \
+           "denselben install.sh-Befehl mit allen Optionen noch einmal ausführen (--source, --image, --name, --dir).")"
+  else
+    again=""
+    [ "$NAME" = nuorb ] || again=" --name $NAME"
+    [ "$DIR" = "$HOME/nuorb" ] || again="$again --dir $(printf '%q' "$DIR")"
+    printf '   %s curl -fsSL https://github.com/%s/releases/latest/download/install.sh | bash%s\n' \
+      "$(t "Update/repair:" "Update/Reparatur:")" "$REPO" "${again:+ -s --$again}"
+  fi
   printf '   %s\n\n' "$(t "Never open ports $UI_PORT/$ADMIN_PORT to the internet; use a VPN when away." "Ports $UI_PORT/$ADMIN_PORT nie ins Internet freigeben; unterwegs ein VPN nutzen.")"
 }
 

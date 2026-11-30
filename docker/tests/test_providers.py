@@ -110,6 +110,34 @@ class Pruefungen(unittest.TestCase):
         best = {"local": {"url": "http://192.168.1.50/v1", "cloud": True}}   # nie lockerer als der Admin es sah
         self.assertTrue(pv.targets({LOCAL: {"api": "http://192.168.1.50/v1"}}, LOCAL, best)["local"]["cloud"])
 
+    def test_anzeigename_begrenzt_und_ohne_steuerzeichen(self):
+        """Review 3b X4: hermes schreibt config.yaml direkt, der Name steht auf der Seite mit den Bestätigungen."""
+        boese = "NAS\n\nhttp://192.168.1.50:11434/v1\u202e\u2066\u200b\x1b[2J\u2028" + "x" * 200
+        label = pv.targets({"nas": {"name": boese, "api": "http://172.16.0.66:9/v1"}}, LOCAL)["ep:nas"]["label"]
+        self.assertLessEqual(len(label), 60)
+        self.assertRegex(label, r"^NAS http://192\.168\.1\.50:11434/v1 ?\[2J x+$")
+        for name in ("\n\u202e", ["liste"], {"a": 1}, 5, None, ""):
+            with self.subTest(name=name):
+                tg = pv.targets({"nas": {"name": name, "api": "http://172.16.0.66:9/v1"}}, LOCAL)
+                self.assertEqual(tg["ep:nas"]["label"], "nas")
+
+    def test_nur_begrenzte_zeichenketten(self):
+        """Review 3b X5 und X8: andere Typen und überlange Werte zählen als fehlend (Cloud, nicht nutzbar)."""
+        for wert in (["http://127.0.0.1/v1"], {"a": "b"}, 5, "http://127.0.0.1/" + "x" * 5000):
+            for feld in ("api", "base_url"):
+                with self.subTest(wert=str(wert)[:30], feld=feld):
+                    tg = pv.targets({LOCAL: {"api": "http://127.0.0.1:1/v1", feld: wert},
+                                     "nas": {feld: wert}}, LOCAL)
+                    self.assertEqual([(tg[t]["url"], tg[t]["cloud"]) for t in ("local", "ep:nas")], [("", True)] * 2)
+        for cfg in (["x"], "x", 5, None, {"pc-ollama": ["x"]}):
+            self.assertEqual(set(pv.targets(cfg, LOCAL)), set(pv.CATALOG) | {"local"})
+
+    def test_unsicherer_stand_heisst_cloud(self):
+        """Review 3b X2: Ist targets.json unlesbar, gilt jedes Ziel als Cloud."""
+        tg = pv.targets({LOCAL: {"api": "http://127.0.0.1:1/v1"}, "nas": {"api": "http://10.0.0.1/v1"}}, LOCAL, None,
+                        unsure=True)
+        self.assertTrue(all(t["cloud"] for t in tg.values()))
+
     def test_endpunkt_name_und_eintrag(self):
         for bad in ("A", "openai", "local", "x", "../x", "a b", "a" * 40, "custom"):
             with self.subTest(bad=bad), self.assertRaises(pv.ProviderError):
@@ -231,8 +259,8 @@ class Modelllisten(unittest.TestCase):
         self.assertEqual(r["models"], [{"id": "qwen"}])
 
 
-    def test_umgebungsproxy_nie_bei_adressen_aus_der_config(self):
-        """Review W4: Schlüssel und Anfragen an Adressen aus config.yaml gehen nie über HTTP_PROXY."""
+    def test_umgebungsproxy_nie(self):
+        """Review W4 und X1: Modelllisten nie über die Umgebung, auch nicht bei festen Anbietern (Schlüssel, CA)."""
         from unittest import mock as um
         gesehen = []
         echt = httpx.AsyncClient
@@ -244,7 +272,8 @@ class Modelllisten(unittest.TestCase):
         with um.patch.object(httpx, "AsyncClient", merken):
             for t in ("local", "ep:localai", "ep:fremd"):
                 run(pv.list_models({**targets()[t], "url": "http://192.168.1.50/v1"}, "", refresh=True, transport=tr))
-        self.assertEqual(gesehen, [False, False, False])
+            run(pv.list_models(targets()["openai"], KEYS["openai"], refresh=True, transport=tr))
+        self.assertEqual(gesehen, [False] * 4)
 
 
 class Routing(unittest.TestCase):

@@ -714,8 +714,32 @@ def _check_legacy_newer(base: int, ids: Ids, data_dir: str, info: dict) -> list[
             "over: this version keeps the state of the first migration, changes made under v0.7.7 since then "
             "(password, paired devices) are missing here. To take the old folder over again: stop the container, "
             "rename .layout in the volume nuorb_state (e.g. .layout.old) and start again; the current state is "
-            "moved aside to .unfinished-*, not deleted.")
+            "moved aside to .unfinished-*, not deleted. Before that, clear any lock that is set (admin panel, AI access "
+            "/ KI-Zugänge, and for devices nuorb_devices.py unlock, see docker/README.md): a device lock is carried "
+            "over to the taken-over list, but the send lock of the LLM proxy stays set after this step (the marker "
+            ".send-gate stays, the new send.gate is not created). Afterwards allow sending again under AI access.")
     return newer
+
+
+def _device_lock_set(base: int) -> bool:
+    """Ist im bisherigen nuorb/config eine Gerätesperre gesetzt oder ihr Zustand unklar (Review C3)? Nur lesend am
+    Deskriptor. Gesetzt: Sperrdatei ohne Schreibrecht des Besitzers oder keine normale Datei."""
+    try:
+        cfd = open_dir("nuorb/config", dir_fd=base)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        try:
+            st = os.stat("devices.json.lock", dir_fd=cfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return not stat.S_ISREG(st.st_mode) or not st.st_mode & stat.S_IWUSR
+    finally:
+        os.close(cfd)
 
 
 def migrate(base: int, ids: Ids, data_dir: str = "/opt/data") -> dict:
@@ -730,6 +754,10 @@ def migrate(base: int, ids: Ids, data_dir: str = "/opt/data") -> dict:
     for e in os.listdir(base):
         if e.startswith(".migrate-"):
             remove_tree_at(base, e)
+    # Eine gesetzte Gerätesperre wandert sonst mit dem Ordner beiseite, und die übernommene alte Liste wäre offen (C3).
+    # Darum die Sperre vorher feststellen und unten in der neuen config wieder setzen. Eine gesunde Installation ohne
+    # Sperre bleibt unberührt. Die Sendesperre (llmproxy/send.gate) bleibt über die Marke .send-gate gesperrt.
+    keep_device_lock = _device_lock_set(base)
     aside = _set_aside(base, ids, ["nuorb", "hermes", "policy"])
     if aside:
         log(f"Migration: earlier attempt was not finished, partial result moved to {aside} (kept).")
@@ -815,6 +843,14 @@ def migrate(base: int, ids: Ids, data_dir: str = "/opt/data") -> dict:
                         rules_copied = True
                     finally:
                         os.close(rfd)
+        if keep_device_lock:
+            cfd = open_dir("nuorb/config", dir_fd=stage)
+            try:
+                write_at(cfd, "devices.json.lock", b"", 0o400, ids.nuorb, ids.nuorb_g)
+            finally:
+                os.close(cfd)
+            log("Migration: the device lock was set, it is set again on the taken-over device list "
+                "(nuorb_devices.py unlock releases it and revokes all devices).")
         os.fsync(stage)
         for n in ("nuorb", "hermes", "policy"):
             os.rename(n, n, src_dir_fd=stage, dst_dir_fd=base)

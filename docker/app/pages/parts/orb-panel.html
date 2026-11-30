@@ -1,0 +1,62 @@
+<!-- NuOrb (Docker): Orb im Admin-Panel (M21), aufklappbar auf jeder Seite. Logik in orb-panel.js, Aussehen in orb-panel.css. -->
+<div id="opRoot" class="op" data-noi18n data-orb="css" data-state="idle" data-alert="false">
+  <button id="opToggle" class="op-toggle" type="button" aria-expanded="false" aria-controls="opPanel" data-t-label="open">
+    <span class="op-ball" aria-hidden="true"></span><span data-t="title">Orb</span><span class="op-badge" aria-hidden="true">!</span>
+  </button>
+  <section id="opPanel" class="op-panel" aria-labelledby="opTitle" hidden>
+    <header class="op-head">
+      <div class="op-orb" aria-hidden="true">
+        <div class="orb-css"><i class="oc-ring r1"></i><i class="oc-ring r2"></i><i class="oc-glow"></i><b class="oc-core"></b></div>
+        <canvas id="opCanvas"></canvas>
+      </div>
+      <div class="op-title">
+        <h2 id="opTitle" data-t="title">Orb</h2>
+        <p id="opState" role="status"></p>
+      </div>
+      <button id="opNew" class="btn ghost small" type="button" data-t="new">New conversation</button>
+      <button id="opClose" class="btn ghost small" type="button" data-t="close">Close</button>
+    </header>
+
+    <div class="op-body">
+      <ul id="opStatus" class="op-status"></ul>
+      <div id="opLog" class="op-log" role="log" tabindex="0" data-t-label="log"></div>
+
+      <section id="opCard" class="op-card" role="group" aria-labelledby="opCardTitle" aria-describedby="opNote" tabindex="-1" hidden>
+        <h3 id="opCardTitle" data-t="appr_title">Approval needed</h3>
+        <dl id="opFacts" class="op-facts" tabindex="0" aria-labelledby="opCardTitle"></dl>
+        <p id="opNote" class="small"></p>
+        <div class="op-row">
+          <button id="opDeny" class="btn" type="button" data-t="deny">Deny</button>
+          <button id="opOnce" class="btn danger" type="button" data-t="once">Allow once</button>
+        </div>
+      </section>
+
+      <details class="op-box" open>
+        <summary data-t="tasks">Tasks</summary>
+        <ul id="opTasks" class="op-list"></ul>
+      </details>
+      <details id="opMore" class="op-box">
+        <summary data-t="more">Next up and notes</summary>
+        <h3 data-t="jobs">Next up</h3>
+        <ul id="opJobs" class="op-list"></ul>
+        <h3 data-t="notes">Notes</h3>
+        <ul id="opNotes" class="op-list"></ul>
+      </details>
+    </div>
+
+    <form id="opForm" class="op-form">
+      <label class="op-label" for="opText" data-t="input">Message to {brand}</label>
+      <textarea id="opText" rows="2" maxlength="4000" aria-describedby="opHint"></textarea>
+      <div class="op-row">
+        <button id="opSend" class="btn primary" type="submit" data-t="send">Send</button>
+        <button id="opStop" class="btn danger" type="button" data-t="stop" disabled>Stop</button>
+        <button id="opMic" class="btn" type="button" aria-pressed="false" aria-describedby="opMicNote" data-t="mic" disabled>Speak</button>
+        <button id="opMicCancel" class="btn ghost" type="button" data-t="mic_cancel" hidden>Discard</button>
+        <button id="opTask" class="btn ghost" type="button" data-t="task_start">Start as task</button>
+      </div>
+      <label class="op-check"><input id="opRead" type="checkbox"> <span data-t="read">Read answers aloud</span></label>
+      <p id="opMicNote" class="muted small"></p>
+      <p id="opHint" class="muted small" data-t="hint"></p>
+    </form>
+  </section>
+</div>

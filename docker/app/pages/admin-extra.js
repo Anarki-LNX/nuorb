@@ -99,6 +99,7 @@
       lang = vlang() || stored() || ok(s.ui_lang) || browser();
       toolsNotice();
       versionBar();
+      script("/static/docker/orb-panel.js").catch(() => {});   // M21: aufklappbarer Orb auf jeder Seite, nur nach Anmeldung
       if (!s.done && !sessionStorage.getItem("jl.setupSkipped") && location.hash !== "#einrichtung") location.hash = "einrichtung";
       return true;
     } catch (e) { return false; }

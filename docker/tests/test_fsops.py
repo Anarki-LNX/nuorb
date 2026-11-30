@@ -3,6 +3,8 @@
 zwischen Prüfung und Nutzung, Zwischendateien, Abbruch und Wiederholung."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import stat
@@ -699,6 +701,81 @@ class MigrationVertrauen(unittest.TestCase):
         self.assertEqual(i2["time"], i1["time"])                                   # keine neue Migration
         self.assertEqual((self.state / "nuorb/admin/auth.json").read_text(), '{"alg": "scrypt"}')
         self.assertNotIn("legacy_newer", json.loads((self.state / ".layout").read_text()))
+
+    def layout_umbenannt(self, geraete: int | None, gate: int | None) -> tuple[dict, str]:
+        """Review C3: erst migrieren, dann Sperren so setzen, wie sie nach einem Update vorliegen können, .layout
+        umbenennen (wie die Meldung es empfiehlt) und noch einmal migrieren. Gibt (Info, Ausgabe) zurück."""
+        altbestand(self.data)
+        self.migrate()
+        n = self.state / "nuorb"
+        if geraete is not None:
+            (n / "config/devices.json.lock").write_text("")
+            (n / "config/devices.json.lock").chmod(geraete)
+        (n / "llmproxy").mkdir(exist_ok=True)
+        if gate is not None:
+            (n / "llmproxy/send.gate").write_text("")
+            (n / "llmproxy/send.gate").chmod(gate)
+        (self.state / ".send-gate").write_text("")             # wie nuorb-init: Marke nach dem ersten Anlegen
+        (self.state / ".layout").rename(self.state / ".layout.old")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            return self.migrate(), out.getvalue()
+
+    def test_layout_umbenennen_behaelt_gesetzte_geraetesperre(self):
+        nd = lade("nuorb_devices_fsops_test", APP / "nuorb_devices.py", {})
+        _, aus = self.layout_umbenannt(geraete=0o400, gate=0o400)
+        lock = self.state / "nuorb/config/devices.json.lock"
+        self.assertTrue(lock.is_file())
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o400)
+        with self.assertRaises(nd.StoreError) as c:             # die übernommene alte Liste gilt als gesperrt
+            nd.load(self.state / "nuorb/config/devices.json")
+        self.assertEqual(c.exception.reason, "locked")
+        self.assertIn("device lock was set", aus)
+        # nichts gelöscht: der alte Stand mit seiner Sperre liegt beiseite
+        (alt,) = list(self.state.glob(".unfinished-*/nuorb/config/devices.json.lock"))
+        self.assertEqual(stat.S_IMODE(alt.stat().st_mode), 0o400)
+
+    def test_layout_umbenennen_ohne_sperre_bleibt_offen_und_startet(self):
+        nd = lade("nuorb_devices_fsops_test", APP / "nuorb_devices.py", {})
+        info, aus = self.layout_umbenannt(geraete=0o600, gate=0o600)
+        self.assertEqual(info["version"], fs.LAYOUT_VERSION)
+        self.assertFalse((self.state / "nuorb/config/devices.json.lock").exists(), "gesunde Installation: nichts gesperrt")
+        self.assertEqual((self.state / "nuorb/config/devices.json").read_text(), '{"d_1": {}}')
+        self.assertFalse(nd._used(self.state / "nuorb/config/devices.json"))          # keine Spur, keine Sperre
+        self.assertNotIn("device lock was set", aus)
+
+    def test_layout_umbenennen_ohne_vorherige_liste_startet(self):
+        self.layout_umbenannt(geraete=None, gate=None)
+        self.assertFalse((self.state / "nuorb/config/devices.json.lock").exists())
+
+    def sendesperre_bleibt_zu(self, modus: int):
+        # send.gate landet beiseite, nichts wird neu angelegt, die Marke bleibt (nuorb-init legt darum keine offene
+        # Datei an: der Proxy sendet nichts, bis „KI-Zugänge“ das Senden wieder erlaubt)
+        self.layout_umbenannt(geraete=None, gate=modus)
+        self.assertFalse((self.state / "nuorb/llmproxy/send.gate").exists())
+        self.assertTrue((self.state / ".send-gate").exists())
+        (alt,) = list(self.state.glob(".unfinished-*/nuorb/llmproxy/send.gate"))
+        self.assertEqual(stat.S_IMODE(alt.stat().st_mode), modus)
+
+    def test_layout_umbenennen_offene_sendesperre_bleibt_zu(self):
+        self.sendesperre_bleibt_zu(0o600)
+
+    def test_layout_umbenennen_gesetzte_sendesperre_bleibt_zu(self):
+        self.sendesperre_bleibt_zu(0o400)
+
+    def test_meldung_zum_umbenennen_nennt_die_sperren(self):
+        j = altbestand(self.data)
+        i1 = self.migrate()
+        (j / "admin/auth.json").write_text("neu")
+        spaeter = i1["epoch"] + 60
+        os.utime(j / "admin/auth.json", (spaeter, spaeter))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.migrate()
+        text = out.getvalue()
+        for teil in ("rename .layout", "clear any lock", "AI access", "KI-Zugänge", "send lock", "allow sending again"):
+            self.assertIn(teil, text)
+        self.assertNotRegex(text, "[\u2013\u2014]")
 
     def test_reclaim_gibt_verschobenen_ordner_nicht_an_hermes(self):
         self.migrate()

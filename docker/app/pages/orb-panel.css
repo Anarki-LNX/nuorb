@@ -1,0 +1,67 @@
+/* NuOrb (Docker): Orb im Admin-Panel (M21). Nur innerhalb von .op, damit die übrigen Ansichten unberührt bleiben.
+   Farben aus /ui/tokens.css, Orb ohne WebGL aus /ui/orb.css, Knöpfe aus admin.css. */
+.op-toggle { position: fixed; right: 14px; bottom: 10px; z-index: 40; display: inline-flex; align-items: center; gap: 9px; height: 44px;
+  padding: 0 16px; border: 1px solid var(--line-strong); border-radius: 22px; background: var(--bg-2); color: var(--text); font-weight: 600; }
+.op-toggle:hover { border-color: var(--cyan); }
+.op-ball { width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--cyan);
+  background: radial-gradient(circle at 50% 35%, var(--cyan-soft), var(--bg-1) 70%); box-shadow: 0 0 10px var(--cyan-glow); }
+.op[data-state="error"] .op-ball, .op[data-alert="true"] .op-ball { border-color: var(--amber); }
+.op[data-state="offline"] .op-ball { border-color: var(--text-3); box-shadow: none; }
+.op-badge { display: none; width: 20px; height: 20px; border-radius: 50%; background: var(--amber); color: var(--bg-0); font-weight: 700; line-height: 20px; }
+.op[data-alert="true"] .op-badge { display: inline-block; }
+.op-toggle[aria-expanded="true"] { display: none; }
+
+.op-panel { position: fixed; right: 14px; bottom: 14px; z-index: 40; display: flex; flex-direction: column; width: min(440px, calc(100vw - 28px));
+  height: min(760px, calc(100vh - 28px)); height: min(760px, calc(100dvh - 28px)); overflow: hidden; border: 1px solid var(--line-strong);
+  border-radius: var(--radius); background: var(--bg-1); box-shadow: 0 18px 60px rgba(0, 0, 0, .6); }
+.op-head { display: flex; align-items: center; gap: 8px; flex: none; padding: 10px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.op-title { flex: 1 1 120px; min-width: 0; }
+.op-title p { margin: 0; color: var(--text-2); font-size: 13px; }
+.op-orb { position: relative; width: 84px; height: 84px; flex: none; }
+.op-orb canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.op[data-orb="css"] .op-orb canvas { visibility: hidden; }
+
+.op-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 12px 14px; }
+.op-status { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.op-status .chip { white-space: normal; height: auto; min-height: 26px; }
+.op-log { flex: 1 0 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 2px; }
+.op-msg { border: 1px solid var(--line); border-radius: 12px; padding: 8px 11px; background: var(--panel); }
+.op-user { margin-left: 28px; background: var(--panel-hi); }
+.op-tool { border-style: dashed; font-size: 12.5px; }
+.op-err { border-color: var(--red); }
+.op-who { display: block; font-size: 11.5px; color: var(--text-2); }
+.op-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.op-say { margin-top: 6px; }
+
+.op-card { flex: none; border: 2px solid var(--amber); border-radius: 12px; padding: 12px; background: var(--bg-2); }
+.op-card h3 { color: var(--amber); }
+/* Nichts gekürzt: lange Angaben rollen innerhalb der Karte */
+.op-facts { margin: 0; max-height: 280px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; }
+.op-facts dt { color: var(--text-2); }
+.op-facts dd { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.op-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+
+.op-box { flex: none; border-top: 1px solid var(--line); padding-top: 8px; }
+.op-box summary { cursor: pointer; color: var(--cyan-soft); }
+.op-box h3 { margin: 8px 0 2px; font-size: 13px; }
+.op-list { margin: 6px 0 0; padding: 0; list-style: none; }
+.op-list li { padding: 5px 0; overflow-wrap: anywhere; }
+.op-list .warn { color: var(--amber); }
+
+.op-form { flex: none; padding: 10px 14px 12px; border-top: 1px solid var(--line); max-height: 50%; overflow-y: auto; }
+.op-label { display: block; margin-bottom: 4px; color: var(--text-2); font-size: 13px; }
+.op-form textarea { display: block; width: 100%; min-height: 54px; resize: vertical; padding: 8px 10px; border: 1px solid var(--line-strong);
+  border-radius: 10px; background: var(--bg-0); }
+.op-check { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; }
+.op-form p { margin: 4px 0 0; }
+.op :focus-visible, .op-toggle:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+/* Kleine Bildschirme: ganzer Bildschirm, größere Tippflächen */
+@media (max-width: 560px) {
+  .op-panel { inset: 0; width: auto; height: auto; border: 0; border-radius: 0; padding-bottom: env(safe-area-inset-bottom); }
+  .op-orb { width: 54px; height: 54px; }
+  .op-panel .btn { min-height: 44px; }
+  .op-form textarea { font-size: 16px; }   /* sonst zoomt iOS beim Schreiben */
+}
+@media (max-height: 560px) { .op-orb { width: 44px; height: 44px; } .op-log { flex-basis: 120px; } }
+@media (prefers-reduced-motion: reduce) { .op * { animation: none !important; transition: none !important; scroll-behavior: auto; } }

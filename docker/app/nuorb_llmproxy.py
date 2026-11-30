@@ -17,7 +17,8 @@ spricht nach innen OpenAI Chat Completions (/v1/models, /v1/chat/completions, mi
   * zählt Token je Client, Rolle und Ziel (usage aus der Antwort, im Stream per stream_options.include_usage;
     fehlt sie oder ist sie unplausibel: Schätzung Bytes/4, als geschätzt markiert) und setzt Tagesbudgets durch. Vor
     jedem Versuch reserviert er eine Anfrage und die geschätzten Token und Kosten der Eingabe, danach rechnet er ab.
-    Jeder gesendete Versuch zählt, auch bei Abbruch oder Ausnahme. Protokoll append-only als JSON-Zeilen (usage.jsonl, 0600), nie mit Inhalten.
+    Jeder gesendete Versuch zählt, auch bei Abbruch oder Ausnahme. Nicht gesendete zählen nie (Review 3b X6). Wer oft
+    vergeblich anfragt, wird kurz gebremst (MAX_UNSENT). Protokoll append-only als JSON-Zeilen (usage.jsonl, 0600), nie mit Inhalten.
 
 Modellrouting je Rolle (M13-01, M13-03, M32-02, M32-05): routes.json im Proxy-Zustand (0600, fd-basiert wie
 clients.json, Panel: /api/llm-clients/routing). Je Rolle optional primary {target, model}, fallback (bis 3 Ziele)
@@ -38,7 +39,7 @@ Zieladressen (Review Welle 3, W1): config.yaml gehört hermes, ihre Adressen sin
 „local“ und alle eigenen Endpunkte (ep:…) gilt nur die Adresse, die der Admin im Panel bestätigt hat („KI-Zugänge“,
 „Zieladressen“), gespeichert in targets.json im Proxy-Zustand (Regeln wie routes.json):
   {"schema": 1, "targets": {"local": {"url": "http://192.168.1.50:11434/v1", "cloud": false, "owner": null,
-                                      "confirmed": 1764500000}}}
+                                      "peer": null, "key": "<Fingerabdruck>", "confirmed": 1764500000}}}
   * Nichts wird automatisch aus config.yaml übernommen. Fehlt die Bestätigung oder weicht die Adresse ab, antwortet
     der Proxy mit 503 und sendet nichts, auch keinen Schlüssel (ein bestätigtes Fallback-Ziel darf antworten).
   * Vor jedem Versuch wird der Name einmal aufgelöst. Alle IPs müssen zur bestätigten Einstufung passen
@@ -46,7 +47,13 @@ Zieladressen (Review Welle 3, W1): config.yaml gehört hermes, ihre Adressen sin
     bleiben beim Namen.
   * Zeigt die Adresse auf diesen Server (Loopback oder eigene IP): Ports von NuOrb sind gesperrt, und der Lauscher
     muss denselben Benutzern gehören wie bei der Bestätigung (owner, uids), nie hermes oder einem anderen Benutzer
-    von NuOrb. Geprüft wird vor dem Verbinden und danach noch einmal, bevor etwas gesendet wird.
+    von NuOrb. Geprüft wird vor dem Verbinden und danach noch einmal. Danach muss die Gegenstelle genau dieser
+    Verbindung von einem bestätigten Benutzer angenommen worden sein (peer, Review 3b X3), erst dann wird gesendet.
+    owner und peer dürfen sich unterscheiden: Bei nginx oder Socket-Aktivierung gehört der Lauscher root.
+  * Auch der Schlüssel ist gebunden (key, Review 3b X7), denn er liegt in Dateien von hermes. Gespeichert ist nur ein
+    HMAC mit einem geheimen Wert von nuorb (fingerprint.key). Ein getauschter Schlüssel liefe über ein fremdes Konto,
+    darum brauchen auch die festen Cloud-Anbieter eine Bestätigung. Ist der Schlüssel anders: 503.
+  * Cloud-Modelle hinter einem lokalen Ollama erkennt der Proxy nur am Namen.
   * Nicht prüfbar ist ein Dienst auf einem anderen Rechner oder in einem anderen Container. Ohne https kann ihn dort
     jeder nachahmen, der dessen Adresse im Netz übernimmt.
 
@@ -59,6 +66,10 @@ Weiterleitungen werden nicht verfolgt, Antworten von Fehlern gekürzt und ohne S
 Phase 1 unterstützt Ziele mit OpenAI-kompatiblem Chat-Completions-Weg: OpenAI, OpenRouter, DeepSeek, Mistral,
 Gemini (deren OpenAI-kompatibler Weg /v1beta/openai), eigene Endpunkte, lokales Gehirn. Anthropic nicht (nur nativ
 über Hermes); Responses API nicht (Hermes nutzt sie für OpenAI selbst).
+
+hermes kann den Dateidienst anhalten und config.yaml beliebig füllen (Review 3b X5). Gelesen wird darum in eigenen
+Threads mit Frist, und aus config.yaml nur der Knotenbaum von providers: Aliase und Merge-Schlüssel werden nie
+ausgeklappt.
 
 Datenquellen über einen Resolver: im Image HfsResolver (config.yaml und .env gehören hermes, gelesen NUR über den
 Hermes-Dateidienst nuorb-hfs, lesend wie das Panel), routing.json aus dem Admin-Bereich von nuorb; in Tests Dateien.
@@ -85,6 +96,7 @@ würden das Budget nicht teilen. clients.json liest er bei jeder Anfrage neu: Wi
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import errno
 import fcntl
@@ -99,8 +111,11 @@ import secrets
 import socket
 import stat
 import sys
+import threading
 import time
 import urllib.parse
+from collections import deque
+from collections.abc import Callable
 from typing import Any
 from dataclasses import dataclass, field
 
@@ -122,6 +137,17 @@ READ_TIMEOUT = 300.0                # je Lesevorgang
 TOTAL_TIMEOUT = 900.0               # Gesamtfrist einer Anfrage nach dem Body, über alle Versuche samt Antwort (W6)
 BODY_TIMEOUT = 30.0                 # so lange darf der Client für den ganzen Body brauchen (W8)
 RESOLVE_TIMEOUT = 5.0
+PLAN_TIMEOUT = 10.0                 # Lesen von config.yaml und .env über den Dateidienst samt Routenwahl (X5)
+CHECK_TTL = 600                     # so lange gilt die Kennung einer angezeigten Zieladresse (Sekunden, Y3)
+CHECK_SECRET = secrets.token_bytes(32)   # nur im Speicher des Panels: nach einem Neustart die Seite neu laden
+PEER_WAIT = 5.0                     # so lange darf der Dienst brauchen, um die Verbindung anzunehmen (X3)
+LOCK_FILE = ".lock"
+LOCK_TIMEOUT = 5.0                  # so lange wartet eine Änderung am Zustand auf eine andere, danach Conflict (Y1)
+# Grenze für config.yaml und .env (Review 3c Y2). Vorgeschlagen waren etwa 128 kB, aber schon die Vorlage von Hermes
+# v0.23.4 (cli-config.yaml.example) hat 133735 Bytes, fast nur Kommentare. Darum 256 KiB, wie im Panel (CONFIG_MAX).
+MAX_CONFIG = 256 << 10
+MAX_UNSENT = 30                     # nicht gesendete Anfragen je Client in UNSENT_WINDOW Sekunden, danach 429 (X6)
+UNSENT_WINDOW = 60.0
 MAX_ERR = 64 << 10                  # so viel wird von einer Fehlerantwort gelesen (ausgegeben werden höchstens 2000 Zeichen)
 MAX_LINE = 1 << 20                  # längste Zeile im Stream, in der nach usage gesucht wird
 MAX_COUNT = 10**9                   # größere Tokenzahlen gelten als unplausibel
@@ -137,6 +163,7 @@ _CLIENT_ID = re.compile(r"c_[0-9a-f]{12}")
 # Modellrouting je Rolle (M13-01) und Grenzen (M32-02, M32-05), Datei routes.json im Proxy-Zustand
 ROUTES_FILE = "routes.json"
 TARGETS_FILE = "targets.json"       # vom Admin bestätigte Zieladressen (Review W1)
+FINGERPRINT_FILE = "fingerprint.key"   # geheimer Wert für die Fingerabdrücke der Schlüssel (Review 3b X7)
 MAX_ROUTE_FALLBACK = 3
 MAX_PARALLEL = 256
 # Standard ohne routes.json: großzügig, verhindert aber unkontrollierte Parallelität (vor allem in der Cloud)
@@ -156,6 +183,16 @@ PROTECTED_PORTS = frozenset(int(x) for x in ",".join([
 # Benutzer im Container: Lauscht einer davon auf einer Zieladresse, wird nie gesendet
 SERVICE_USERS = ("hermes", "hermescode", "nuorb", "nuorbpol")
 PANEL_HINT = "Im Panel unter „KI-Zugänge“ bei „Zieladressen“ die Adresse prüfen und bestätigen"
+PROVIDER_FIELDS = ("name", "api", "base_url", "api_key", "key_env")
+# Eigene kleine Pools (Review 3b X5): Hängt der Dateidienst oder eine Namensauflösung, sind höchstens diese Threads
+# belegt, nie die Ereignisschleife oder der gemeinsame Pool. Wer keinen Platz bekommt, läuft in die Frist (503).
+PLAN_POOL = concurrent.futures.ThreadPoolExecutor(4, "llmproxy-plan")
+DNS_POOL = concurrent.futures.ThreadPoolExecutor(4, "llmproxy-dns")
+PEER_POOL = concurrent.futures.ThreadPoolExecutor(16, "llmproxy-peer")
+
+
+async def in_pool(pool: concurrent.futures.Executor, timeout: float, fn, *args):
+    return await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(pool, fn, *args), timeout)
 
 
 def providers_module():
@@ -174,6 +211,18 @@ class ProxyError(Exception):
         self.info: dict | None = None
 
 
+class PanelError(ValueError):
+    pass
+
+
+class Conflict(PanelError):
+    """Der Zustand wurde inzwischen geändert oder ist gerade gesperrt: nichts geschrieben (Panel: 409)."""
+
+
+class Busy(Conflict):
+    """state_lock nicht rechtzeitig bekommen."""
+
+
 # ------------------------------------------------------------------ Clients (Tokens nur als Hash)
 def _open_state(state_dir: str, create: bool = True) -> int:
     parent, name = os.path.split(state_dir.rstrip("/"))
@@ -190,6 +239,314 @@ def _open_state(state_dir: str, create: bool = True) -> int:
         os.close(fd)
         raise ProxyError(500, "Proxy-Zustand: falscher Besitzer oder für andere zugänglich", "server_error")
     return fd
+
+
+LOCK_ROOT_HINT = ("Das kann nur root beheben, im Container: .lock im Ordner llmproxy in einen freien Namen umbenennen "
+                  "(nichts löschen) und den Container sofort neu starten, damit niemand die alte Datei weiter nutzt")
+
+
+def _open_lock(state_dir: str, *, check: bool = True) -> tuple[int, os.stat_result]:
+    """Sperrdatei öffnen (bei Bedarf anlegen), ohne zu sperren. Symlink, Gerät, FIFO, Ordner, falscher Besitzer oder
+    Modus: ProxyError 503. check=False nimmt nur einen falschen Modus hin (lock_repair)."""
+    dfd = _open_state(state_dir)
+    try:
+        try:
+            fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600,
+                         dir_fd=dfd)
+        except OSError:
+            raise ProxyError(503, "Sperrdatei nicht benutzbar", "server_error", code="lock") from None
+    finally:
+        os.close(dfd)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+        os.close(fd)
+        raise ProxyError(503, "Sperrdatei: keine reguläre Datei oder falscher Besitzer", "server_error", code="lock")
+    if check and stat.S_IMODE(st.st_mode) & 0o077:
+        os.close(fd)
+        raise ProxyError(503, "Sperrdatei: für andere zugänglich", "server_error", code="lock")
+    return fd, st
+
+
+def check_lock(state_dir: str) -> None:
+    """Der Proxy sendet nur, wenn die Sperrdatei benutzbar ist (Review 3d Z8). Sonst könnte ein Widerruf an ihr
+    scheitern, während er weiter sendet. Geprüft wird dasselbe wie in state_lock."""
+    os.close(_open_lock(state_dir)[0])
+
+
+def lock_status(state_dir: str) -> dict:
+    """Für das Panel: {problem, fixable}. fixable: Nur der Modus ist falsch, das kann lock_repair beheben."""
+    try:
+        check_lock(state_dir)
+        return {"problem": None, "fixable": False}
+    except ProxyError as exc:
+        problem = exc.msg
+    try:
+        os.close(_open_lock(state_dir, check=False)[0])
+        return {"problem": problem, "fixable": True}
+    except ProxyError:
+        return {"problem": f"{problem}. {LOCK_ROOT_HINT}", "fixable": False}
+
+
+def _panel_lock_repair(state_dir: str, body: dict) -> dict:
+    """Nur die Rechte DERSELBEN Datei auf 0600 setzen, am offenen Deskriptor. Keine neue Sperrdatei: Sonst könnten zwei
+    Prozesse zugleich sperren, einer mit der alten und einer mit der neuen Datei. Alles andere ist Sache von root."""
+    s = lock_status(state_dir)
+    if s["problem"] is None:
+        raise PanelError("Die Sperrdatei ist in Ordnung, nichts geändert")
+    if not s["fixable"]:
+        raise PanelError(s["problem"])
+    if body.get("confirm") is not True:
+        raise PanelError("Bitte bestätigen (confirm: true)")
+    fd, st = _open_lock(state_dir, check=False)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    check_lock(state_dir)
+    return {"repaired": True, "mode": f"{stat.S_IMODE(st.st_mode):04o}"}
+
+
+@contextlib.contextmanager
+def state_lock(state_dir: str):
+    """Sperre für alle Prozesse (Panel, Proxy, Kommandozeile) um Lesen, Ändern und Schreiben (Review 3c Y1). Darunter
+    läuft nur Schnelles: nie Dateidienst, Namensauflösung oder Netz. Wer sie in LOCK_TIMEOUT Sekunden nicht bekommt,
+    bricht mit Conflict ab. Endet der Prozess, gibt der Kern sie frei. Nicht verschachteln.
+    Die Datei liegt im Zustandsordner (0700, nuorb) und bleibt liegen: Gelöscht könnten zwei zugleich sperren."""
+    fd, _st = _open_lock(state_dir)
+    try:
+        end = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise Busy("Eine andere Änderung läuft gerade, nichts geändert. Bitte noch einmal versuchen") \
+                        from None
+                time.sleep(0.02)
+        yield
+    finally:
+        os.close(fd)
+
+
+# ------------------------------------------------------------------ Sendesperre (Review Bündel B3)
+# send.gate ist leer und bleibt dauerhaft liegen. Gesendet wird nur bei genau Modus 0600, eigenem Besitzer und einem
+# einzigen Link. Alles andere sperrt, auch eine fehlende Datei. Scheitert ein Widerruf, setzt close_gate am Deskriptor
+# 0400. Das braucht weder state_lock noch Platz für neue Daten und gilt auch nach einem Neustart.
+#   * Angelegt wird sie einmal von nuorb-init (gate-init, als nuorb), danach setzt root die Marke GATE_MARK außerhalb
+#     dieses Ordners. Marke da und Datei weg heißt „verloren“: Sie bleibt gesperrt und wird nie neu angelegt.
+#     Eine vorhandene Datei ändert gate-init nie, auch keine gesperrte.
+#   * Geöffnet wird nur in open_gate, unter state_lock und nach dem Widerruf aller Zugänge. Welcher Widerruf
+#     gescheitert ist, lässt sich bei voller Platte nicht festhalten. Darum genügt ein einzelner nicht.
+GATE_FILE = "send.gate"
+GATE_OPEN, GATE_CLOSED = 0o600, 0o400
+GATE_MARK = os.environ.get("NUORB_STATE_ROOT", "/opt/nuorb-state") + "/.send-gate"
+REVOKE_TIMEOUT = 10.0               # so lange darf ein Widerruf insgesamt dauern, danach wird gesperrt
+GATE_TIMEOUT = 5.0                  # so lange darf das Sperren dauern
+STOP_COMMAND = "docker exec nuorb /command/s6-svc -d /run/service/nuorb-llmproxy"
+
+
+def _why(exc: BaseException) -> str:
+    """Kurzer technischer Grund ohne Pfade, in beiden Sprachen gleich."""
+    if isinstance(exc, ProxyError):
+        return f"ProxyError {exc.code or exc.status}"
+    name = errno.errorcode.get(exc.errno or 0, "") if isinstance(exc, OSError) else ""
+    return f"{exc.__class__.__name__} {name}".strip()
+
+
+class Unsafe(PanelError):
+    """Eine Änderung, die Rechte wegnimmt, ist nicht sicher gespeichert (Panel: 503). de und en sagen, was jetzt gilt."""
+
+    def __init__(self, de: str, en: str):
+        super().__init__(de)
+        self.de, self.en = de, en
+
+
+class RevokeFailed(Unsafe):
+    """Nicht sicher widerrufen. closed: Die Sendesperre ist gesetzt und geprüft."""
+
+    def __init__(self, closed: bool, why: str):
+        self.closed = closed
+        if closed:
+            super().__init__(
+                f"Nicht sicher widerrufen ({why}). Die Sendesperre ist gesetzt: Der Proxy sendet nichts mehr, auch "
+                "nicht nach einem Neustart. Ursache beheben, dann auf dieser Seite alle Zugänge widerrufen und das "
+                "Senden wieder erlauben.",
+                f"Not safely revoked ({why}). The send lock is set: the proxy sends nothing, not even after a "
+                "restart. Fix the cause, then revoke all access on this page and allow sending again.")
+        else:
+            super().__init__(
+                f"NICHT WIDERRUFEN ({why}), auch die Sendesperre ließ sich nicht sicher setzen. Der Zugang kann "
+                f"weiter senden. Den Proxy sofort auf dem Server stoppen (Containername bei Bedarf anpassen): "
+                f"{STOP_COMMAND} Den Container erst neu starten, wenn der Widerruf gelungen ist, sonst läuft auch "
+                "der Proxy wieder.",
+                f"NOT REVOKED ({why}), and the send lock could not be set safely. This access can still send. Stop "
+                f"the proxy on the server immediately (adjust the container name if needed): {STOP_COMMAND} Do not "
+                "restart the container until the access is revoked, otherwise the proxy runs again.")
+
+
+class NotSaved(Unsafe):
+    def __init__(self, why: str):
+        super().__init__(
+            f"Nicht sicher gespeichert ({why}). Geh davon aus, dass die bisherige Erlaubnis weiter gilt und der "
+            f"Proxy weiter sendet. Seite neu laden und den Stand prüfen. Muss das Senden sofort aufhören: "
+            f"{STOP_COMMAND} (Containername bei Bedarf anpassen, nach einem Neustart läuft der Proxy wieder).",
+            f"Not safely saved ({why}). Assume that the previous permission still applies and the proxy keeps "
+            f"sending. Reload the page and check. If sending must stop immediately: {STOP_COMMAND} (adjust the "
+            "container name if needed, the proxy runs again after a restart).")
+
+
+def bounded(timeout: float, fn: Callable[..., Any], *args: Any) -> Any:
+    """fn in einem eigenen Thread, höchstens timeout Sekunden warten (sonst TimeoutError). Ein hängender Dateizugriff
+    belegt so keinen Platz in einem gemeinsamen Pool."""
+    f: concurrent.futures.Future = concurrent.futures.Future()
+
+    def run() -> None:
+        try:
+            f.set_result(fn(*args))
+        except BaseException as exc:   # noqa: BLE001  geht an den Aufrufer
+            f.set_exception(exc)
+    threading.Thread(target=run, name="llmproxy-bounded", daemon=True).start()
+    return f.result(timeout)
+
+
+def check_gate(state_dir: str) -> None:
+    """ProxyError 503, wenn nicht gesendet werden darf. Liest jedes Mal neu, ohne Zwischenspeicher."""
+    try:
+        dfd = _open_state(state_dir, create=False)
+        try:
+            fd, st = fs.open_file(dfd, GATE_FILE)
+            os.close(fd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        raise ProxyError(503, "Sendesperre: Datei fehlt oder ist nicht lesbar, nichts gesendet", "server_error",
+                         code="gate") from None
+    if st.st_uid != os.geteuid() or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != GATE_OPEN:
+        raise ProxyError(503, "Sendesperre ist gesetzt, nichts gesendet", "server_error", code="gate")
+
+
+def gate_status(state_dir: str) -> dict:
+    """Für das Panel: {open, problem, command}."""
+    try:
+        check_gate(state_dir)
+        return {"open": True, "problem": None, "command": STOP_COMMAND}
+    except ProxyError as exc:
+        return {"open": False, "problem": exc.msg, "command": STOP_COMMAND}
+
+
+def _sync(fd: int) -> None:
+    """fsync. Nur „kennt dieses Dateisystem nicht“ (bei Ordnern) ist kein Fehler."""
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+            raise
+
+
+def _close_gate(state_dir: str) -> None:
+    dfd = _open_state(state_dir, create=False)
+    try:
+        try:
+            fd = os.open(GATE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        except FileNotFoundError:
+            # fehlt sie, legte gate-init sie ohne Marke beim nächsten Start offen an: darum jetzt gesperrt anlegen
+            fd = os.open(GATE_FILE, os.O_RDONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, GATE_CLOSED,
+                         dir_fd=dfd)
+            _sync(dfd)
+        except PermissionError:
+            return                                # eigener Modus ohne Leserecht: gesperrt, gate-init ändert ihn nie
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return                            # Symlink: gesperrt, gate-init ändert ihn nie
+            raise
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+                os.fchmod(fd, GATE_CLOSED)
+                _sync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def close_gate(state_dir: str) -> bool:
+    """Senden sperren, ohne state_lock. True nur, wenn die Sperre gesetzt, gesichert und über den Namen geprüft ist."""
+    try:
+        bounded(GATE_TIMEOUT, _close_gate, state_dir)
+        check_gate(state_dir)
+    except ProxyError as exc:
+        return exc.code == "gate"
+    except Exception as exc:   # noqa: BLE001  jeder Fehler heißt: nicht sicher gesperrt
+        print(f"[nuorb-llmproxy] Sendesperre nicht gesetzt: {exc.__class__.__name__}", flush=True)
+    return False
+
+
+def init_gate(state_dir: str) -> bool:
+    """Nur für nuorb-init: send.gate einmalig offen anlegen. Eine vorhandene Datei bleibt, wie sie ist. Mit Marke wird
+    nie angelegt. False: nichts angelegt und keine Datei da, der Proxy sendet nichts."""
+    with state_lock(state_dir):
+        dfd = _open_state(state_dir)
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.stat(GATE_FILE, dir_fd=dfd, follow_symlinks=False)
+                return True
+            if os.path.lexists(GATE_MARK):
+                return False
+            fd = os.open(GATE_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, GATE_OPEN,
+                         dir_fd=dfd)
+            try:
+                _sync(fd)
+            finally:
+                os.close(fd)
+            _sync(dfd)
+            return True
+        finally:
+            os.close(dfd)
+
+
+def open_gate(state_dir: str) -> list[str]:
+    """Alle Zugänge widerrufen und danach das Senden erlauben, beides unter derselben Sperre. Gibt die widerrufenen
+    IDs zurück. Jeder Fehler davor lässt die Sendesperre gesetzt."""
+    with state_lock(state_dir):
+        gone = sorted(load_clients(state_dir))
+        _save_clients(state_dir, {})
+        dfd = _open_state(state_dir)
+        try:
+            _sync(dfd)
+            if load_clients(state_dir):
+                raise PanelError("Nicht alle Zugänge sind widerrufen, die Sendesperre bleibt gesetzt")
+            try:
+                fd, st = fs.open_file(dfd, GATE_FILE)
+            except FileNotFoundError:
+                fd = os.open(GATE_FILE, os.O_RDONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             GATE_CLOSED, dir_fd=dfd)
+                st = os.fstat(fd)
+            except OSError:
+                raise PanelError(GATE_ROOT_HINT) from None
+            try:
+                if st.st_uid != os.geteuid() or st.st_nlink != 1:
+                    raise PanelError(GATE_ROOT_HINT)
+                try:
+                    _sync(dfd)
+                    os.fchmod(fd, GATE_OPEN)
+                    _sync(fd)
+                    check_gate(state_dir)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(fd, GATE_CLOSED)
+                    raise
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dfd)
+    return gone
+
+
+GATE_ROOT_HINT = ("Alle Zugänge sind widerrufen, aber send.gate im Ordner llmproxy ist nicht sicher, die Sendesperre "
+                  "bleibt. Nur root kann das beheben: send.gate in einen freien Namen umbenennen (nichts löschen), "
+                  "danach hier erneut freigeben")
 
 
 def load_clients(state_dir: str) -> dict:
@@ -243,13 +600,8 @@ def _is_amount(v) -> bool:
 
 
 def _save_clients(state_dir: str, clients: dict) -> None:
-    dfd = _open_state(state_dir)
-    try:
-        fcntl.flock(dfd, fcntl.LOCK_EX)
-        fs.write_at(dfd, CLIENTS_FILE, (json.dumps({"schema": SCHEMA, "clients": clients}, indent=1,
-                                                   sort_keys=True) + "\n").encode(), 0o600)
-    finally:
-        os.close(dfd)
+    """Nur unter state_lock und mit dem dort gelesenen Stand."""
+    _write_state(state_dir, CLIENTS_FILE, {"schema": SCHEMA, "clients": clients})
 
 
 def issue_client(state_dir: str, name: Any, roles: list[str], *, allow_cloud: bool = False, tokens_day: int = 0,
@@ -268,30 +620,51 @@ def issue_client(state_dir: str, name: Any, roles: list[str], *, allow_cloud: bo
     if type(allow_cloud) is not bool or type(sensitive) is not bool or any(type(x) is not int or x < 0 for x in (tokens_day, requests_day)) or \
             not _is_amount(cost_day) or type(parallel) is not int or not 0 <= parallel <= MAX_PARALLEL:
         raise ValueError("Grenzen ungültig")
-    clients = load_clients(state_dir)
     cid, token = "c_" + secrets.token_hex(6), "nuorbp_" + secrets.token_urlsafe(32)
-    clients[cid] = {"name": name, "token_sha256": hashlib.sha256(token.encode()).hexdigest(), "roles": sorted(roles),
-                    "allow_cloud": allow_cloud, "budget": {"tokens_day": tokens_day, "requests_day": requests_day},
-                    "created": int(time.time())}
+    new: dict = {"name": name, "token_sha256": hashlib.sha256(token.encode()).hexdigest(), "roles": sorted(roles),
+                 "allow_cloud": allow_cloud, "budget": {"tokens_day": tokens_day, "requests_day": requests_day},
+                 "created": int(time.time())}
     if sensitive:
-        clients[cid]["sensitive"] = True
+        new["sensitive"] = True
     if cost_day:
-        clients[cid]["budget"]["cost_day"] = cost_day
+        new["budget"]["cost_day"] = cost_day
     if parallel:
-        clients[cid]["budget"]["parallel"] = parallel
-    if handoff:
-        clients[cid]["handoff"] = handoff_token(handoff, token)   # erst ablegen, dann gültig machen
-    _save_clients(state_dir, clients)
+        new["budget"]["parallel"] = parallel
+    with state_lock(state_dir):
+        if not gate_status(state_dir)["open"]:    # B3: Beim Freigeben würde auch dieser Zugang widerrufen
+            raise PanelError("Die Sendesperre ist gesetzt, kein neuer Zugang angelegt")
+        clients = load_clients(state_dir)
+        if handoff:
+            new["handoff"] = handoff_token(handoff, token)   # erst ablegen, dann gültig machen
+        clients[cid] = new
+        _save_clients(state_dir, clients)
     return cid, token
 
 
+def _revoke(state_dir: str, cid: str) -> bool:
+    with state_lock(state_dir):
+        clients = load_clients(state_dir)
+        if cid not in clients:
+            return False
+        del clients[cid]
+        _save_clients(state_dir, clients)
+        dfd = _open_state(state_dir)
+        try:
+            _sync(dfd)                            # write_at übergeht diesen Fehler, hier zählt er
+        finally:
+            os.close(dfd)
+        if cid in load_clients(state_dir):
+            raise OSError(errno.EIO, "Eintrag noch vorhanden")
+        return True
+
+
 def revoke_client(state_dir: str, cid: str) -> bool:
-    clients = load_clients(state_dir)
-    if cid not in clients:
-        return False
-    del clients[cid]
-    _save_clients(state_dir, clients)
-    return True
+    """Zugang widerrufen. False: Es gibt ihn nicht. Gelingt es nicht sicher (Platte voll, Sperre belegt oder defekt,
+    Zugriff hängt, Abbruch), wird das Senden gesperrt und RevokeFailed ausgelöst. Nichts davon wird hier geöffnet."""
+    try:
+        return bounded(REVOKE_TIMEOUT, _revoke, state_dir, cid)
+    except BaseException as exc:   # noqa: BLE001  auch Strg+C: Danach darf der Zugang nicht weiter senden
+        raise RevokeFailed(close_gate(state_dir), _why(exc)) from None
 
 
 def handoff_token(name: str, token: str, out_dir: str | None = None) -> str:
@@ -418,48 +791,64 @@ def _read_state(state_dir: str, name: str) -> bytes | None:
         os.close(dfd)
 
 
-def _write_state(state_dir: str, name: str, data: dict) -> None:
+def _write_state(state_dir: str, name: str, data: dict | bytes) -> None:
+    """Atomar ersetzen. Änderungen an Bestehendem nur unter state_lock."""
+    raw = data if isinstance(data, bytes) else \
+        (json.dumps(data, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode()
     dfd = _open_state(state_dir)
     try:
-        fcntl.flock(dfd, fcntl.LOCK_EX)
-        fs.write_at(dfd, name, (json.dumps(data, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode(), 0o600)
+        fs.write_at(dfd, name, raw, 0o600)
     finally:
         os.close(dfd)
 
 
 def load_routes(state_dir: str) -> dict:
     """routes.json fail closed: fehlt = leer (keine Rolle hat Cloud), ungültig = ProxyError 503 (siehe _read_state)."""
+    return load_routes_rev(state_dir)[0]
+
+
+def load_routes_rev(state_dir: str) -> tuple[dict, str]:
+    """(routes.json, Stand). Der Stand ist die Prüfsumme der Datei: gleicher Inhalt, gleicher Stand."""
     raw = _read_state(state_dir, ROUTES_FILE)
     if raw is None:
-        return empty_routes()
+        return empty_routes(), "leer"
     try:
-        return check_routes(json.loads(raw))
+        return check_routes(json.loads(raw)), hashlib.sha256(raw).hexdigest()
     except (ValueError, TypeError, RecursionError) as exc:
         raise ProxyError(503, f"routes.json ungültig ({str(exc)[:120]}), nichts weitergeleitet", "server_error") from None
 
 
 def save_routes(state_dir: str, routes: dict, tg: dict | None = None) -> dict:
     rt = check_routes(routes, tg)
-    _write_state(state_dir, ROUTES_FILE, rt)
+    with state_lock(state_dir):
+        _write_state(state_dir, ROUTES_FILE, rt)
     return rt
 
 
 # ------------------------------------------------------------------ Bestätigte Zieladressen (targets.json, Review W1)
+def _is_uids(v) -> bool:
+    return v is None or (isinstance(v, list) and bool(v) and all(type(u) is int and u >= 0 for u in v))
+
+
 def check_targets(d) -> dict:
-    """targets.json prüfen: {id: {url, cloud, owner, confirmed}}. Nur „local“ und ep:…, Katalogziele sind fest."""
+    """targets.json prüfen: {id: {url, cloud, owner, peer, key, confirmed}} für „local“, ep:… und die festen Anbieter.
+    Ändert ein Update die Adresse eines Anbieters, gilt nur dieses Ziel nicht mehr (_confirmed, Review 3c Y7). Ohne key oder, auf diesem Server, ohne peer gilt ein Eintrag als nicht bestätigt
+    (_confirmed). rev: Zufallswert, bei jedem Schreiben neu (Review 3c Y1)."""
     pv = providers_module()
-    if not isinstance(d, dict) or set(d) != {"schema", "targets"} or d["schema"] != SCHEMA or \
-            not isinstance(d["targets"], dict) or len(d["targets"]) > 100:
+    if not isinstance(d, dict) or set(d) - {"rev"} != {"schema", "targets"} or d["schema"] != SCHEMA or \
+            not isinstance(d.get("rev", ""), str) or not isinstance(d["targets"], dict) or len(d["targets"]) > 100:
         raise ValueError("Aufbau unbekannt")
+    need = {"url", "cloud", "owner", "confirmed"}
     out = {}
     for tid, e in d["targets"].items():
-        if not (tid == "local" or (tid.startswith("ep:") and _TARGET_RE.fullmatch(tid))) or not isinstance(e, dict) or \
-                set(e) != {"url", "cloud", "owner", "confirmed"}:
+        fixed = pv.CATALOG.get(tid)
+        if not (fixed or tid == "local" or (tid.startswith("ep:") and _TARGET_RE.fullmatch(tid))) or \
+                not isinstance(e, dict) or not need <= set(e) <= need | {"peer", "key"}:
             raise ValueError("Eintrag unbekannt")
-        owner = e["owner"]
         if type(e["cloud"]) is not bool or type(e["confirmed"]) is not int or pv.check_url(e["url"]) != e["url"] or \
-                not (owner is None or (isinstance(owner, list) and owner
-                                       and all(type(u) is int and u >= 0 for u in owner))):
+                not _is_uids(e["owner"]) or not _is_uids(e.get("peer")) or \
+                not re.fullmatch(r"[0-9a-f]{64}", str(e.get("key", "0" * 64))) or \
+                (fixed and (not e["cloud"] or e["owner"] is not None)):
             raise ValueError(f"{tid}: ungültig")
         out[tid] = dict(e)
     return out
@@ -467,19 +856,89 @@ def check_targets(d) -> dict:
 
 def load_targets(state_dir: str) -> dict:
     """Bestätigte Zieladressen fail closed: fehlt = keine, ungültig = ProxyError 503 (siehe _read_state)."""
+    return load_targets_rev(state_dir)[0]
+
+
+def load_targets_rev(state_dir: str) -> tuple[dict, str]:
+    """(Bestätigte Zieladressen, Stand). Der Stand ist die Prüfsumme der Datei samt ihrem Zufallswert rev. Er ändert
+    sich bei jedem Schreiben, auch wenn danach wieder derselbe Inhalt gilt. Darum kein Zähler: Der könnte nach dem
+    Zurücksetzen denselben Wert noch einmal erreichen."""
     raw = _read_state(state_dir, TARGETS_FILE)
     if raw is None:
-        return {}
+        return {}, ""
     try:
-        return check_targets(json.loads(raw))
+        return check_targets(json.loads(raw)), hashlib.sha256(raw).hexdigest()
     except (ValueError, TypeError, RecursionError):
         raise ProxyError(503, "targets.json ungültig, nichts weitergeleitet", "server_error") from None
 
 
-def save_targets(state_dir: str, targets: dict) -> None:
-    d = {"schema": SCHEMA, "targets": targets}
+def _write_targets(state_dir: str, targets: dict) -> None:
+    """Nur unter state_lock und mit dem dort gelesenen Stand."""
+    d = {"schema": SCHEMA, "rev": secrets.token_hex(16), "targets": targets}
     check_targets(d)
     _write_state(state_dir, TARGETS_FILE, d)
+
+
+def save_targets(state_dir: str, targets: dict) -> None:
+    """Den ganzen Stand ersetzen (Tests und Testwerkzeuge). Das Panel ändert immer nur einen Eintrag."""
+    with state_lock(state_dir):
+        _write_targets(state_dir, targets)
+
+
+def fingerprint_secret(state_dir: str, create: bool = False) -> bytes | None:
+    """Geheimer Wert von nuorb für key_fingerprint. Nur das Panel legt ihn an (create), bei der ersten Bestätigung.
+    Fehlt er, passt kein Fingerabdruck. Unsicher oder beschädigt: ProxyError 503 (siehe _read_state)."""
+    raw = _read_state(state_dir, FINGERPRINT_FILE)
+    if raw is None and create:
+        # fertige Zwischendatei nur dann an ihren Platz verlinken, wenn dort noch nichts liegt (Review 3c Y1)
+        tmp = f"{FINGERPRINT_FILE}.{secrets.token_hex(8)}"
+        _write_state(state_dir, tmp, secrets.token_bytes(32))
+        dfd = _open_state(state_dir)
+        try:
+            try:
+                os.link(tmp, FINGERPRINT_FILE, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+            except FileExistsError:
+                pass
+            except OSError:
+                # Dateisystem ohne harte Links (Review 3d Z8): exklusiv anlegen, auch das überschreibt nie etwas. Ein
+                # Abbruch mitten im Schreiben hinterlässt eine ungültige Datei, dann hilft targets_reset.
+                with contextlib.suppress(FileExistsError):
+                    fd = os.open(FINGERPRINT_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o600, dir_fd=dfd)
+                    try:
+                        os.write(fd, secrets.token_bytes(32))
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+            finally:
+                os.unlink(tmp, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        raw = _read_state(state_dir, FINGERPRINT_FILE)
+    if raw is not None and len(raw) != 32:
+        raise ProxyError(503, f"{FINGERPRINT_FILE} ungültig, nichts weitergeleitet", "server_error")
+    return raw
+
+
+def key_fingerprint(secret: bytes, tid: str, url: str, key: str) -> str:
+    """Fingerabdruck eines Schlüssels, gebunden an Ziel und Adresse. Als HMAC lässt er sich ohne den geheimen Wert
+    nicht durch Ausprobieren prüfen, auch nicht bei kurzen Schlüsseln."""
+    return hmac.new(secret, "\0".join((tid, url, key)).encode(), hashlib.sha256).hexdigest()
+
+
+def target_key(res: "Resolver", cfg: dict, t: dict) -> str:
+    """Schlüssel eines Ziels, leer wenn keiner eingetragen ist. Mit Zeilenumbruch oder anderen unerlaubten Zeichen:
+    ProxyError, dessen Meldung ihn nie nennt (Review 3b X8)."""
+    if t["id"] == "local":
+        v = (_providers_cfg(cfg).get(LOCAL_PROVIDER) or {}).get("api_key")
+        key = v if isinstance(v, str) else ""
+    else:
+        ke = t.get("key_env")   # P1: aus dem Eintragsnamen abgeleitet (providers.targets), nie aus dem Eintrag
+        key = res.env(ke) if ke else ""
+    if not re.fullmatch(r"[\x21-\x7e]{0,4096}", key):
+        raise ProxyError(503, f"Der Schlüssel von Ziel „{t['id']}“ enthält unerlaubte Zeichen oder ist zu lang, nichts "
+                              "gesendet. Bitte neu eintragen", "server_error", code="bad_key")
+    return key
 
 
 def resolve_ips(host: str, port: int) -> list[str]:
@@ -493,11 +952,12 @@ def own_ip(ip: str) -> bool:
     dort lässt sich ein Socket binden. Unklare Fehler zählen als eigene Adresse (dann wird der Lauscher geprüft)."""
     if ipaddress.ip_address(ip).is_loopback:
         return True
-    with socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_DGRAM) as sk:
-        try:
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_DGRAM) as sk:
             sk.bind((ip, 0))
-        except OSError as exc:
-            return exc.errno != errno.EADDRNOTAVAIL
+    except OSError as exc:
+        # EAFNOSUPPORT: Der Kern kann diese Familie nicht (kein IPv6), dann ist es auch keine eigene Adresse (X8)
+        return exc.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT)
     return True
 
 
@@ -507,6 +967,32 @@ def listener_uids(port: int) -> set[int]:
     return nuorb_common.listener_uids(port)
 
 
+def accept_uids(ips: list[str], port: int) -> list[int]:
+    """Wer nimmt auf diesem Server Verbindungen zu diesen Adressen an? Nur verbinden, nichts senden (für die
+    Bestätigung im Panel, Review 3b X3). ValueError, wenn keiner annimmt oder der Besitzer unklar bleibt."""
+    import nuorb_common
+    out: set[int] = set()
+    for ip in ips[:4]:
+        try:
+            sock = socket.create_connection((ip, port), timeout=3)
+        except OSError:
+            continue                              # auf dieser Adresse lauscht keiner, z. B. nur IPv4
+        with sock:
+            try:
+                out |= nuorb_common.peer_uids(sock, wait=PEER_WAIT)
+            except OSError:
+                raise ValueError("der Dienst nimmt die Verbindung nicht rechtzeitig an, sein Benutzer ist unklar") from None
+    if not out:
+        raise ValueError("dort läuft kein Dienst")
+    return sorted(out)
+
+
+def peer_problem(sock, uids: list[int]) -> str | None:
+    """Grund, warum die Gegenstelle dieser Verbindung nicht passt, sonst None. Blockiert bis PEER_WAIT Sekunden."""
+    import nuorb_common
+    return nuorb_common.peer_problem(sock, uids, "target", wait=PEER_WAIT)
+
+
 def service_uids() -> set[int]:
     import pwd
     out = set()
@@ -514,6 +1000,14 @@ def service_uids() -> set[int]:
         with contextlib.suppress(KeyError):
             out.add(pwd.getpwnam(name).pw_uid)
     return out
+
+
+def is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 def url_host_port(url: str) -> tuple[str, int]:
@@ -558,7 +1052,7 @@ async def checked_ips(tid: str, url: str, entry: dict) -> list[str]:
     nichts senden."""
     host, port = url_host_port(url)
     try:
-        ips = await asyncio.wait_for(asyncio.to_thread(resolve_ips, host, port), RESOLVE_TIMEOUT)
+        ips = [host] if is_ip(host) else await in_pool(DNS_POOL, RESOLVE_TIMEOUT, resolve_ips, host, port)
     except (OSError, UnicodeError, asyncio.TimeoutError):
         raise ProxyError(503, f"Adresse von Ziel „{tid}“ nicht auflösbar, nichts gesendet", "server_error",
                          code="address") from None
@@ -580,6 +1074,8 @@ async def checked_ips(tid: str, url: str, entry: dict) -> list[str]:
 def confirmed_listener(tid: str, port: int, entry: dict) -> None:
     try:
         check_listener(port, entry["owner"])
+        if set(entry["peer"]) & service_uids():
+            raise ValueError("dort nimmt ein Benutzer von NuOrb oder Hermes Verbindungen an")
     except ValueError as exc:
         raise ProxyError(503, f"Ziel „{tid}“ auf diesem Server: {exc}. Nichts gesendet. Läuft der Dienst? Hat sich sein "
                               f"Benutzer geändert: {PANEL_HINT}", "server_error", code="listener") from None
@@ -620,10 +1116,11 @@ def usage_summary(state_dir: str, days: int = 7, max_bytes: int = 16 << 20) -> d
                                                 "tokens": 0, "estimated": 0, "errors": 0, "targets": [],
                                                 "attempts_failed": 0, "fallbacks": 0, "cost": 0.0, "costs": {},
                                                 "cost_estimated": False, "currencies": []})
-                        if e.get("final") is False:            # gescheiterter Versuch vor einem Fallback
-                            r["attempts_failed"] += 1
-                            if e.get("sent") is False:         # nichts gesendet: zählt nicht als Anfrage
-                                continue
+                        if e.get("final") is False or e.get("sent") is False:
+                            r["attempts_failed"] += 1          # vor einem Fallback gescheitert oder nie gesendet
+                        if e.get("sent") is False:             # nichts gesendet: zählt nicht als Anfrage (X6)
+                            r["errors"] += 1 if e.get("final") is not False else 0
+                            continue
                         r["requests"] += 1
                         r["tokens"] += int(e.get("total") or 0)
                         r["estimated"] += 1 if e.get("estimated") else 0
@@ -665,9 +1162,10 @@ def today() -> str:
 
 class Usage:
     """Zähler je Client und Tag sowie je Client, Rolle und Tag (M32-02), aus usage.jsonl beim Start aufgebaut.
-    Schreiben: O_APPEND, eine Zeile je Versuch. Jeder gesendete Versuch zählt als Anfrage (Review W5/W7), nur nicht
-    gesendete Versuche vor einem Fallback (final=false, sent=false) zählen nicht. Kosten je Währung, nur aus
-    Anbieterangabe (usage.cost) oder konfigurierten Preisen. pending: Reservierungen laufender Versuche."""
+    Schreiben: O_APPEND, eine Zeile je Versuch. Jeder gesendete Versuch zählt als Anfrage (Review W5/W7), nicht
+    gesendete (sent=false) zählen nie (Review 3b X6). Kosten je Währung, nur aus Anbieterangabe (usage.cost) oder
+    konfigurierten Preisen. pending: Reservierungen laufender Versuche. unsent: Zeiten der Anfragen, bei denen nichts
+    gesendet wurde. Sie bremsen Wiederholungsschleifen, die sonst usage.jsonl füllen (nur im Speicher)."""
 
     def __init__(self, state_dir: str):
         self.state_dir = state_dir
@@ -675,6 +1173,7 @@ class Usage:
         self.role_sums: dict[tuple[str, str, str], dict] = {}
         self.costs: dict[tuple[str, str], dict[str, float]] = {}
         self.pending: dict[str, list[Reservation]] = {}
+        self.unsent: dict[str, deque[float]] = {}
         dfd = _open_state(state_dir)
         try:
             try:
@@ -695,7 +1194,7 @@ class Usage:
             os.close(dfd)
 
     def _add(self, e: dict) -> None:
-        if e.get("final") is False and e.get("sent") is False:
+        if e.get("sent") is False:
             return
         cid, day, total = e["client"], e["day"], max(0, int(e.get("total") or 0))
         s = self.sums.setdefault((cid, day), {"tokens": 0, "requests": 0})
@@ -725,6 +1224,12 @@ class Usage:
         """Vor jedem Versuch: Budget prüfen und belegen, ohne await dazwischen (Review W7). Belegt werden eine
         Anfrage und die geschätzten Token und Kosten der Eingabe. Die Antwort ist noch unbekannt, darum können Token
         und Kosten die Grenze weiter überschreiten, die Zahl der Anfragen nicht. ProxyError 429 bei vollem Budget."""
+        failed = self.unsent.get(cid)
+        while failed and time.monotonic() - failed[0] >= UNSENT_WINDOW:
+            failed.popleft()
+        if failed and len(failed) >= MAX_UNSENT:
+            raise ProxyError(429, "Zu viele Anfragen, bei denen das Ziel nicht erreichbar war. Bitte etwas warten",
+                             "rate_limit_exceeded")
         b = client.get("budget") or {}
         used, open_ = self.of(cid), self.pending.get(cid, [])
         if b.get("requests_day") and used["requests"] + len(open_) >= b["requests_day"]:
@@ -752,6 +1257,8 @@ class Usage:
     def record(self, entry: dict) -> None:
         entry = {"t": int(time.time()), "day": today(), **entry}
         self._add(entry)
+        if entry.get("sent") is False and entry.get("final") is not False:
+            self.unsent.setdefault(entry["client"], deque()).append(time.monotonic())
         dfd = _open_state(self.state_dir)
         try:
             fd = os.open(USAGE_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
@@ -802,6 +1309,8 @@ class Attempt:
 
     def __init__(self, usage: Usage, cid: str, client: dict, route: "Route", routes: dict, raw_len: int, out):
         self.usage, self.route, self.routes, self.out = usage, route, routes, out
+        self.cid, self.client = cid, client
+        self.on_wire = False                      # hat das Senden der Kopfzeilen (mit dem Schlüssel) begonnen?
         self.prompt_est = raw_len // 4
         self.base = {"client": cid, "role": route.role, "target": route.target, "model": route.model,
                      "route": route.hop, "reason": route.reason, "reason_text": route.reason_text, "cloud": route.cloud}
@@ -907,6 +1416,52 @@ class Slot:
 
 
 # ------------------------------------------------------------------ Auflösen: Alias -> Ziel, URL, Schlüssel
+def read_providers(raw: str) -> dict:
+    """providers aus dem Text von config.yaml: {name: {Feld: Text}} nur für PROVIDER_FIELDS. Gelesen wird der
+    Knotenbaum (yaml.compose), nie die fertigen Objekte: Verschachtelte Aliase und Merge-Schlüssel („<<“) wachsen beim
+    Ausklappen je Ebene um ein Vielfaches (Review 3b X5). Merge-Schlüssel wirken hier also nicht. Was kein Text ist,
+    bleibt als [None] stehen und zählt damit als ungültig statt als fehlend.
+
+    Streng (Review 3c Y6), weil das Panel mit ruamel manches anders liest: Doppelte Schlüssel und fremde Typangaben
+    („!x“, „!!binary“) bei providers sind ein Fehler. Ein Eintrag mit „<<“ ist ungültig. Was dann noch verschieden ist,
+    erkennt der Vergleich beim Anzeigen und Bestätigen (_same_view)."""
+    import yaml  # type: ignore[import-untyped]  # types-PyYAML nicht in der CI
+
+    def pairs(n, limit: int, strict: bool = False) -> dict:
+        if not isinstance(n, yaml.MappingNode) or len(n.value) > limit:
+            return {}
+        if strict and n.tag != "tag:yaml.org,2002:map":
+            raise ValueError("Typangabe")
+        out: dict = {}
+        for k, v in n.value:
+            if isinstance(k, yaml.ScalarNode):
+                if k.value in out and (strict or k.value == "providers"):
+                    raise ValueError("doppelter Schlüssel")
+                out[k.value] = v
+        return out
+
+    def text(v):
+        if not isinstance(v, yaml.ScalarNode):
+            return [None]
+        if v.tag not in plain:
+            raise ValueError("Typangabe")
+        return None if v.tag == "tag:yaml.org,2002:null" else v.value
+
+    def entry(n) -> dict:
+        p = pairs(n, 100, True)
+        found = {f: text(v) for f, v in p.items() if f in PROVIDER_FIELDS}
+        return {**found, "api": [None]} if "<<" in p else found
+    plain = {f"tag:yaml.org,2002:{t}" for t in ("str", "int", "float", "bool", "null", "timestamp")}
+    if len(raw) > MAX_CONFIG:
+        raise ProxyError(503, "config.yaml zu groß", "server_error")
+    try:
+        top = pairs(yaml.compose(raw, Loader=yaml.SafeLoader), 1000)
+        return {name: entry(n) for name, n in pairs(top.get("providers"), 200, True).items()
+                if isinstance(n, yaml.MappingNode)}
+    except (yaml.YAMLError, RecursionError, ValueError):
+        raise ProxyError(503, "config.yaml nicht lesbar", "server_error") from None
+
+
 @dataclass
 class Resolver:
     """Datenquellen. config_yaml/env_file/routing_json: Pfade (lesen ohne Symlink-Folgen)."""
@@ -914,6 +1469,26 @@ class Resolver:
     env_file: str
     routing_json: str
     _cache: dict = field(default_factory=dict)
+    _yaml_lock: threading.Lock = field(default_factory=threading.Lock)
+    _plan: threading.local = field(default_factory=threading.local)
+
+    @contextlib.contextmanager
+    def bounded(self, end: float):
+        """Ein Plan in diesem Thread: alle Lesevorgänge zusammen enden spätestens bei end (time.monotonic()), und .env
+        wird höchstens einmal gelesen (Review 3c Y2)."""
+        self._plan.end, self._plan.env = end, None
+        try:
+            yield
+        finally:
+            self._plan.end = self._plan.env = None
+
+    def left(self) -> float:
+        """Restzeit des Plans in Sekunden, ohne Plan PLAN_TIMEOUT. Abgelaufen: ProxyError 503."""
+        end = getattr(self._plan, "end", None)
+        left = PLAN_TIMEOUT if end is None else end - time.monotonic()
+        if left <= 0:
+            raise ProxyError(503, "Konfiguration nicht rechtzeitig lesbar, nichts gesendet", "server_error")
+        return left
 
     @staticmethod
     def _read(path: str) -> str | None:
@@ -929,16 +1504,35 @@ class Resolver:
         return raw.decode("utf-8", "replace") if raw is not None else None
 
     def config(self) -> dict:
-        import yaml  # type: ignore[import-untyped]  # types-PyYAML nicht in der CI
-        raw = self._read(self.config_yaml)
+        """Nur {"providers": …} aus config.yaml, siehe read_providers. Gleicher Text: gleiches Ergebnis (Cache, auch
+        für Fehler). Gelesen wird YAML nur in einem Thread zugleich, denn es braucht viel Zeit und Speicher."""
+        raw = self._read(self.config_yaml) or ""
+        if len(raw) > MAX_CONFIG:
+            raise ProxyError(503, "config.yaml zu groß", "server_error")
+        if not self._yaml_lock.acquire(timeout=self.left()):
+            raise ProxyError(503, "Konfiguration nicht rechtzeitig lesbar, nichts gesendet", "server_error")
         try:
-            d = yaml.safe_load(raw) if raw else {}
-        except yaml.YAMLError:
-            raise ProxyError(500, "config.yaml nicht lesbar", "server_error") from None
-        return d if isinstance(d, dict) else {}
+            hit = self._cache.get("config")
+            if hit is None or hit[0] != raw:
+                try:
+                    found: dict | None = {"providers": read_providers(raw)}
+                except ProxyError:
+                    found = None
+                hit = self._cache["config"] = (raw, found)
+        finally:
+            self._yaml_lock.release()
+        if hit[1] is None:
+            raise ProxyError(503, "config.yaml nicht lesbar", "server_error")
+        return hit[1]
 
     def env(self, name: str) -> str:
-        raw = self._read(self.env_file) or ""
+        raw = getattr(self._plan, "env", None)
+        if raw is None:
+            raw = self._read(self.env_file) or ""
+            if len(raw) > MAX_CONFIG:
+                raise ProxyError(503, ".env zu groß", "server_error")
+            if getattr(self._plan, "end", None) is not None:
+                self._plan.env = raw
         for line in raw.splitlines():
             m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", line)
             if m and m.group(1) == name and not line.lstrip().startswith("#"):
@@ -966,14 +1560,18 @@ class HfsResolver(Resolver):
     def _read_hermes(self, path: str) -> str | None:
         import base64
         try:
-            r = self.client.call("read", path=path, max=4 << 20, timeout=10)
+            r = self.client.call("read", path=path, max=MAX_CONFIG, timeout=self.left(), max_answer=MAX_CONFIG * 2)
+            return base64.b64decode(r["data"], validate=True).decode("utf-8", "replace")
         except FileNotFoundError:
             return None
         except OSError as exc:
             if exc.errno == errno.ENOENT:
                 return None
+            if exc.errno == errno.EFBIG:
+                raise ProxyError(503, f"{os.path.basename(path)} zu groß", "server_error") from None
             raise ProxyError(503, "Hermes-Dateidienst nicht erreichbar", "server_error") from None
-        return base64.b64decode(r["data"]).decode("utf-8", "replace")
+        except (KeyError, TypeError, ValueError):   # die Gegenseite läuft als hermes: der Antwort nicht trauen
+            raise ProxyError(503, "Hermes-Dateidienst: Antwort ungültig", "server_error") from None
 
     def _read(self, path: str) -> str | None:   # type: ignore[override]
         if path in (self.config_yaml, self.env_file):
@@ -993,7 +1591,9 @@ class Route:
     hop: str = "primary"            # primary, fallback:1 …
     reason: str = "primary"         # Code (ASCII, auch in Kopfzeilen)
     reason_text: str = "primär"
-    entry: dict | None = None       # bestätigte Zieladresse (targets.json), None: Katalog mit fester https-Adresse
+    entry: dict | None = None       # bestätigte Zieladresse (targets.json), None: fester Anbieter (Zertifikat genügt)
+    # Stand, auf dem die Erlaubnis beruht (still_allowed): Bestätigung, geheimer Wert, Eintrag der Rolle
+    proof: tuple = field(default=(), repr=False)
 
     def info(self) -> dict:
         return {"role": self.role, "route": self.hop, "target": self.target, "model": self.model,
@@ -1050,14 +1650,21 @@ def _confirmed(t: dict, confirmed: dict) -> dict:
     except ValueError:
         same = False
     if not same:
-        raise ProxyError(503, f"Die Adresse von Ziel „{t['id']}“ in config.yaml weicht von der bestätigten ab, nichts "
+        raise ProxyError(503, f"Die eingestellte Adresse von Ziel „{t['id']}“ weicht von der bestätigten ab, nichts "
                               f"gesendet. {PANEL_HINT}, aber nur, wenn du sie selbst geändert hast", "server_error",
                          code="address_changed")
+    if "key" not in entry or (entry["owner"] is not None and not entry.get("peer")):
+        raise ProxyError(503, f"Die Bestätigung von Ziel „{t['id']}“ ist unvollständig, nichts gesendet. {PANEL_HINT}",
+                         "server_error", code="unconfirmed")
     return entry
 
 
+def key_matches(t: dict, entry: dict, key: str, secret: bytes | None) -> bool:
+    return secret is not None and hmac.compare_digest(key_fingerprint(secret, t["id"], entry["url"], key), entry["key"])
+
+
 def _build(res: Resolver, cfg: dict, tg: dict, role: str, hop: str, rule: dict, client: dict, role_cloud: bool,
-           sensitive: bool, routes: dict, confirmed: dict) -> Route:
+           sensitive: bool, routes: dict, confirmed: dict, secret: bytes | None) -> Route:
     """Ein Ziel der Kette prüfen (Adresse bestätigt, dann die Cloud-Regeln) und Adresse samt Schlüssel auflösen."""
     pv = providers_module()
     t = tg.get(rule["target"])
@@ -1065,7 +1672,8 @@ def _build(res: Resolver, cfg: dict, tg: dict, role: str, hop: str, rule: dict, 
         raise ProxyError(503, "Ziel nicht (mehr) eingerichtet", "server_error", code="unknown_target")
     if t["id"] in UNSUPPORTED:
         raise ProxyError(400, UNSUPPORTED[t["id"]], code="unsupported")
-    entry = None if t["id"] in pv.CATALOG else _confirmed(t, confirmed)
+    fixed = pv.CATALOG.get(t["id"])          # feste https-Adresse, hier ist nur der Schlüssel zu bestätigen
+    entry = None if fixed else _confirmed(t, confirmed)
     cloud = entry is None or entry["cloud"] or pv.is_cloud_model(rule["model"])
     if cloud:
         # M13-03: Cloud nur, wenn nicht sensibel UND der Client UND die Rolle es ausdrücklich erlauben
@@ -1080,29 +1688,27 @@ def _build(res: Resolver, cfg: dict, tg: dict, role: str, hop: str, rule: dict, 
         if (client.get("budget") or {}).get("cost_day") and not price_of(routes, t["id"], rule["model"]):
             raise ProxyError(403, "Kostenbudget gesetzt, für dieses Cloud-Modell ist aber kein Preis konfiguriert",
                              "permission_denied", code="no_price")
-    if t["id"] in pv.CATALOG:
-        c = pv.CATALOG[t["id"]]
-        base = c["base_url"] + ("/openai" if t["id"] == "gemini" else "")
-        key = res.env(c["key_env"])
-        if not key:
-            raise ProxyError(502, f"Schlüssel für {c['label']} fehlt", "server_error", code="no_key")
-    else:
-        assert entry is not None
-        base = entry["url"]              # die bestätigte Adresse, nicht die aus config.yaml
-        if t["id"] == "local":
-            e = _providers_cfg(cfg).get(LOCAL_PROVIDER) or {}
-            key = str(e.get("api_key") or "")
-        else:
-            ke = t.get("key_env")   # P1: aus dem Eintragsnamen abgeleitet (providers.targets), nie aus dem Eintrag
-            key = res.env(ke) if ke else ""
-    return Route(role, t["id"], t["label"], cloud, base + "/chat/completions", rule["model"], key, hop, entry=entry)
+    key = target_key(res, cfg, t)
+    if fixed and not key:
+        raise ProxyError(502, f"Schlüssel für {fixed['label']} fehlt", "server_error", code="no_key")
+    ok = entry or _confirmed(t, confirmed)
+    if not key_matches(t, ok, key, secret):
+        raise ProxyError(503, f"Der Schlüssel von Ziel „{t['id']}“ ist nicht der bestätigte, nichts gesendet. "
+                              f"{PANEL_HINT}, aber nur, wenn du den Schlüssel selbst geändert hast", "server_error",
+                         code="key_changed")
+    # die bestätigte Adresse, nicht die aus config.yaml
+    base = ok["url"] + ("/openai" if t["id"] == "gemini" else "")
+    return Route(role, t["id"], t["label"], cloud, base + "/chat/completions", rule["model"], key, hop, entry=entry,
+                 proof=(ok, secret, (routes.get("roles") or {}).get(role)))
 
 
 def plan(res: Resolver, client: dict, alias: Any, sensitive: bool, routes: dict | None = None,
-         confirmed: dict | None = None) -> Plan:
+         confirmed: dict | None = None, secret: bytes | None = None) -> Plan:
     """Route für eine Anfrage: Rolle aus dem Alias, Kette aus routes.json bzw. routing.json, jedes Ziel einzeln
     gegen die Regeln geprüft. Ein Cloud-Ziel, das die Regeln verbieten, wird nie benutzt, auch nicht als Fallback.
-    confirmed: bestätigte Zieladressen (load_targets). Ohne sie ist kein Ziel aus config.yaml nutzbar."""
+    confirmed und secret: bestätigte Ziele (load_targets) und der Wert für die Fingerabdrücke der Schlüssel
+    (fingerprint_secret). Ohne sie ist kein Ziel nutzbar. Liest über den Resolver und kann blockieren: nie direkt in
+    der Ereignisschleife aufrufen."""
     pv = providers_module()
     if not isinstance(alias, str) or not alias.startswith(ALIAS_PREFIX):
         raise ProxyError(404, "Modell: nur nuorb/<rolle> (siehe /v1/models)", "model_not_found")
@@ -1130,7 +1736,7 @@ def plan(res: Resolver, client: dict, alias: Any, sensitive: bool, routes: dict 
     for hop, rule in hops:
         try:
             usable.append(_build(res, cfg, tg, role, hop, rule, client, role_cloud, sensitive, routes,
-                                 confirmed))
+                                 confirmed, secret))
         except ProxyError as e:
             skipped.append({"route": hop, "target": rule["target"], "reason": e.code, "reason_text": e.msg})
             first_err = first_err or e
@@ -1151,6 +1757,20 @@ def plan(res: Resolver, client: dict, alias: Any, sensitive: bool, routes: dict 
             first.reason = f"fallback:{p['reason']}"
             first.reason_text = f"fallback: primär nicht nutzbar ({p['reason_text']})"
     return Plan(role, usable, skipped)
+
+
+def still_allowed(state_dir: str, route: Route, cid: str, client: dict) -> None:
+    """Direkt vor dem Senden (Review 3c Y4, 3d Z7): Zugang, Bestätigung, geheimer Wert und der Eintrag der Rolle in
+    routes.json müssen noch genau die sein, mit denen geplant wurde. Sonst ProxyError (401 oder 503), nichts senden."""
+    check_lock(state_dir)
+    check_gate(state_dir)
+    if load_clients(state_dir).get(cid) != client:
+        raise ProxyError(401, "Token fehlt oder ungültig", "authentication_error", code="client_revoked")
+    now = (load_targets(state_dir).get(route.target), fingerprint_secret(state_dir),
+           load_routes(state_dir)["roles"].get(route.role))
+    if now != route.proof:
+        raise ProxyError(503, f"Die Freigabe für Ziel „{route.target}“ wurde während der Anfrage geändert, nichts "
+                              "gesendet", "server_error", code="revoked")
 
 
 def is_sensitive(values: list[str]) -> bool:
@@ -1260,39 +1880,58 @@ def make_app(resolver: Resolver, state_dir: str = STATE, transport=None):
 
     def auth(request: Request, expect: str | None = None) -> tuple[str, dict]:
         """Client aus der aktuellen clients.json. expect: Es muss noch derselbe Client sein (Widerruf, Review W8)."""
+        check_lock(state_dir)                     # Z8: ohne benutzbare Sperrdatei wird nichts gesendet
+        check_gate(state_dir)                     # B3: Sendesperre nach einem gescheiterten Widerruf
         hit = find_client(load_clients(state_dir), request.headers.get("authorization", ""))
         if not hit or (expect is not None and hit[0] != expect):
             raise ProxyError(401, "Token fehlt oder ungültig", "authentication_error")
         return hit
 
+    async def reading(fn, *args):
+        """Aufrufe, die über den Resolver lesen, in eigenen Threads und mit Frist (Review 3b X5). Dieselbe Frist endet
+        auch im Thread (Review 3c Y2), sonst bliebe er danach belegt. Das Warten auf einen Platz zählt mit."""
+        end = time.monotonic() + PLAN_TIMEOUT
+
+        def run():
+            with resolver.bounded(end):
+                resolver.left()
+                return fn(*args)
+        try:
+            return await in_pool(PLAN_POOL, PLAN_TIMEOUT, run)
+        except asyncio.TimeoutError:
+            raise ProxyError(503, "Konfiguration nicht rechtzeitig lesbar (Hermes-Dateidienst), nichts gesendet",
+                             "server_error") from None
+
+    def model_list(client: dict) -> list[dict]:
+        pv = providers_module()
+        routes = load_routes(state_dir)
+        confirmed = load_targets(state_dir)
+        tg = pv.targets(_providers_cfg(resolver.config()), LOCAL_PROVIDER, confirmed)
+        rt = pv.load_routing(resolver.routing_raw(), tg)
+
+        def ready(t: dict) -> bool:
+            try:
+                return bool(_confirmed(t, confirmed))
+            except ProxyError:
+                return False
+        data = []
+        for r in client["roles"]:
+            hops, role_cloud, src = role_hops(routes, rt, r)
+            hops = [(h, x) for h, x in hops if x["target"] in tg]
+            if not hops:
+                continue
+            first = hops[0][1]
+            data.append({"id": ALIAS_PREFIX + r, "object": "model", "owned_by": "nuorb",
+                         "nuorb": {"target": tg[first["target"]]["label"], "cloud": pv.rule_cloud(first, tg),
+                                   "confirmed": ready(tg[first["target"]]), "source": src,
+                                   "allow_cloud": bool(role_cloud and client.get("allow_cloud")),
+                                   "fallback": [{"target": tg[x["target"]]["label"], "cloud": pv.rule_cloud(x, tg),
+                                                 "confirmed": ready(tg[x["target"]])} for h, x in hops[1:]]}})
+        return data
+
     async def models(request: Request):
         try:
-            cid, client = auth(request)
-            pv = providers_module()
-            routes = load_routes(state_dir)
-            confirmed = load_targets(state_dir)
-            tg = pv.targets(_providers_cfg(resolver.config()), LOCAL_PROVIDER, confirmed)
-            rt = pv.load_routing(resolver.routing_raw(), tg)
-
-            def ready(t: dict) -> bool:
-                try:
-                    return t["id"] in pv.CATALOG or bool(_confirmed(t, confirmed))
-                except ProxyError:
-                    return False
-            data = []
-            for r in client["roles"]:
-                hops, role_cloud, src = role_hops(routes, rt, r)
-                hops = [(h, x) for h, x in hops if x["target"] in tg]
-                if not hops:
-                    continue
-                first = hops[0][1]
-                data.append({"id": ALIAS_PREFIX + r, "object": "model", "owned_by": "nuorb",
-                             "nuorb": {"target": tg[first["target"]]["label"], "cloud": pv.rule_cloud(first, tg),
-                                       "confirmed": ready(tg[first["target"]]), "source": src,
-                                       "allow_cloud": bool(role_cloud and client.get("allow_cloud")),
-                                       "fallback": [{"target": tg[x["target"]]["label"], "cloud": pv.rule_cloud(x, tg),
-                                                     "confirmed": ready(tg[x["target"]])} for h, x in hops[1:]]}})
-            return JSONResponse({"object": "list", "data": data})
+            return JSONResponse({"object": "list", "data": await reading(model_list, auth(request)[1])})
         except ProxyError as e:
             return err(e)
 
@@ -1341,8 +1980,9 @@ def make_app(resolver: Resolver, state_dir: str = STATE, transport=None):
             except (ValueError, RecursionError):
                 raise ProxyError(400, "kein gültiges JSON") from None
             routes = load_routes(state_dir)
-            pl = plan(resolver, client, body.get("model"), is_sensitive(request.headers.getlist("x-nuorb-sensitive")),
-                      routes, load_targets(state_dir))
+            pl = await reading(plan, resolver, client, body.get("model"),
+                               is_sensitive(request.headers.getlist("x-nuorb-sensitive")), routes,
+                               load_targets(state_dir), fingerprint_secret(state_dir))
             work = asyncio.ensure_future(forward(request, out, cid, body, len(raw), pl, routes, slot))
             watch = asyncio.ensure_future(gone(receive))
             expired = False
@@ -1408,39 +2048,65 @@ def make_app(resolver: Resolver, state_dir: str = STATE, transport=None):
         dran, wenn die Verbindung nicht zustande kam, dann ist noch nichts gesendet."""
         route = a.route
         entry = route.entry
+
+        def allowed() -> None:
+            still_allowed(state_dir, route, a.cid, a.client)
+
+        async def trace(event: str, info: dict) -> None:
+            """Haken von httpcore. Ein Fehler hier verwirft die Verbindung. „started“ der Kopfzeilen kommt nach TCP und
+            TLS und vor dem ersten Byte der Anfrage (Review 3d Z7). Zwischen dieser Prüfung und dem Schreiben liegt
+            kein await. Der Body folgt getrennt und wird ebenso geprüft."""
+            if event == "connection.connect_tcp.complete" and entry is not None and entry["owner"] is not None:
+                await check_peer(info["return_value"], entry)
+            elif event.endswith(".send_request_headers.started"):
+                allowed()
+                a.on_wire = True
+            elif event.endswith(".send_request_body.started"):
+                allowed()
+
+        async def check_peer(conn, entry: dict) -> None:
+            try:                                  # verbunden, auch bei https noch nichts gesendet
+                confirmed_listener(route.target, port, entry)
+                # X3: Wer hat genau diese Verbindung angenommen? Das Warten darauf in einem eigenen Thread.
+                why = await asyncio.get_running_loop().run_in_executor(
+                    PEER_POOL, peer_problem, conn.get_extra_info("socket"), entry["peer"])
+                if why:
+                    raise ProxyError(503, f"Ziel „{route.target}“ auf diesem Server: Die Verbindung wurde nicht "
+                                          f"(rechtzeitig) vom bestätigten Benutzer angenommen. Nichts gesendet. Hat sich "
+                                          f"der Dienst geändert: {PANEL_HINT}", "server_error", code="listener")
+            except BaseException:                 # auch beim Abbruch der Anfrage: diese Verbindung nie benutzen
+                await conn.aclose()
+                raise
         if entry is None:                         # Katalog: feste https-Adresse, das Zertifikat belegt den Anbieter
+            allowed()
             a.sent = True
             try:
-                return await c.send(c.build_request("POST", route.url, json=send, headers=headers), stream=True)
+                return await c.send(c.build_request("POST", route.url, json=send, headers=headers,
+                                                    extensions={"trace": trace}), stream=True)
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 a.sent = False
+                raise
+            except ProxyError:                    # aus trace: abgelehnt, meist noch vor den Kopfzeilen
+                a.sent = a.on_wire
                 raise
         url = httpx.URL(route.url)
         host, port = url_host_port(route.url)
         ips = await checked_ips(route.target, route.url, entry)
-        ext: dict = {}
+        ext: dict = {"trace": trace}
         if url.scheme == "https":
             ext["sni_hostname"] = host            # SNI und Zertifikat prüfen den Namen, nicht die IP
-        if entry["owner"] is not None:
-            async def trace(event: str, info: dict) -> None:
-                if event == "connection.connect_tcp.complete":   # verbunden, noch nichts gesendet: noch einmal prüfen
-                    try:
-                        confirmed_listener(route.target, port, entry)
-                    except ProxyError:
-                        await info["return_value"].aclose()
-                        raise
-            ext["trace"] = trace
         last: Exception | None = None
         for ip in ips[:4]:
             req = c.build_request("POST", url.copy_with(host=ip), json=send,
                                   headers={**headers, "Host": url.netloc.decode("ascii")}, extensions=ext)
+            allowed()                             # nach der Namensauflösung, vor jeder Verbindung
             a.sent = True
             try:
                 return await c.send(req, stream=True)
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 a.sent, last = False, exc
             except ProxyError:
-                a.sent = False
+                a.sent = a.on_wire
                 raise
         assert last is not None
         raise last
@@ -1566,26 +2232,64 @@ def make_app(resolver: Resolver, state_dir: str = STATE, transport=None):
 
 
 # ------------------------------------------------------------------ Panel „KI-Zugänge“ (admin_main.py ruft nur das auf)
-class PanelError(ValueError):
-    pass
+class NeedsCloud(PanelError):
+    """Die Adresse gehört zur Cloud: erst nach ausdrücklicher Rückfrage mit confirm_cloud: true (Review 3b X2)."""
+
+
+class NeedsLoosen(PanelError):
+    """Änderungen, die Rechte lockern: erst nach ausdrücklicher Bestätigung genau dieser Liste (Review 3c Y5)."""
+
+    def __init__(self, loosens: list[str]):
+        super().__init__("Diese Änderungen lockern den Schutz und müssen einzeln bestätigt werden: " + ", ".join(loosens))
+        self.loosens = loosens
 
 
 def panel_api(op: str, body: dict | None = None, ref: str | None = None, state_dir: str | None = None,
-              targets: dict | None = None) -> dict:
-    """overview, create, revoke, routing, routing_set, targets, target_confirm, target_remove. Das Token steht nur in der Antwort von create (einmal) bzw.
-    in der Übergabedatei. allow_cloud (Client wie Rolle) verlangt confirm_cloud: true, revoke verlangt confirm: true.
+              targets: dict | None = None, resolver: Resolver | None = None) -> dict:
+    """Wie _panel_op. Änderungen, die Rechte wegnehmen können, haben eine Frist. Gehen sie wegen Platte, Sperre oder
+    Frist schief, sagt NotSaved, was gilt (B3)."""
+    args = (op, body, ref, state_dir, targets, resolver)
+    if op not in ("role_flags", "routing_set", "target_remove", "gate_open"):
+        return _panel_op(*args)
+    try:
+        return bounded(REVOKE_TIMEOUT, _panel_op, *args)
+    except ProxyError as exc:
+        if exc.code != "lock":
+            raise
+        raise NotSaved(_why(exc)) from None
+    except (Busy, OSError, TimeoutError) as exc:
+        raise NotSaved(_why(exc)) from None
+
+
+def _panel_op(op: str, body: dict | None = None, ref: str | None = None, state_dir: str | None = None,
+              targets: dict | None = None, resolver: Resolver | None = None) -> dict:
+    """gate_open {confirm: true}: alle Zugänge widerrufen und das Senden wieder erlauben (B3). Weitere: overview, create, revoke, routing, routing_set, targets, target_confirm, target_remove, targets_reset,
+    role_flags, lock_repair. routing_set {routes, rev, confirm_cloud?, confirm_loosen?} (Review 3d Z8). Das Token
+    steht nur in der Antwort von create (einmal) bzw. in der Übergabedatei. allow_cloud (Client wie Rolle) verlangt confirm_cloud: true, revoke verlangt confirm: true.
     targets: providers.targets(…) des Panels; routing_set prüft damit, dass jedes Ziel existiert, und meldet
     Cloud-Ziele (ohne targets: nur Aufbau, Ziele prüft der Proxy bei jeder Anfrage).
     target_confirm {target, url, confirm: true, confirm_cloud?} (Review W1): url muss genau die Adresse sein, die
     gerade eingestellt ist. So kann hermes sie zwischen Anzeige und Bestätigung nicht austauschen. Dabei werden alle
-    aufgelösten IPs und auf diesem Server der Lauscher geprüft. target_remove (ref: Ziel, confirm: true)."""
+    aufgelösten IPs und auf diesem Server Lauscher und Gegenstelle geprüft, und der Schlüssel wird gebunden. Ist es ein
+    Cloud-Ziel und confirm_cloud fehlt: NeedsCloud. target_remove (ref: Ziel, confirm: true). targets_reset
+    {confirm: true}: nur bei beschädigter targets.json oder fingerprint.key, legt die Datei beiseite und löscht
+    nichts. resolver: liest die Schlüssel, Standard default_resolver()."""
     state_dir = state_dir or STATE
     body = body if isinstance(body, dict) else {}
     pv = providers_module()
     if op == "overview":
         return {"clients": public_clients(state_dir), "usage": usage_summary(state_dir),
                 "roles": pv.ROLE_LABELS, "port": PORT, "handoff_available": os.path.isdir(HANDOFF_DIR),
-                "handoff_dir": HANDOFF_DIR, "single_process": True}
+                "handoff_dir": HANDOFF_DIR, "single_process": True, "lock": lock_status(state_dir),
+                "gate": gate_status(state_dir)}
+    if op == "gate_open":
+        if gate_status(state_dir)["open"]:
+            raise PanelError("Die Sendesperre ist nicht gesetzt, nichts geändert")
+        if body.get("confirm") is not True:
+            raise PanelError("Bitte bestätigen (confirm: true)")
+        return {"opened": True, "revoked": open_gate(state_dir)}
+    if op == "lock_repair":
+        return _panel_lock_repair(state_dir, body)
     if op == "create":
         extra = set(body) - {"name", "roles", "allow_cloud", "confirm_cloud", "tokens_day", "requests_day", "handoff",
                              "cost_day", "parallel", "sensitive"}
@@ -1616,6 +2320,8 @@ def panel_api(op: str, body: dict | None = None, ref: str | None = None, state_d
         try:
             cid, token = issue_client(state_dir, name, roles, allow_cloud=allow, sensitive=sens,
                                       handoff=handoff, **limits)
+        except PanelError:                       # Conflict bleibt Conflict
+            raise
         except ValueError as exc:
             raise PanelError(str(exc)) from None
         if handoff:
@@ -1631,13 +2337,14 @@ def panel_api(op: str, body: dict | None = None, ref: str | None = None, state_d
         return {"revoked": ref}
     if op == "routing":
         try:
-            rt, problem = load_routes(state_dir), None
+            rt, rev = load_routes_rev(state_dir)
+            problem = None
         except ProxyError as exc:
-            rt, problem = empty_routes(), exc.msg
-        return {"routes": rt, "problem": problem, "roles": pv.ROLE_LABELS, "defaults": DEFAULT_LIMITS,
+            rt, rev, problem = empty_routes(), "", exc.msg
+        return {"routes": rt, "rev": rev, "problem": problem, "roles": pv.ROLE_LABELS, "defaults": DEFAULT_LIMITS,
                 "max_fallback": MAX_ROUTE_FALLBACK, "file": f"{state_dir.rstrip('/')}/{ROUTES_FILE}"}
     if op == "routing_set":
-        if set(body) - {"routes", "confirm_cloud"}:
+        if set(body) - {"routes", "confirm_cloud", "rev", "confirm_loosen"}:
             raise PanelError("Unbekannte Felder")
         try:
             rt = check_routes(body.get("routes"), targets)
@@ -1652,56 +2359,219 @@ def panel_api(op: str, body: dict | None = None, ref: str | None = None, state_d
                                 if targets and pv.rule_cloud(h, targets)})
         if cloud and body.get("confirm_cloud") is not True:
             raise PanelError("Cloud für diese Rollen bitte ausdrücklich bestätigen: " + ", ".join(cloud))
-        save_routes(state_dir, rt, targets)
-        return {"saved": True, "routes": rt, "cloud_roles": cloud, "cloud_targets": cloud_targets}
+        # Review 3d Z8: Hier wird die ganze Datei ersetzt, darum immer mit dem aktuellen Stand, und jede Lockerung muss
+        # genau bestätigt sein. Eine beschädigte Datei wird nie überschrieben (targets_reset legt sie beiseite).
+        with state_lock(state_dir):
+            old, rev = load_routes_rev(state_dir)
+            if body.get("rev") != rev:
+                raise Conflict("Das Routing wurde inzwischen geändert, nichts gespeichert. Bitte neu laden und prüfen")
+            loosens = loosened(old, rt)
+            if loosens and body.get("confirm_loosen") != loosens:
+                raise NeedsLoosen(loosens)
+            _write_state(state_dir, ROUTES_FILE, rt)
+        return {"saved": True, "routes": rt, "cloud_roles": cloud, "cloud_targets": cloud_targets, "loosened": loosens}
+    if op == "role_flags":
+        return _panel_role_flags(state_dir, body)
     if op == "targets":
-        return _panel_targets(state_dir, targets or {})
+        return _panel_targets(state_dir, targets or {}, resolver or default_resolver())
     if op == "target_confirm":
-        return _panel_confirm(state_dir, body, targets or {})
+        return _panel_confirm(state_dir, body, targets or {}, resolver or default_resolver())
+    if op == "targets_reset":
+        return _panel_reset(state_dir, body)
     if op == "target_remove":
-        conf = load_targets(state_dir)
-        if ref not in conf:
-            raise PanelError("Für dieses Ziel ist keine Adresse bestätigt")
         if body.get("confirm") is not True:
             raise PanelError("Bitte bestätigen (confirm: true)")
-        del conf[ref]
-        save_targets(state_dir, conf)
+        with state_lock(state_dir):
+            conf = load_targets(state_dir)
+            if ref not in conf:
+                raise PanelError("Für dieses Ziel ist keine Adresse bestätigt")
+            del conf[ref]
+            _write_targets(state_dir, conf)
         return {"removed": ref}
     raise PanelError("Unbekannte Operation")
 
 
-def _panel_targets(state_dir: str, targets: dict) -> dict:
-    """Zieladressen für das Panel. state: ok, missing (nicht bestätigt), changed (andere Adresse als bestätigt),
-    invalid (keine gültige Adresse eingestellt), gone (bestätigt, aber nicht mehr eingerichtet)."""
+def loosened(old: dict, new: dict) -> list[str]:
+    """Was lockert new gegenüber old? Sortierte Liste für die Rückfrage (Review 3d Z8). Im Zweifel gilt eine Änderung
+    als Lockerung:
+      rolle:allow_cloud, rolle:sensitive   Cloud wird erlaubt, „immer vertraulich“ fällt weg
+      rolle:primary, rolle:fallback        anderes Hauptziel (auch entfernt, dann gilt routing.json) oder ein neues
+                                           Fallback-Ziel in einer Rolle, die danach Cloud nutzen darf
+      limits:…                             höhere Parallelgrenze
+      prices                               jede Änderung an Preisen oder Währung (Kostenbudgets hängen daran)"""
+    out = []
+    for role in set(old["roles"]) | set(new["roles"]):
+        o, n = old["roles"].get(role) or {}, new["roles"].get(role) or {}
+        if o.get("sensitive") and not n.get("sensitive"):
+            out.append(f"{role}:sensitive")
+        if n.get("allow_cloud"):
+            if not o.get("allow_cloud"):
+                out.append(f"{role}:allow_cloud")
+            if n.get("primary") != o.get("primary"):
+                out.append(f"{role}:primary")
+            if any(h not in (o.get("fallback") or []) for h in n.get("fallback") or []):
+                out.append(f"{role}:fallback")
+    ol, nl = limits_of(old), limits_of(new)
+    out += [f"limits:{k}" for k in nl if nl[k] > ol[k]]
+    if (old["prices"], old["currency"]) != (new["prices"], new["currency"]):
+        out.append("prices")
+    return sorted(out)
+
+
+def _panel_role_flags(state_dir: str, body: dict) -> dict:
+    """Schalter je Rolle ändern (Review 3c Y5): {changes: {rolle: {allow_cloud?, sensitive?}}, rev?, confirm_loosen?}.
+    Nur genannte Schalter, alles andere in routes.json bleibt, wie es gerade gespeichert ist. Einschränken geht immer:
+    ohne Stand, ohne Bestätigung und auch, wenn eingetragene Ziele fehlen. Eine Lockerung (Cloud erlauben, „immer
+    vertraulich“ aufheben) braucht den aktuellen Stand und die Bestätigung genau der Liste, die der Server nennt."""
     pv = providers_module()
+    changes = body.get("changes")
+    if set(body) - {"changes", "rev", "confirm_loosen"} or not isinstance(changes, dict) or not changes or \
+            set(changes) - set(pv.ROLES) or \
+            not all(isinstance(c, dict) and c and not set(c) - {"allow_cloud", "sensitive"}
+                    and all(type(v) is bool for v in c.values()) for c in changes.values()):
+        raise PanelError("Rollen: je Rolle allow_cloud und sensitive als true oder false angeben")
+    with state_lock(state_dir):
+        rt, rev = load_routes_rev(state_dir)
+        loosens = []
+        for role, c in changes.items():
+            e = dict(rt["roles"].get(role) or {"allow_cloud": False, "fallback": []})
+            if c.get("allow_cloud") is True and e["allow_cloud"] is not True:
+                loosens.append(f"{role}:allow_cloud")
+            if c.get("sensitive") is False and e.get("sensitive"):
+                loosens.append(f"{role}:sensitive")
+            e.update(c)
+            rt["roles"][role] = e
+            if not e["allow_cloud"] and not e.get("sensitive") and not e.get("primary") and not e.get("fallback"):
+                del rt["roles"][role]             # ohne Eintrag gilt dasselbe: keine Cloud
+        loosens.sort()
+        if loosens:
+            if body.get("confirm_loosen") != loosens:
+                raise NeedsLoosen(loosens)
+            if body.get("rev") != rev:
+                raise Conflict("Die Rollen wurden inzwischen geändert, nichts gespeichert. Bitte neu laden und prüfen")
+        _write_state(state_dir, ROUTES_FILE, check_routes(rt))
+    return {"saved": True, "loosened": loosens, "changes": changes}
+
+
+def _public_entry(e: dict | None) -> dict | None:
+    """Bestätigung ohne Fingerabdruck, der bleibt auf dem Server."""
+    return None if e is None else {k: v for k, v in e.items() if k != "key"}
+
+
+def _same_view(t: dict, cfg: dict) -> bool:
+    """Liest der Proxy dieses Ziel genauso wie das Panel (Review 3c Y6)? Das Panel nutzt ruamel, der Proxy nur den
+    Knotenbaum ohne „<<“. Bestätigt wird nur, was beide gleich sehen."""
+    own = providers_module().targets(_providers_cfg(cfg), LOCAL_PROVIDER).get(t["id"])
+    return own is not None and all(own.get(k) == t.get(k) for k in ("url", "key_env"))
+
+
+def view_check(tid: str, url: str, key: str, until: int) -> str:
+    """Kurzlebige Kennung einer angezeigten Zeile, gebunden an Ziel, Adresse und Schlüssel (Review 3c Y3)."""
+    mac = hmac.new(CHECK_SECRET, "\0".join((tid, url, key, str(until))).encode(), hashlib.sha256)
+    return f"{until}.{mac.hexdigest()}"
+
+
+def check_view(check: Any, tid: str, url: str, key: str) -> bool:
+    if not isinstance(check, str) or not re.fullmatch(r"[0-9]{1,12}\.[0-9a-f]{64}", check):
+        return False
+    until = int(check.split(".")[0])
+    return time.time() < until and hmac.compare_digest(check, view_check(tid, url, key, until))
+
+
+def _target_state(t: dict, entry: dict | None, secret: bytes | None, res: Resolver, cfg: dict) -> str:
     try:
-        conf, problem = load_targets(state_dir), None
+        key = target_key(res, cfg, t)
+        if entry is None:
+            return "missing" if key or t["id"] not in providers_module().CATALOG else "unused"
+        return "ok" if key_matches(t, _confirmed(t, {t["id"]: entry}), key, secret) else "key_changed"
+    except ProxyError as exc:
+        return {"address_changed": "changed", "unconfirmed": "missing"}.get(exc.code or "", "unreadable")
+
+
+def _panel_targets(state_dir: str, targets: dict, res: Resolver) -> dict:
+    """Zieladressen für das Panel. state: ok, missing (nicht bestätigt), changed (andere Adresse als bestätigt),
+    key_changed (anderer Schlüssel), unreadable (Schlüssel unerlaubt oder Konfiguration für den Proxy nicht lesbar),
+    ambiguous (Panel und Proxy lesen den Eintrag verschieden, meist wegen „<<“), invalid (keine gültige Adresse
+    eingestellt), gone (bestätigt, aber nicht mehr eingerichtet). Feste Anbieter nur mit Schlüssel oder Bestätigung."""
+    pv = providers_module()
+    conf: dict = {}
+    cfg: dict | None = None
+    secret: bytes | None = None
+    problem: str | None = None
+    try:
+        conf, secret = load_targets(state_dir), fingerprint_secret(state_dir)
     except ProxyError as exc:
         conf, problem = {}, exc.msg
-    rows = []
+    with contextlib.suppress(ProxyError):        # nicht lesbar: ohne Schlüssel passt kein Fingerabdruck
+        cfg = res.config()
+    rows: list[dict] = []
     for t in targets.values():
-        if t["id"] in pv.CATALOG:
+        if t["id"] in UNSUPPORTED:
             continue
         c = conf.get(t["id"])
+        key: str | None = None
         try:
             url = pv.check_url(t.get("url"))
-            state = "missing" if c is None else "ok" if c["url"] == url else "changed"
+            if cfg is None:
+                state = "unreadable" if c or t["id"] not in pv.CATALOG else "unused"
+            elif not _same_view(t, cfg):
+                state = "ambiguous"
+            else:
+                state = _target_state(t, c, secret, res, cfg)
+                with contextlib.suppress(ProxyError):
+                    key = target_key(res, cfg, t)
         except pv.ProviderError:
             url, state = "", "invalid"
-        rows.append({"id": t["id"], "label": t["label"], "url": url, "cloud": t["cloud"], "state": state, "confirmed": c})
-    rows += [{"id": tid, "label": tid, "url": "", "cloud": c["cloud"], "state": "gone", "confirmed": c}
+        if state != "unused":
+            # Vier Zeichen zum Vergleichen, aber nur bei langen Schlüsseln. Kurze stehen nie in der Antwort.
+            rows.append({"id": t["id"], "label": t["label"], "url": url, "cloud": t["cloud"], "state": state,
+                         "confirmed": _public_entry(c), "key_set": bool(key),
+                         "key_hint": key[-4:] if key and len(key) >= 20 else "",
+                         "check": "" if key is None else view_check(t["id"], url, key, int(time.time()) + CHECK_TTL)})
+    rows += [{"id": tid, "label": tid, "url": "", "cloud": c["cloud"], "state": "gone", "confirmed": _public_entry(c)}
              for tid, c in conf.items() if tid not in targets]
     return {"targets": rows, "problem": problem, "file": f"{state_dir.rstrip('/')}/{TARGETS_FILE}"}
 
 
-def _panel_confirm(state_dir: str, body: dict, targets: dict) -> dict:
+def _panel_reset(state_dir: str, body: dict) -> dict:
+    """Beschädigte targets.json, fingerprint.key oder routes.json beiseitelegen (Review 3b X8, 3d Z8). Heile Dateien
+    bleiben bis auf den Stand von targets.json unverändert. Danach gilt kein betroffenes Ziel mehr als bestätigt, der
+    Proxy antwortet bis zur neuen Bestätigung mit 503. Ohne routes.json hat keine Rolle Cloud."""
+    checks: tuple[tuple[str, Callable[[str], object]], ...] = (
+        (TARGETS_FILE, load_targets), (FINGERPRINT_FILE, fingerprint_secret), (ROUTES_FILE, load_routes))
+    moved = []
+    with state_lock(state_dir):                  # prüfen und beiseitelegen gehören zusammen
+        broken = []
+        for name, load in checks:
+            try:
+                load(state_dir)
+            except ProxyError:
+                broken.append(name)
+        if not broken:
+            raise PanelError("Die Dateien der Bestätigungen sind in Ordnung, nichts geändert")
+        if body.get("confirm") is not True:
+            raise PanelError("Bitte bestätigen (confirm: true)")
+        keep = {} if TARGETS_FILE in broken else load_targets(state_dir)
+        dfd = _open_state(state_dir)
+        try:
+            for name in broken:
+                new = f"{name}.defekt-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"   # überschreibt nie etwas
+                os.rename(name, new, src_dir_fd=dfd, dst_dir_fd=dfd)
+                moved.append(new)
+        finally:
+            os.close(dfd)
+        _write_targets(state_dir, keep)          # neuer Stand: Eine laufende Bestätigung kann nichts zurückbringen
+    return {"moved": moved}
+
+
+def _panel_confirm(state_dir: str, body: dict, targets: dict, res: Resolver) -> dict:
     pv = providers_module()
-    if set(body) - {"target", "url", "confirm", "confirm_cloud"}:
+    if set(body) - {"target", "url", "confirm", "confirm_cloud", "check"}:
         raise PanelError("Unbekannte Felder")
     tid = body.get("target")
     t = targets.get(tid) if isinstance(tid, str) else None
-    if t is None or tid in pv.CATALOG:
-        raise PanelError("Ziel unbekannt (nur das lokale Gehirn und eigene Endpunkte)")
+    if t is None or tid in UNSUPPORTED:
+        raise PanelError("Ziel unbekannt oder vom Proxy nicht unterstützt")
     if body.get("confirm") is not True:
         raise PanelError("Bitte bestätigen (confirm: true)")
     try:
@@ -1710,22 +2580,56 @@ def _panel_confirm(state_dir: str, body: dict, targets: dict) -> dict:
         raise PanelError(f"Für dieses Ziel ist keine gültige Adresse eingestellt: {exc}") from None
     if body.get("url") != url:
         raise PanelError("Die Adresse hat sich inzwischen geändert. Seite neu laden und die Adresse prüfen")
-    host, port = url_host_port(url)
+    # Review 3c Y1: den Stand merken und erst alles Langsame erledigen. Dann unter der Sperre neu lesen und nur den
+    # eigenen Eintrag schreiben. Hat sich der Stand geändert, z. B. durch Entfernen, gewinnt die andere Änderung.
+    # Beschädigte Datei: schon hier abbrechen, nie überschreiben (targets_reset).
+    rev = load_targets_rev(state_dir)[1]
     try:
-        ips = resolve_ips(host, port)
-    except (OSError, UnicodeError):
-        raise PanelError("Adresse nicht auflösbar") from None
-    try:
-        cloud, own = check_ips(port, ips)
-        owner = check_listener(port) if own else None
-    except ValueError as exc:
-        raise PanelError(f"Adresse nicht bestätigt: {exc}") from None
+        cfg = res.config()
+        key = target_key(res, cfg, t)
+    except ProxyError as exc:
+        raise PanelError(f"Nicht bestätigt: {exc.msg}") from None
+    if not _same_view(t, cfg):
+        raise PanelError("Nicht bestätigt: Der Proxy liest diesen Eintrag in config.yaml anders als das Panel. Einträge "
+                         "unter providers dürfen „<<“ nicht benutzen, bitte Adresse und Schlüssel direkt eintragen")
+    # Y3: Auch der Schlüssel muss noch der angezeigte sein. Die Panel-Route verlangt check immer (admin_main), direkte
+    # Aufrufe als nuorb (Testwerkzeuge) zeigen nichts an und dürfen es weglassen.
+    if "check" in body and not check_view(body["check"], t["id"], url, key):
+        raise Conflict("Adresse oder Schlüssel haben sich seit der Anzeige geändert, oder die Seite ist zu alt. Nichts "
+                       "bestätigt. Bitte neu laden und prüfen")
+    cloud = True
+    owner: list[int] | None = None
+    peer: list[int] | None = None
+    if tid in pv.CATALOG:                        # feste https-Adresse: nur der Schlüssel wird gebunden
+        if not key:
+            raise PanelError("Für diesen Anbieter ist noch kein Schlüssel eingetragen")
+    else:
+        host, port = url_host_port(url)
+        try:
+            ips = [host] if is_ip(host) else DNS_POOL.submit(resolve_ips, host, port).result(RESOLVE_TIMEOUT)
+        except (OSError, UnicodeError, concurrent.futures.TimeoutError):
+            raise PanelError("Adresse nicht auflösbar") from None
+        try:
+            cloud, own = check_ips(port, ips)
+            if own:
+                owner, peer = check_listener(port), accept_uids(ips, port)
+                if set(peer) & service_uids():
+                    raise ValueError("dort nimmt ein Benutzer von NuOrb oder Hermes Verbindungen an")
+        except ValueError as exc:
+            raise PanelError(f"Adresse nicht bestätigt: {exc}") from None
     if cloud and body.get("confirm_cloud") is not True:
-        raise PanelError("Diese Adresse liegt nicht im Heimnetz. Bitte ausdrücklich als Cloud-Ziel bestätigen")
-    conf = load_targets(state_dir)
-    conf[tid] = {"url": url, "cloud": cloud, "owner": owner, "confirmed": int(time.time())}
-    save_targets(state_dir, conf)
-    return {"target": tid, **conf[tid]}
+        raise NeedsCloud("Dieses Ziel liegt nicht im Heimnetz. Bitte ausdrücklich als Cloud-Ziel bestätigen")
+    with state_lock(state_dir):
+        conf, now = load_targets_rev(state_dir)
+        if now != rev:
+            raise Conflict("Die Bestätigungen wurden inzwischen geändert, nichts bestätigt. Bitte noch einmal prüfen "
+                           "und bestätigen")
+        secret = fingerprint_secret(state_dir, create=True)
+        assert secret is not None
+        conf[tid] = {"url": url, "cloud": cloud, "owner": owner, "peer": peer, "confirmed": int(time.time()),
+                     "key": key_fingerprint(secret, t["id"], url, key)}
+        _write_targets(state_dir, conf)
+    return {"target": tid, **(_public_entry(conf[tid]) or {})}
 
 
 def default_resolver() -> Resolver:
@@ -1753,7 +2657,10 @@ def main(argv: list[str]) -> int:
     i.add_argument("--handoff", action="store_true", help="Token in llmproxy-out/<name>.token ablegen, nicht anzeigen")
     r = sub.add_parser("revoke")
     r.add_argument("id")
+    sub.add_parser("gate-init", help="nur für nuorb-init: Sendesperre einmalig anlegen")
     a = ap.parse_args(argv)
+    if a.cmd == "gate-init":
+        return 0 if init_gate(STATE) else 1
     if a.cmd == "issue":
         cid, token = issue_client(STATE, a.name, a.roles.split(","), allow_cloud=a.allow_cloud,
                                   tokens_day=a.tokens_day, requests_day=a.requests_day, cost_day=a.cost_day,
@@ -1762,7 +2669,11 @@ def main(argv: list[str]) -> int:
         print(f"{cid} {HANDOFF_DIR}/{a.name}.token" if a.handoff else f"{cid} {token}")
         return 0
     if a.cmd == "revoke":
-        return 0 if revoke_client(STATE, a.id) else 1
+        try:
+            return 0 if revoke_client(STATE, a.id) else 1
+        except RevokeFailed as exc:
+            print(f"{exc.en}\n{exc.de}", file=sys.stderr, flush=True)
+            return 2
     import uvicorn
     res = default_resolver()
     print(f"[nuorb-llmproxy] 127.0.0.1:{a.port}, {len(load_clients(STATE))} Client(s)", flush=True)

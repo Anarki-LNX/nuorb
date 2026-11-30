@@ -26,6 +26,7 @@ from pathlib import Path
 
 import yaml  # type: ignore[import-untyped]  # types-PyYAML ist in der CI nicht installiert, nur Tests
 
+import _ersatz
 from _attest import FAKE_GH, Api
 from _lade import APP, DOCKER, lade, temp_ordner
 
@@ -465,7 +466,8 @@ class N1_Proxmox(unittest.TestCase):
         self.api.attestiere(self.sums.read_bytes())
         b = self.d / "bin"
         b.mkdir()
-        for n in ("apt-get", "getent", "docker", "systemctl"):   # curl echt (Attestierungs-API auf 127.0.0.1)
+        _ersatz.schreibe(b / "docker", "#!/bin/sh\nexit 0\n")
+        for n in ("apt-get", "getent", "systemctl"):             # curl echt (Attestierungs-API auf 127.0.0.1)
             (b / n).write_text("#!/bin/sh\nexit 0\n")
         (b / "id").write_text('#!/bin/sh\n[ "$1" = -u ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n')
         (b / "gh-fake").write_text(FAKE_GH)
@@ -485,9 +487,11 @@ class N1_Proxmox(unittest.TestCase):
                    .replace("/var/lib/nuorb", str(self.d / "state"))
                    .replace("/etc/nuorb/", str(self.d / "etc") + "/"))
         (self.d / "lauf.sh").write_text(s)
-        env = {"PATH": f"{self.d / 'bin'}:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(self.d),
-               "NUORB_API_BASE": self.api.url, "GH_CALLS": str(self.d / "gh.log"), "TMPDIR": str(self.d),
-               "NUORB_GH": str(self.d / "bin/gh-fake") if self.mit_gh else "/nicht/vorhanden/gh"}
+        env = _ersatz.umgebung(
+            self.d / "bin", _ersatz.werkzeuge(), basis={}, LANG="C.UTF-8", HOME=str(self.d), NUORB_API_BASE=self.api.url,
+            GH_CALLS=str(self.d / "gh.log"), TMPDIR=str(self.d),
+            NUORB_GH=str(self.d / "bin/gh-fake") if self.mit_gh else "/nicht/vorhanden/gh")
+        _ersatz.pruefe(env, self.d / "bin/docker")
         return subprocess.run(["bash", str(self.d / "lauf.sh")], env=env, capture_output=True, text=True, timeout=60,
                               start_new_session=True)
 

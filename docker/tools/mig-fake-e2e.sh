@@ -3,8 +3,7 @@
 # /opt/data/hide/x und legt einen eigenen /opt/data/nuorb mit gefälschtem Admin-Zustand an. Danach ohne Neustart
 # von 0.7.7 Update auf 0.7.8. Erwartet: nichts Sicherheitskritisches übernommen (Setup-Code, enger Werkzeugmodus,
 # neue Heim-CA), harmlose Einstellungen schon, der versteckte echte Ordner bleibt bei nuorb (reclaim_held).
-# Nur Testobjekte: Projekt nuorb-mig, Volumes nuorb-migfake_data/_state/_ollama, Modelle nuorb-test_models (siehe
-# tools/mig-e2e-lib.sh). Container am Ende gestoppt, Volumes bleiben (down ohne -v).
+# Nur eigene Testobjekte mit Laufkennung (nuorb-migfake-<lauf>…), Modelle und Aufräumen: siehe tools/mig-e2e-lib.sh.
 #   docker/tools/mig-fake-e2e.sh      NEW=nuorb:test OLD=ghcr.io/anarki-lnx/nuorb:0.7.7 (beide lokal vorhanden)
 # shellcheck disable=SC2034  # gelesen von mig-e2e-lib.sh (source)
 MIG_VOL=nuorb-migfake
@@ -12,7 +11,6 @@ MIG_VOL=nuorb-migfake
 . "$(dirname "$0")/mig-e2e-lib.sh"
 
 echo "== 1. Alte Installation 0.7.7 einrichten (Admin, ein Gerät)"
-mig_reset_volumes
 "${OLDC[@]}" up -d --no-build >/dev/null
 wait_up && ok "0.7.7 läuft" || fail "0.7.7 startet nicht"
 CODE=$(old_setup_code) || { fail "kein Setup-Code in 0.7.7"; exit 1; }

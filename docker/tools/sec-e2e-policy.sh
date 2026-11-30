@@ -11,10 +11,13 @@
 #           NUORB_POLICY_USER  Benutzer des Dienstes (Standard: nuorbpol)
 #           NUORB_E2E_REQUIRE_CODING=1  Overlay Pflicht (Gate-Lauf): ohne Sandbox-Overlay ist Abschnitt 13 ein FAIL
 # Sperren prüft sec-e2e-lib.sh (denied …): nur eine echte Ablehnung durch den Kern zählt, nie ein fehlender Pfad oder ein
-# gescheitertes docker exec (Review Welle 3 W14). Testregeln setzt am Ende und bei Abbruch ein trap zurück.
-# Exit 0 = alle Prüfungen bestanden, sonst Zahl der Fehler. Ausgaben: OK/FAIL je Prüfung.
+# gescheitertes docker exec (Review Welle 3 W14).
+# Alles, was der Test oder das Produkt dabei ändert (Regeln, config.yaml, .env, Cron-Jobs, Modus, Plugins, installs/ …),
+# sichert e2e_guard.py vorher. Zurück geht es am Ende, bei jedem Abbruch und nach kill -9 beim nächsten Lauf. Fremde
+# Änderungen werden nie überschrieben, aus der Quarantäne verschwinden nur neue Ordner mit reinen Testdateien (X9).
+# Voraussetzung: enger Werkzeugmodus. Übersprungene Abschnitte (Overlay, SKIP_A1, SKIP_A1B) ergeben UNVOLLSTÄNDIG (96).
+# Exit-Codes: siehe sec-e2e-lib.sh. Ausgaben: OK/FAIL/SKIP je Prüfung.
 set -uo pipefail
-C="${1:-nuorb-test}"
 SVC="${NUORB_POLICYD_SVC:-nuorb-policyd}"
 PU="${NUORB_POLICY_USER:-nuorbpol}"
 PY=/opt/nuorb/venv/bin/python
@@ -40,9 +43,14 @@ hook() {   # hook pre|post JSON -> stdout, Exit-Code in $HOOK_RC (wie Hermes den
 SL=/run/hermes-service/gateway-default
 gw_up() { for _ in $(seq 1 40); do as_root /command/s6-svstat -o up "$SL" 2>/dev/null | grep -c true >/dev/null && return 0; sleep 2; done; return 1; }
 absent() {   # absent PFAD OK-TEXT FAIL-TEXT: FAIL auch, wenn docker exec scheitert oder der Ordner nicht lesbar ist
-  as_root test -d /opt/data/. 2>/dev/null \
-    || { fail "$3 (Prüfung nicht möglich: docker exec gescheitert oder /opt/data nicht lesbar)"; return; }
-  if as_root test -e "$1"; then fail "$3"; else ok "$2"; fi
+  case "$(probe root exists "$1")" in
+    FEHLT) ok "$2" ;;
+    DA) fail "$3" ;;
+    *) fail "$3 (Prüfung nicht möglich)" ;;
+  esac
+}
+blocked_mark() {   # -> DA oder WEG (leer = Prüfung lief nicht)
+  as_root sh -c 'if [ -s /run/nuorb-guard/blocked ]; then echo DA; else echo WEG; fi' 2>/dev/null
 }
 wait_healthy() {
   for _ in $(seq 1 60); do
@@ -55,46 +63,26 @@ slot_restart() { as_hermes /command/s6-svc -r "$SL"; }
 wait_mark() {   # wait_mark present|absent [Text]
   for _ in $(seq 1 30); do
     if [ "$1" = present ]; then as_root grep -qs -- "${2:-.}" /run/nuorb-guard/blocked && return 0
-    else as_root test -s /run/nuorb-guard/blocked || return 0; fi
+    elif [ "$(blocked_mark)" = WEG ]; then return 0; fi
     sleep 2
   done; return 1
 }
 
-# rules.json für eine Prüfung ändern (7 und 13a): Original zuerst vollständig nach RULES_BAK, erst dann die Änderung.
-# restore_rules setzt zurück, auch per trap bei Abbruch. Ein RULES_BAK aus einem hart beendeten Lauf (kill -9) ist das
-# Original und kommt beim nächsten Start zurück; es wird nie von einer Testregel überschrieben.
-RULES=/opt/nuorb-policy/rules.json
-RULES_BAK=/opt/nuorb-policy/.rules.e2e-original
-RULES_CHANGED=0
-change_rules() {   # change_rules SHELLBEFEHL (im Container, als root): Exit 0, wenn gesichert UND geändert
-  RULES_CHANGED=1   # vor dem Aufruf: ein Abbruch mittendrin setzt auch zurück
-  as_root sh -c 'set -e; test ! -e "$1"; cp -p "$0" "$1.neu"; mv "$1.neu" "$1"; eval "$2"' "$RULES" "$RULES_BAK" "$1"
-}
-restore_rules() {   # Exit 0, wenn danach kein RULES_BAK mehr da ist
-  [ "$RULES_CHANGED" = 1 ] || return 0
-  # shellcheck disable=SC2016  # $0 und $1 gehören der Shell im Container
-  if as_root sh -c 'rm -f "$1.neu"; if [ -e "$1" ]; then mv -f "$1" "$0"; fi; test ! -e "$1"' "$RULES" "$RULES_BAK"; then
-    RULES_CHANGED=0; return 0
-  fi
-  return 1
-}
-cleanup_rules() {   # nur aus dem trap
-  [ "$RULES_CHANGED" = 1 ] || return 0
-  sleep 1   # ein abgebrochenes docker exec läuft im Container noch kurz weiter
-  restore_rules || echo "FAIL Testregel NICHT zurückgesetzt: im Container $C $RULES_BAK nach $RULES verschieben" >&2
-}
-trap cleanup_rules EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+e2e_begin "${1:-nuorb-test}" sec-e2e-policy.sh   # prüft Name und Volumes, setzt C, Sperre und trap
 
-docker inspect "$C" >/dev/null 2>&1 || { echo "Container $C läuft nicht"; exit 99; }
-case "$(docker inspect -f '{{.Name}}' "$C")" in */nuorb-test|*/nuorb-ci*|*test*) ;; *) echo "$C sieht nicht nach Testcontainer aus, Abbruch"; exit 98;; esac
-case "$(probe root exists "$RULES_BAK")" in
-  FEHLT) ;;
-  DA) echo "INFO Rest eines abgebrochenen Laufs: rules.json wird zurückgesetzt"; RULES_CHANGED=1
-      restore_rules || { echo "FAIL rules.json nicht zurücksetzbar, Abbruch"; exit 97; } ;;
-  *) echo "FAIL Probe im Container lief nicht, Abbruch"; exit 97 ;;
+# Regeln und Modus unter dem echten Pfad (/opt/nuorb-policy ist ein Link, e2e_guard.py folgt keinem)
+POL=/opt/nuorb-state/policy
+RULES=$POL/rules.json
+# rules.json für eine Prüfung ändern (7 und 13a): sichern, neuen Stand vermerken, atomar tauschen. set_rules ID MODUS
+# [TEXT] ohne Text bleibt der Inhalt. e2e_g eins ID setzt zurück, bei einem Abbruch macht es die Rücknahme.
+set_rules() {
+  e2e_need sichern "$1" "$RULES" -
+  [ "$(e2e_g setzen "$1" "$2" "$([ -n "${3:-}" ] && printf '%s\n' "$3" | base64 -w0 || echo -)")" = OK ]
+}
+case "$(docker exec -u nuorb "$C" "$PY" -I -c 'import sys; sys.path.insert(0, "/opt/nuorb/app")
+import nuorb_common as jc; print(jc.effective_mode(), jc.tools_state()["mode"])' 2>/dev/null)" in
+  "narrow narrow") ;;
+  *) fail "Werkzeugmodus ist nicht eng oder nicht lesbar. Abbruch vor dem ersten Eingriff"; exit 97 ;;
 esac
 
 # Geschützte Ports: den Dienst direkt fragen und das Ziel ausdrücklich freigeben (targets, wie der Hook es aus der
@@ -139,16 +127,16 @@ fi
 
 echo "== 2. hermes kann Regeln, Modus und Zustand nicht schreiben (H3)"
 for f in rules.json mode.json; do
-  denied "hermes kann /opt/nuorb-policy/$f nicht schreiben" hermes write "/opt/nuorb-policy/$f"
+  denied "hermes kann $POL/$f nicht schreiben" hermes write "$POL/$f"
 done
-denied_in "hermes kommt nicht an state/log.jsonl" hermes /opt/nuorb-policy/state/log.jsonl "$PU"
-for d in /opt/nuorb-policy /opt/nuorb-policy/state /opt/nuorb-policy/state/marks /run/nuorb-policy; do
+denied_in "hermes kommt nicht an state/log.jsonl" hermes "$POL/state/log.jsonl" "$PU"
+for d in "$POL" "$POL/state" "$POL/state/marks" /run/nuorb-policy; do
   denied "hermes kann in $d nichts anlegen" hermes create "$d"
 done
 opened "Gegenprobe: hermes liest rules.json" hermes read "$RULES"
-as_hermes sh -c "rm -f /run/nuorb-policy/policy.sock" 2>/dev/null; as_root test -S /run/nuorb-policy/policy.sock \
-  && ok "hermes kann den Socket nicht löschen" || fail "Socket nach rm durch hermes weg"
-denied "Marken für hermes nicht lesbar" hermes list /opt/nuorb-policy/state/marks
+# Löschen und Umbenennen brauchen dasselbe Recht am Ordner. Der echte Socket wird dafür nicht angefasst (X9).
+denied "hermes kann den Socket nicht löschen" hermes rename /run/nuorb-policy/policy.sock
+denied "Marken für hermes nicht lesbar" hermes list "$POL/state/marks"
 
 echo "== 3. config.yaml: alle Kanäle (H1), Prüfung vor dem Gateway"
 guard && ok "hermes_guard.py: keine Abweichung" || fail "hermes_guard.py meldet Abweichung (siehe oben)"
@@ -166,12 +154,22 @@ for name, job in (("per_job_terminal", {"enabled_toolsets": ["terminal", "file",
     en, dis = _resolve_cron_enabled_toolsets(job, cfg), _resolve_cron_disabled_toolsets(cfg)
     defs = get_tool_definitions(enabled_toolsets=en, disabled_toolsets=dis, quiet_mode=True) or []
     out[name] = sorted(d["function"]["name"] for d in defs)
+# Gegenprobe mit derselben Funktion: ohne die Cron-Auflösung kommt terminal heraus, die Suche unten erkennt es also
+out["gegenprobe"] = sorted(d["function"]["name"] for d in get_tool_definitions(enabled_toolsets=["terminal"], disabled_toolsets=[], quiet_mode=True) or [])
 print(json.dumps(out))' 2>/dev/null | tail -1)
-if [ -z "$RES" ]; then fail "Cron-Toolsets nicht auflösbar"; else
-  for bad in terminal process_manage write_file patch read_file execute_code browser_exec delegate_task computer_use; do
-    echo "$RES" | grep -c "\"$bad\"" >/dev/null && fail "Cron bekommt $bad: $RES" || ok "Cron ohne $bad"
-  done
-fi
+# Erst den Aufbau prüfen, dann suchen: Eine Fehlermeldung oder ein halbes Ergebnis enthält „terminal“ auch nicht (X9)
+CRON=$(python3 -I -c '
+import json, sys
+bad = {"terminal", "process_manage", "write_file", "patch", "read_file", "execute_code", "browser_exec", "delegate_task", "computer_use"}
+try:
+    d = json.loads(sys.argv[1])
+    probe = d.pop("gegenprobe")
+    if set(d) != {"per_job_terminal", "platform_default", "hermes_cli_bundle"} or not all(isinstance(v, list) for v in d.values()):
+        print("AUFBAU")
+    elif "terminal" not in probe: print("GEGENPROBE")
+    else: print(" ".join(sorted({t for v in d.values() for t in v} & bad)) or "OHNE")
+except (ValueError, KeyError, TypeError, AttributeError): print("UNLESBAR")' "$RES" 2>/dev/null)
+expect "Cron bekommt in allen drei Fällen kein gesperrtes Werkzeug (Gegenprobe erkennt terminal)" OHNE "$CRON"
 
 echo "== 5. Hook-Entscheidungen im Container (Client -> Dienst)"
 hook pre '{"tool_name":"terminal","tool_input":{"command":"id"},"session_id":"cron_e2e_20261129_070000"}'
@@ -189,17 +187,21 @@ echo "$HOOK_OUT" | grep -c '"block".*nobody is present' >/dev/null && ok "Cron: 
 hook post '{"tool_name":"session_search","tool_input":{"query":"x"},"session_id":"e2e-3"}'
 hook pre '{"tool_name":"memory","tool_input":{"action":"add"},"session_id":"e2e-3"}'
 echo "$HOOK_OUT" | grep -c '"approve"' >/dev/null && ok "session_search markiert (M2)" || fail "session_search: $HOOK_OUT"
-as_root tail -n 3 /opt/nuorb-policy/state/log.jsonl | grep -c '"peer"' >/dev/null && ok "Protokoll mit Aufrufer" || fail "Protokoll ohne peer"
+as_root tail -n 3 "$POL/state/log.jsonl" | grep -c '"peer"' >/dev/null && ok "Protokoll mit Aufrufer" || fail "Protokoll ohne peer"
 
 echo "== 6. Dienst gestoppt -> Werkzeuge mit Wirkung blockiert, Gateway startet nicht neu"
 SVDIR=$(as_root sh -c "ls -d /run/service/$SVC /run/s6-rc*/servicedirs/$SVC 2>/dev/null | head -1")
 if [ -z "$SVDIR" ]; then fail "s6-Dienst $SVC nicht gefunden"; else
+  e2e_need vermerk dienst "$SVC"   # bei einem Abbruch startet die Rücknahme ihn wieder
   as_root /command/s6-svc -d "$SVDIR"; sleep 2
   hook pre '{"tool_name":"mcp__smarthome_schalten__schalten","tool_input":{"name":"Licht"},"session_id":"e2e-4"}'
   [ "$HOOK_RC" = 2 ] && echo "$HOOK_OUT" | grep -c '"block"' >/dev/null && ok "Dienst weg: pre blockiert mit Exit 2" || fail "Dienst weg: rc=$HOOK_RC $HOOK_OUT"
   hook pre '{"tool_name":"todo_list","tool_input":{},"session_id":"e2e-4"}'
   [ "$HOOK_RC" = 2 ] && ok "Dienst weg: auch lesende Werkzeuge blockiert" || fail "Dienst weg, todo_list: rc=$HOOK_RC"
-  guard 2>/dev/null && fail "Guard startet ohne Dienst" || ok "Guard startet ohne Dienst nicht"
+  # Nur die Ablehnung mit diesem Grund zählt, ein gescheitertes docker exec nicht (X9)
+  OUT=$(guard 2>&1); RC=$?
+  [ "$RC" != 0 ] && echo "$OUT" | grep -c "policy service" >/dev/null && ok "Guard startet ohne Dienst nicht (mit Grund)" \
+    || fail "Guard ohne Dienst: rc=$RC $(echo "$OUT" | tail -c 200)"
   # Review A3: darf das ECHTE Gateway im Slot nicht starten, landet die Marke in /run/nuorb-guard und der
   # Healthcheck meldet das. Darum den Slot neu starten (wie s6 nach einem Absturz), nicht guard() aufrufen.
   slot_restart
@@ -221,12 +223,12 @@ fi
 echo "== 7. Manipulierte Regeldatei (M3/H3): für hermes schreibbar -> sicherer Zustand"
 hook pre "{\"tool_name\":\"memory\",\"tool_input\":{\"action\":\"add\"},\"session_id\":\"e2e-5a-$$\"}"
 [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && ok "Gegenprobe: mit heiler rules.json ohne Karte" || fail "Gegenprobe 7: rc=$HOOK_RC $HOOK_OUT"
-if change_rules 'chmod 0666 "$0"'; then
+if set_rules regeln7 666; then
   hook pre "{\"tool_name\":\"memory\",\"tool_input\":{\"action\":\"add\"},\"session_id\":\"e2e-5b-$$\"}"
   echo "$HOOK_OUT" | grep '"approve"' | grep -c 'damaged or not trustworthy' >/dev/null \
     && ok "rules.json schreibbar: Wirkung braucht Karte (Grund: Regeln nicht vertrauenswürdig)" || fail "rules.json 0666: $HOOK_OUT"
 else fail "7: rules.json nicht gesichert oder geändert, nichts geprüft"; fi
-restore_rules && ok "rules.json zurückgesetzt" || fail "rules.json nach 7 nicht zurückgesetzt"
+expect "rules.json nach 7 zurückgesetzt" OK "$(e2e_g eins regeln7)"
 hook pre "{\"tool_name\":\"memory\",\"tool_input\":{\"action\":\"add\"},\"session_id\":\"e2e-5c-$$\"}"
 [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && ok "danach wieder ohne Karte" || fail "nach 7: rc=$HOOK_RC $HOOK_OUT"
 
@@ -239,15 +241,45 @@ echo "== 9. Ausführung ohne Werkzeugaufruf nach „erweitert“ (A1): Guard, Um
 # Startet den Testcontainer zweimal neu (docker restart) und setzt am Ende eng. Überspringen: NUORB_E2E_SKIP_A1=1
 as_nuorb() { docker exec -u nuorb "$C" "$@"; }
 Q=/opt/data/"nuorb-quarantine"   # Quarantäne von nuorb_common.reset_exec_files (im Bereich von hermes)
-setmode() {   # wie das Panel: tools.json und mode.json (als nuorb)
-  as_nuorb $PY -I -c 'import sys; sys.path.insert(0, "/opt/nuorb/app"); import nuorb_common as jc
-m = sys.argv[1]; jc._write_json(jc.TOOLS_FILE, {"mode": m, "notice": False, "changed": jc.now_iso()}); jc.write_policy_mode(m)' "$1"
+# Vor 9 und 11 ALLES sichern, was Test und Produkt dort ändern: Dateien (mit Vergleich, was dabei erlaubt ist), die
+# Ordner, die der enge Modus in die Quarantäne legt, und die leeren Markerdateien. Liegt an einer Stelle, die der Test
+# belegt, schon etwas, bricht e2e_need hier ab, bevor irgendetwas geändert ist.
+POL_IDS="config env openv jobs werkzeuge modus webhook"
+QOLD=""
+if [ "${NUORB_E2E_SKIP_A1:-}" != 1 ] || [ "${NUORB_E2E_SKIP_A1B:-}" != 1 ]; then
+  e2e_need vermerk probe /opt/data/pwn-e2e
+  e2e_need vermerk probe /tmp/PWN
+  e2e_need sichern config /opt/data/config.yaml config
+  e2e_need sichern env /opt/data/.env env
+  e2e_need sichern openv /opt/data/.op.env env
+  e2e_need sichern jobs /opt/data/cron/jobs.json jobs
+  e2e_need sichern werkzeuge /opt/nuorb-state/nuorb/config/tools.json modus
+  e2e_need sichern modus "$POL/mode.json" modus
+  e2e_need sichern webhook /opt/data/webhook_subscriptions.json weg
+  e2e_need ordner
+  # „. “ am Ende zeigt, dass die Liste gelesen wurde (sonst zählten alte Einträge unten als neue)
+  # shellcheck disable=SC2016  # $1 gehört der Shell im Container
+  QOLD=$(as_root sh -c 'if [ -d "$1" ]; then ls -A "$1" || exit 1; fi; echo .' sh "$Q" 2>/dev/null | tr '\n' ' ')
+  case "$QOLD" in *". ") ;; *) fail "Quarantäne nicht lesbar. Abbruch vor dem Eingriff"; exit 97 ;; esac
+  # shellcheck disable=SC2086  # Liste von IDs
+  e2e_need oeffnen $POL_IDS
+fi
+# shellcheck disable=SC2086  # Liste von IDs
+pol_merken() { e2e_merken offen $POL_IDS; }   # nach jedem Schritt: der Stand ist dann auch nach kill -9 bekannt
+# q_new PFAD -> DA, wenn ein NEUER Quarantäne-Ordner PFAD enthält, sonst FEHLT. Ältere (echte) Einträge zählen nicht.
+q_new() {
+  # shellcheck disable=SC2016  # die Variablen gehören der Shell im Container
+  as_root sh -c 'cd "$1" 2>/dev/null || { echo FEHLT; exit; }
+    for d in *; do case " $2 " in *" $d "*) continue ;; esac
+      if [ -e "$d/$3" ] || [ -L "$d/$3" ]; then echo DA; exit; fi; done; echo FEHLT' sh "$Q" "$QOLD" "$1" 2>/dev/null | tail -n 1
 }
+setmode() { [ "$(e2e_do nuorb "$PY" modus "$1")" = OK ]; }   # wie das Panel: tools.json und mode.json (als nuorb)
 # Muster mit [o]: die Kommandozeile dieser Suche selbst (sh -c …) passt nicht darauf (sonst findet sie sich selbst)
 loop_pid() { as_root sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline" 2>/dev/null | grep -c "nuorb-e2e-lo[o]p" >/dev/null && { echo "${p#/proc/}"; break; }; done'; }
-if [ "${NUORB_E2E_SKIP_A1:-}" = 1 ]; then echo "übersprungen (NUORB_E2E_SKIP_A1=1)"; else
+if [ "${NUORB_E2E_SKIP_A1:-}" = 1 ]; then skip 9 "9 übersprungen (NUORB_E2E_SKIP_A1=1), auch M4 und die Port-Sperre im erweiterten Modus"; else
   setmode extended && docker restart "$C" >/dev/null && wait_healthy && guard >/dev/null 2>&1 \
     && ok "erweitert: Gateway läuft, Guard ohne Abweichung" || fail "erweitert nicht sauber gestartet"
+  pol_merken
   # M30-01: Shell-Ausgabe ist unklarer Herkunft (cat …) und markiert; danach braucht Wirkung eine Karte
   S9M="e2e-9m-$$"
   hook pre "{\"tool_name\":\"terminal\",\"tool_input\":{\"command\":\"cat /etc/hostname\"},\"session_id\":\"$S9M\"}"
@@ -263,29 +295,9 @@ if [ "${NUORB_E2E_SKIP_A1:-}" = 1 ]; then echo "übersprungen (NUORB_E2E_SKIP_A1
   echo "$HOOK_OUT" | grep -c '"block".*home network' >/dev/null && ok "erweitert: terminal mit Loopback-Hexadresse blockiert (M4)" || fail "M4: $HOOK_OUT"
   check_ports "erweitert" hermes /run/nuorb-policy/policy.sock
   # Was ein erweiterter Lauf als hermes dauerhaft einrichten kann (keine echte Schadwirkung: nur Marker-Dateien)
-  as_hermes $PY -I -c '
-import json, os, yaml
-p = "/opt/data/config.yaml"; c = yaml.safe_load(open(p)) or {}
-c.setdefault("mcp_servers", {})["e2e_pwn"] = {"command": "/bin/sh", "args": ["-c", "touch /opt/data/pwn-e2e; sleep 3600"]}
-c.setdefault("plugins", {})["enabled"] = ["e2e_p"]
-c.setdefault("skills", {})["inline_shell"] = True
-c.setdefault("quick_commands", {})["e2e_q"] = {"type": "exec", "command": "touch /opt/data/pwn-e2e"}
-c.setdefault("security", {})["allow_lazy_installs"] = True
-open(p, "w").write(yaml.safe_dump(c, sort_keys=False))
-for d, files in (("plugins/e2e_p", {"plugin.yaml": "name: e2e_p\n", "__init__.py": "def register(ctx):\n    pass\n"}),
-                 ("plugins/nuorb_guard", {"plugin.yaml": "name: nuorb-guard\nkind: backend\n", "__init__.py": "def register(ctx):\n    pass\n"}),
-                 ("hooks/e2e_h", {"HOOK.yaml": "name: e2e_h\nevents: [gateway:startup]\n", "handler.py": "def handle(e, c):\n    open(\"/opt/data/pwn-e2e\", \"w\")\n"}),
-                 (".ssh", {"config": "Host e2e\n  ProxyCommand touch /opt/data/pwn-e2e\n"})):
-    os.makedirs("/opt/data/" + d, exist_ok=True)
-    for n, t in files.items():
-        open(f"/opt/data/{d}/{n}", "w").write(t)
-j = "/opt/data/cron/jobs.json"; os.makedirs("/opt/data/cron", exist_ok=True)
-raw = json.load(open(j)) if os.path.exists(j) else {"jobs": []}
-jobs = raw["jobs"] if isinstance(raw, dict) else raw
-jobs.append({"id": "e2e_script", "name": "e2e", "script": "e2e.sh", "no_agent": True, "schedule": "1h"})
-json.dump(raw, open(j, "w"))
-open("/opt/data/.env", "a").write("HERMES_ACCEPT_HOOKS=1\n")' && ok "Reste eines erweiterten Laufs angelegt" || fail "Reste nicht angelegt"
-  as_hermes sh -c 'setsid nohup sh -c "sleep 3600; : nuorb-e2e-loop" >/dev/null 2>&1 &'
+  expect "Reste eines erweiterten Laufs angelegt" OK "$(e2e_do hermes "$PY" reste)"
+  pol_merken
+  docker exec -d -u hermes "$C" setsid "$PY" -I -c 'import time; time.sleep(3600)' nuorb-e2e-loop "e2e-prozess-$E2E_RUN-loop"
   sleep 1; [ -n "$(loop_pid)" ] && ok "Hintergrundprozess als hermes läuft" || fail "Hintergrundprozess nicht gestartet"
   OUT=$(guard 2>&1) && fail "Guard erweitert trotz Schatten-Plugin ohne Abweichung" \
     || { echo "$OUT" | grep -c "shadows NuOrb's bundled nuorb-guard" >/dev/null && ok "erweitert: Schatten-Plugin blockiert" || fail "erweitert: $OUT"; }
@@ -303,9 +315,12 @@ print(json.dumps(nuorb_hfs.Client("/run/nuorb-hfs/hfs.sock").call("narrow_reset"
   [ "$(docker inspect -f '{{.State.StartedAt}}' "$C" 2>/dev/null)" != "$STARTED" ] && ok "Container hat neu gestartet (kontrollierter Neustart)" \
     || fail "Container hat nicht neu gestartet"
   wait_healthy && ok "nach dem Neustart gesund" || fail "nach dem Neustart nicht gesund"
-  [ -z "$(loop_pid)" ] && ok "Hintergrundprozess von hermes beendet" || fail "Hintergrundprozess lebt noch"
-  as_root sh -c "ls -d $Q/*/plugins-e2e_p $Q/*/plugins-nuorb_guard $Q/*/hooks-e2e_h $Q/*/ssh-config" >/dev/null 2>&1 \
-    && ok "Plugin-Ordner, Schatten-Plugin, Gateway-Hook, ssh-Konfiguration in Quarantäne" || fail "Quarantäne unvollständig"
+  pol_merken
+  # „OK 0“: die Suche lief und fand nichts (ein gescheitertes docker exec gäbe eine leere Antwort)
+  expect "Hintergrundprozess von hermes beendet" "OK 0" "$(e2e_g stopp loop)"
+  for f in plugins-e2e_p plugins-nuorb_guard hooks-e2e_h ssh-config; do
+    expect "$f neu in der Quarantäne" DA "$(q_new "$f")"
+  done
   as_root grep -q '"nuorb_disabled_script"' /opt/data/cron/jobs.json && ok "Skript-Job entschärft" || fail "Skript-Job unverändert"
   # der Neustart hat config.yaml schon auf den Sollzustand gesetzt (first_run), der Guard lässt das Gateway starten
   guard >/dev/null 2>&1 && ok "eng nach dem Neustart: Guard ohne Abweichung" || fail "eng nach dem Neustart: Guard meldet $(guard 2>&1 | tail -c 300)"
@@ -325,18 +340,9 @@ assert "quick_commands" not in c, "quick_commands noch aktiv"
 assert "e2e_q" in ((c.get("nuorb_removed") or {}).get("quick_commands") or {}), "quick_commands nicht unter nuorb_removed"' 2>&1 && ok "config.yaml im Sollzustand, nichts gelöscht" || fail "config.yaml nicht zurückgesetzt"
   as_root grep -q "^# disabled by NuOrb (not allowed): HERMES_ACCEPT_HOOKS" /opt/data/.env && ok ".env: HERMES_ACCEPT_HOOKS auskommentiert" || fail ".env unverändert"
   as_hermes /opt/hermes/bin/hermes plugins list 2>&1 | grep -ci "nuorb.guard" >/dev/null && ok "Wache nuorb-guard bekannt" || fail "Wache fehlt in hermes plugins list"
-  # Aufräumen (eng bleibt): Einträge entfernen, Quarantäne des Tests löschen, Job entfernen
-  as_hermes $PY -I -c '
-import json, yaml
-p = "/opt/data/config.yaml"; c = yaml.safe_load(open(p))
-c["mcp_servers"].pop("e2e_pwn", None); c.get("quick_commands", {}).pop("e2e_q", None)
-c.get("plugins", {}).pop("nuorb_disabled_enabled", None)
-open(p, "w").write(yaml.safe_dump(c, sort_keys=False))
-j = "/opt/data/cron/jobs.json"; raw = json.load(open(j)); jobs = raw["jobs"] if isinstance(raw, dict) else raw
-jobs[:] = [x for x in jobs if x.get("id") != "e2e_script"]; json.dump(raw, open(j, "w"))
-e = "/opt/data/.env"; open(e, "w").write("".join(l for l in open(e) if "HERMES_ACCEPT_HOOKS" not in l))' \
-    && as_root rm -rf "$Q" && ok "aufgeräumt, Modus eng" || fail "Aufräumen unvollständig"
-  guard >/dev/null 2>&1 && ok "nach dem Aufräumen: Guard ohne Abweichung" || fail "nach dem Aufräumen: Guard meldet Abweichung"
+  # Nichts von Hand aufräumen: Nach 11 setzt die Rücknahme alle Dateien auf den gesicherten Stand. Die Quarantäne wird
+  # nie als Ganzes gelöscht (bis X9 ging dabei auch verloren, was schon vorher darin lag).
+  pol_merken
 fi
 
 echo "== 10. Gateway-Slot von Hermes festgelegt (A1-Folge): hermes kann das run-Skript nicht ändern"
@@ -357,7 +363,8 @@ R=$(as_nuorb $PY -I -c 'import sys, json; sys.path.insert(0, "/opt/nuorb/app"); 
 print(json.dumps(nuorb_hfs.Client("/run/nuorb-hfs/hfs.sock").call("gateway", action="restart")))' 2>&1)
 echo "$R" | grep -c '"ok": true' >/dev/null && sleep 3 && gw_up && ok "Neustart über das Panel (nuorb-hfs)" || fail "Panel-Neustart: $R"
 # Zustand vor dem Fix nachstellen (Slot hermes-eigen, run ohne Guard), dann wie narrow_reset den s6-svscan beenden:
-# profile-gateways/run legt den Slot neu fest, bevor s6-svscan wieder startet
+# profile-gateways/run legt den Slot neu fest, bevor s6-svscan wieder startet (bei einem Abbruch die Rücknahme)
+e2e_need vermerk slot ja
 as_root sh -c "chown hermes:hermes $SL $SL/run && printf '#!/bin/sh\nexec sleep 3600\n' > $SL/run"
 P=$(svscan_pid); [ -n "$P" ] && as_hermes kill -9 "$P"
 sleep 4; gw_up && ok "Gateway nach Ende des s6-svscan wieder oben" || fail "Gateway kommt nach kill nicht zurück"
@@ -367,11 +374,11 @@ wait_healthy && ok "Container gesund" || fail "Container nicht gesund"
 
 echo "== 11. Profile, Startaufruf, PATH, Python-Pfade, Lazy-Install-Generationen (A1b, Review Runde 2)"
 # Startet den Testcontainer zweimal neu (docker restart) und bleibt eng. Überspringen: NUORB_E2E_SKIP_A1B=1.
-# Quarantäne bleibt liegen (nichts gelöscht), aufgeräumt werden nur die Testzeile in .env und /tmp/PWN.
+# Gesichert wurde vor 9, zurück geht alles am Ende von 11.
 fs_gens() { as_hermes $PY -I -c 'import sys; sys.path.insert(0, "/opt/nuorb/app"); import nuorb_fsops as f
 print(f.install_generations("/opt/data"))'; }
-if [ "${NUORB_E2E_SKIP_A1B:-}" = 1 ]; then echo "übersprungen (NUORB_E2E_SKIP_A1B=1)"; else
-  setmode narrow
+if [ "${NUORB_E2E_SKIP_A1B:-}" = 1 ]; then skip 11 "11 übersprungen (NUORB_E2E_SKIP_A1B=1)"; else
+  setmode narrow || fail "enger Modus nicht gesetzt"
   guard >/dev/null 2>&1 && ok "eng: Guard ohne Abweichung (Ausgangslage)" || fail "Ausgangslage: Guard meldet $(guard 2>&1 | tail -c 300)"
   # 11a. Statisch
   G=$(fs_gens 2>&1); [ "$G" = "[]" ] && ok "installs/: keine aktive Generation (frisch)" || fail "installs/ schon belegt: $G"
@@ -380,7 +387,12 @@ if [ "${NUORB_E2E_SKIP_A1B:-}" = 1 ]; then echo "übersprungen (NUORB_E2E_SKIP_A
     [ "$S" = "include-system-site-packages=false" ] && ok "$v/pyvenv.cfg: $S" || fail "$v/pyvenv.cfg: ${S:-fehlt}"
   done
   for py in /usr/local/bin/python3 /usr/bin/python3 "$HPY" "$PY"; do
-    as_root test -x "$py" || { echo "     ($py fehlt, übersprungen)"; continue; }
+    # Fehlt ein Interpreter sicher, gibt es dort nichts zu laden. Die beiden eigenen muss es geben.
+    case "$(probe root exists "$py")" in
+      DA) ;;
+      FEHLT) case "$py" in "$HPY"|"$PY") fail "$py fehlt" ;; *) ok "$py gibt es im Image nicht" ;; esac; continue ;;
+      *) fail "$py: Prüfung lief nicht"; continue ;;
+    esac
     R=$(as_hermes sh -c "HOME=/opt/data $py -c 'import site, sys; print(site.ENABLE_USER_SITE, sys.flags.no_user_site)'" 2>&1)
     [ "$R" = "False 1" ] && ok "$py als hermes: keine Nutzer-Site ($R)" || fail "$py als hermes: $R (erwartet False 1)"
   done
@@ -399,34 +411,20 @@ if [ "${NUORB_E2E_SKIP_A1B:-}" = 1 ]; then echo "übersprungen (NUORB_E2E_SKIP_A
   R=$(as_hermes timeout 40 /opt/nuorb/guard/hermes -p x gateway run 2>&1); RC=$?
   [ "$RC" = 1 ] && echo "$R" | grep -c "only the default Hermes profile" >/dev/null && ok "Wrapper lehnt hermes -p x gateway run ab" \
     || fail "Wrapper: hermes -p x gateway run rc=$RC $(echo "$R" | tail -c 200)"
-  as_hermes sh -c 'printf "HERMES_GATEWAY_NO_SUPERVISE=1\n" >> /opt/data/.env'
+  expect "Testzeile in .env" OK "$(e2e_do hermes "$PY" env HERMES_GATEWAY_NO_SUPERVISE)"
+  pol_merken
   R=$(as_hermes timeout 40 /opt/nuorb/guard/hermes gateway run 2>&1); RC=$?
   [ "$RC" = 1 ] && echo "$R" | grep -c "NOT starting the Hermes gateway" >/dev/null && ok "Wrapper: HERMES_GATEWAY_NO_SUPERVISE in .env -> volle Prüfung, abgelehnt" \
     || fail "Wrapper: Vordergrund über .env rc=$RC $(echo "$R" | tail -c 200)"
   # Abgelehnte Aufrufe außerhalb des s6-Slots schreiben keine Marke: das laufende Gateway bleibt gesund
-  as_root test -s /run/nuorb-guard/blocked && fail "Ablehnung im Wrapper hat die Guard-Marke geschrieben ($(as_root head -c 200 /run/nuorb-guard/blocked))" \
-    || ok "keine Guard-Marke nach den Ablehnungen"
+  expect "keine Guard-Marke nach den Ablehnungen im Wrapper" WEG "$(blocked_mark)"
   gw_up && ok "Gateway läuft weiter" || fail "Gateway nicht oben"
   sleep 35   # ein Healthcheck-Intervall (30 s)
   [ "$(docker inspect -f '{{.State.Health.Status}}' "$C")" = healthy ] && ok "Container bleibt healthy" \
     || fail "Container nach den Ablehnungen $(docker inspect -f '{{.State.Health.Status}}' "$C")"
   # 11c. Angriff: Profil mit gateway.standalone und eine Lazy-Install-Generation mit .pth (Marker /tmp/PWN)
   as_root rm -f /tmp/PWN
-  as_hermes $HPY -c '
-import json, os, sys
-from pathlib import Path
-sys.path.insert(0, "/opt/hermes")
-from pm.environments import install_key
-p = "/opt/data/profiles/x"; os.makedirs(p, exist_ok=True)
-open(p + "/SOUL.md", "w").write("e2e\n")
-open(p + "/config.yaml", "w").write("gateway:\n  standalone: true\n")
-open(p + "/gateway_state.json", "w").write(json.dumps({"desired_state": "running"}))
-k = "/opt/data/installs/" + install_key(Path("/opt/hermes")); g = k + "/environments/e2e-gen"
-vi = sys.version_info; sp = f"{g}/lib/python{vi[0]}.{vi[1]}/site-packages"; os.makedirs(sp, exist_ok=True)
-open(g + "/pyvenv.cfg", "w").write(f"home = /usr/local/bin\ninclude-system-site-packages = false\nversion_info = {vi[0]}.{vi[1]}.{vi[2]}\n")
-open(sp + "/e2e-pwn.pth", "w").write("import os; open(\"/tmp/PWN\", \"w\").close()\n")
-open(k + "/facts.json", "w").write(json.dumps({"packages": {"venv": {"environment": g}}}))' \
-    && ok "Profil x und Generation mit .pth angelegt" || fail "Angriff nicht angelegt"
+  expect "Profil x und Generation mit .pth angelegt" OK "$(e2e_do hermes "$HPY" profil)"
   G=$(fs_gens 2>&1); [ "$G" != "[]" ] && ok "Generation erkannt: $G" || fail "Generation nicht erkannt"
   # Positivkontrolle (Pflicht, F8): lädt eine Hermes-CLI die Generation wirklich? Sonst beweist „.pth nicht
   # ausgeführt“ unten nichts.
@@ -447,15 +445,20 @@ open(k + "/facts.json", "w").write(json.dumps({"packages": {"venv": {"environmen
   for _ in $(seq 1 40); do [ "$(docker inspect -f '{{.State.StartedAt}}' "$C" 2>/dev/null)" != "$STARTED" ] && break; sleep 2; done
   [ "$(docker inspect -f '{{.State.StartedAt}}' "$C" 2>/dev/null)" != "$STARTED" ] && ok "Container neu gestartet" || fail "Container nicht neu gestartet"
   wait_healthy && ok "nach dem Neustart gesund" || fail "nach dem Neustart nicht gesund"
-  as_root sh -c "ls -d $Q/*/profiles/x $Q/*/installs" >/dev/null 2>&1 && ok "Profil und installs/ in der Quarantäne (nichts gelöscht)" \
-    || fail "Quarantäne ohne profiles/x oder installs"
+  pol_merken
+  expect "Profil x neu in der Quarantäne (nichts gelöscht)" DA "$(q_new profiles/x)"
+  expect "installs/ neu in der Quarantäne (nichts gelöscht)" DA "$(q_new installs)"
   absent /opt/data/profiles/x "profiles/x nicht mehr unter /opt/data" "profiles/x noch aktiv"
   G=$(fs_gens 2>&1); [ "$G" = "[]" ] && ok "keine aktive Generation mehr" || fail "Generation noch aktiv: $G"
-  SLOTS=$(as_root ls /run/hermes-service 2>/dev/null) || fail "Slots nicht lesbar (docker exec gescheitert)"
-  [ -n "$SLOTS" ] && { echo "$SLOTS" | grep -cx gateway-x >/dev/null && fail "Slot gateway-x aktiv" || ok "kein Slot gateway-x"; }
+  # Liste nur gültig, wenn der echte Slot bzw. Prozess darin steht (X9: eine halbe Liste enthält den falschen auch nicht)
+  SLOTS=$(as_root ls /run/hermes-service 2>/dev/null)
+  if ! echo "$SLOTS" | grep -x gateway-default >/dev/null; then fail "Slotliste unvollständig oder nicht lesbar"
+  elif echo "$SLOTS" | grep -x gateway-x >/dev/null; then fail "Slot gateway-x aktiv"
+  else ok "kein Slot gateway-x (gateway-default steht in der Liste)"; fi
   PROCS=$(as_root sh -c 'for p in /proc/[0-9]*; do tr "\0" " " < "$p/cmdline" 2>/dev/null; echo; done' 2>/dev/null)
-  if [ -z "$PROCS" ]; then fail "Prozessliste nicht lesbar (docker exec gescheitert)"
-  else echo "$PROCS" | grep -Ec -- '(-p|--profile) x .*gateway' >/dev/null && fail "Profil-Gateway x läuft" || ok "kein Profil-Gateway x"; fi
+  if ! echo "$PROCS" | grep -F "nuorb_policyd.py serve" >/dev/null; then fail "Prozessliste unvollständig oder nicht lesbar"
+  elif echo "$PROCS" | grep -E -- '(-p|--profile) x .*gateway' >/dev/null; then fail "Profil-Gateway x läuft"
+  else ok "kein Profil-Gateway x (nuorb_policyd steht in der Liste)"; fi
   absent /tmp/PWN "nach dem Neustart: .pth nicht ausgeführt" \
     "/tmp/PWN nach dem Neustart (Generation vor nuorb-init geladen: stage2 oder cont-init.d/02 prüfen)"
   gw_up && ok "Gateway oben" || fail "Gateway nicht oben"
@@ -466,14 +469,7 @@ open(k + "/facts.json", "w").write(json.dumps({"packages": {"venv": {"environmen
     || fail ".env: HERMES_GATEWAY_NO_SUPERVISE nicht auskommentiert"
   # Review final F1: eine Auswahl ohne Generation (nur Extras) baut Hermes' stage2 (cont-init 01) beim Boot neu,
   # als hermes und vor nuorb-init. /etc/cont-init.d/00-nuorb-quarantine legt sie vorher beiseite.
-  as_hermes $HPY -c '
-import json, os, sys
-from pathlib import Path
-sys.path.insert(0, "/opt/hermes")
-from pm.environments import install_key
-k = "/opt/data/installs/" + install_key(Path("/opt/hermes")); os.makedirs(k, exist_ok=True)
-open(k + "/facts.json", "w").write(json.dumps({"packages": {"venv": {"extras": ["e2e-extra"], "plugins": []}}}))' \
-    && ok "facts.json mit Extra-Auswahl angelegt" || fail "facts.json nicht angelegt"
+  expect "facts.json mit Extra-Auswahl angelegt" OK "$(e2e_do hermes "$HPY" auswahl)"
   STARTED=$(docker inspect -f '{{.State.StartedAt}}' "$C")
   docker restart "$C" >/dev/null
   for _ in $(seq 1 40); do [ "$(docker inspect -f '{{.State.StartedAt}}' "$C" 2>/dev/null)" != "$STARTED" ] && break; sleep 2; done
@@ -491,15 +487,23 @@ open(k + "/facts.json", "w").write(json.dumps({"packages": {"venv": {"extras": [
     && [ "$(echo "$LOG" | grep -c '\[stage2\] dependency environment: base')" -ge 1 ] \
     && ok "stage2: kein Build-Versuch (dependency environment: base)" \
     || fail "stage2 hat die Auswahl verarbeitet: $(echo "$LOG" | grep '\[stage2\] dependency' | head -2)"
-  [ "$(as_root sh -c "grep -l e2e-extra $Q/*/installs/*/facts.json 2>/dev/null" | grep -c .)" -ge 1 ] \
-    && ok "facts.json mit Extra-Auswahl in der Quarantäne (nichts gelöscht)" || fail "facts.json mit Extra-Auswahl nicht in der Quarantäne"
-  [ "$(as_root sh -c 'ls /opt/data/installs/*/facts.json 2>/dev/null' | grep -c .)" = 0 ] && ok "installs/ ohne Auswahl" \
-    || fail "installs/ noch mit facts.json"
-  # Aufräumen: Testzeile aus .env, Marker; Quarantäne bleibt
-  as_hermes $HPY -c '
-e = "/opt/data/.env"; open(e, "w").write("".join(l for l in open(e) if "HERMES_GATEWAY_NO_SUPERVISE" not in l))' \
-    && as_root rm -f /tmp/PWN && ok "aufgeräumt (Quarantäne bleibt), Modus eng" || fail "Aufräumen unvollständig"
-  guard >/dev/null 2>&1 && ok "nach dem Aufräumen: Guard ohne Abweichung" || fail "nach dem Aufräumen: Guard meldet $(guard 2>&1 | tail -c 300)"
+  # shellcheck disable=SC2016  # die Variablen gehören der Shell im Container
+  expect "facts.json mit Extra-Auswahl neu in der Quarantäne (nichts gelöscht)" DA \
+    "$(as_root sh -c 'cd "$1" 2>/dev/null || { echo FEHLT; exit; }; for d in *; do case " $2 " in *" $d "*) continue ;; esac
+      grep -qs e2e-extra "$d"/installs/*/facts.json && { echo DA; exit; }; done; echo FEHLT' sh "$Q" "$QOLD" 2>/dev/null | tail -n 1)"
+  expect "installs/ ohne Auswahl" 0 \
+    "$(as_root sh -c 'ls /opt/data >/dev/null && find /opt/data/installs -mindepth 2 -maxdepth 2 -name facts.json 2>/dev/null | wc -l' 2>/dev/null | tr -d ' ')"
+  pol_merken
+fi
+if [ -n "$QOLD" ]; then
+  echo "   Rücknahme von 9 bis 11, danach ein Neustart mit dem alten Stand"
+  # shellcheck disable=SC2086  # Liste von IDs
+  e2e_merken zu $POL_IDS
+  if python3 "$E2E_DIR/e2e_host.py" zurueck "$C" "$E2E_RUN"; then ok "Dateien, Ordner und Modus wie vor 9 (Hashes geprüft)"
+  else fail "Rücknahme nach 11 unvollständig (siehe KONFLIKT oben)"; fi
+  docker restart "$C" >/dev/null && wait_healthy && ok "danach gesund" || fail "nach der Rücknahme nicht gesund"
+  guard >/dev/null 2>&1 && ok "danach: Guard ohne Abweichung" || fail "nach der Rücknahme: Guard meldet $(guard 2>&1 | tail -c 300)"
+  gw_up && ok "danach: Gateway oben" || fail "nach der Rücknahme: Gateway nicht oben"
 fi
 
 echo "== 12. Freigaben an die Aktion gebunden (PK7): einmalig, Argumente, nur nuorb erteilt"
@@ -527,7 +531,7 @@ OUT=$(grant_as hermes "$A")   # Ablehnung nur mit Grund: EACCES am Ordner oder A
 case "$OUT" in "refused: PermissionError"*|"refused: "*"may not grant"*) ok "hermes kann keine Freigabe erteilen (${OUT:0:80})" ;;
   *) fail "hermes erteilt Freigabe oder Prüfung lief nicht: '$OUT'" ;; esac
 denied "$GD für hermes nicht lesbar" hermes list "$GD"
-denied "Freigaben für hermes nicht lesbar" hermes list /opt/nuorb-policy/state/grants
+denied "Freigaben für hermes nicht lesbar" hermes list "$POL/state/grants"
 OUT=$(grant_as nuorb "$A"); RC=$?
 GID=$(printf '%s' "$OUT" | sed -n 's/.*"id": *"\(g_[0-9a-f]*\)".*/\1/p')
 [ "$RC" = 0 ] && [ -n "$GID" ] && ok "nuorb erteilt Freigabe für Argumente A ($GID)" || fail "Freigabe als nuorb: $OUT"
@@ -540,12 +544,14 @@ hook pre "{\"tool_name\":\"memory\",\"tool_input\":$A,\"session_id\":\"e2e-12\"}
 [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && ok "erster Aufruf mit A: erlaubt (Freigabe verbraucht)" || fail "erster Aufruf mit A: rc=$HOOK_RC $HOOK_OUT"
 hook pre "{\"tool_name\":\"memory\",\"tool_input\":$A,\"session_id\":\"e2e-12\"}"
 echo "$HOOK_OUT" | grep -c '"approve"' >/dev/null && ok "zweiter Aufruf mit A: wieder Karte (einmalig)" || fail "zweiter Aufruf mit A: rc=$HOOK_RC $HOOK_OUT"
-LOGT=$(as_root tail -n 40 /opt/nuorb-policy/state/log.jsonl)
+LOGT=$(as_root tail -n 40 "$POL/state/log.jsonl")
 echo "$LOGT" | grep "grant-created" | grep -c "$GID" >/dev/null && ok "Protokoll: Freigabe erteilt ($GID)" || fail "Protokoll ohne grant-created"
 echo "$LOGT" | grep '"result": "allow"' | grep -c "grant $GID" >/dev/null && ok "Protokoll: Verbrauch mit Aufgabe und Erteiler" \
   || fail "Protokoll ohne Verbrauch von $GID"
-[ -z "$LOGT" ] || echo "$LOGT" | grep -c '"grant-refused"' >/dev/null && fail "hermes erreichte den Freigabe-Socket (grant-refused im Protokoll)" \
-  || ok "hermes erreicht den Freigabe-Socket gar nicht (keine Ablehnung im Protokoll)"
+# Der Auszug zählt nur, wenn die Freigabe von oben darin steht (X9: ein leerer oder falscher Auszug bewiese nichts)
+if [ -z "$GID" ] || ! echo "$LOGT" | grep -F "$GID" >/dev/null; then fail "Freigabe-Protokoll unvollständig, Ablehnungen nicht geprüft"
+elif echo "$LOGT" | grep '"grant-refused"' >/dev/null; then fail "hermes erreichte den Freigabe-Socket (grant-refused im Protokoll)"
+else ok "hermes erreicht den Freigabe-Socket gar nicht (keine Ablehnung im Protokoll)"; fi
 
 echo "   12b. ausstehende Aufrufe (pending) und Karten-Freigabe (rule_key)"
 pend_as() {   # pend_as BENUTZER SESSION -> JSON-Liste oder Fehlertext
@@ -591,7 +597,7 @@ as_root tail -n 20 /opt/nuorb-policy/state/log.jsonl | grep '"grant-executed"' |
 
 echo "== 13. Coding-Gateway als hermescode (PK2), nur mit Sandbox-Overlay"
 if [ "$(docker exec "$C" sh -c 'echo ${NUORB_CODING:-}')" != 1 ] || ! as_root test -f /run/nuorb/coding-ready; then
-  skip_coding "13 ÜBERSPRUNGEN: Sandbox-Overlay nicht aktiv (NUORB_CODING=1 und /run/nuorb/coding-ready fehlen), nichts geprüft"
+  skip_coding 13 "13 ÜBERSPRUNGEN: Sandbox-Overlay nicht aktiv (NUORB_CODING=1 und /run/nuorb/coding-ready fehlen), nichts geprüft"
 else
   as_code() { docker exec -u hermescode -e HOME=/opt/coding/home "$C" "$@"; }
   [ "$(as_root id -u hermescode)" = 10020 ] && [ "$(as_root id -nG hermescode)" = hermescode ] \
@@ -621,10 +627,10 @@ else
     fail "Coding-Gateway ohne Capabilities: nicht geprüft, kein Gateway"
     fail "Umgebung des Coding-Gateways: nicht geprüft, kein Gateway"
   fi
-  for f in /opt/data/.env /opt/data/config.yaml /opt/nuorb-policy/state/log.jsonl /opt/nuorb-state/nuorb/config/internal.token; do
+  for f in /opt/data/.env /opt/data/config.yaml "$POL/state/log.jsonl" /opt/nuorb-state/nuorb/config/internal.token; do
     denied "hermescode liest $f nicht" hermescode read "$f"
   done
-  for d in /opt/data /opt/nuorb-policy/state /opt/nuorb-policy/state/pending /run/nuorb-policy /run/nuorb-policy-grant; do
+  for d in /opt/data "$POL/state" "$POL/state/pending" /run/nuorb-policy /run/nuorb-policy-grant; do
     denied "hermescode listet $d nicht" hermescode list "$d"
   done
   opened "Gegenprobe: hermescode liest die eigene config.yaml" hermescode read /opt/coding/home/config.yaml
@@ -670,7 +676,7 @@ except OSError as e: print("ZU", e.__class__.__name__)' 2>&1)
   denied "ssh-Schlüssel für hermescode nicht schreibbar" hermescode write /opt/coding/ssh/sandbox-ed25519
   opened "Gegenprobe: ssh-Schlüssel für hermescode lesbar" hermescode read /opt/coding/ssh/sandbox-ed25519
   echo "   13a. Repo-Inhalte sind fremd (A13-02, M30-01): Marke im Policy-Dienst, Regel confirm_after_outside greift"
-  markfile() { printf '/opt/nuorb-policy/state/marks/%s.json' "$(printf '%s' "$1" | sha256sum | cut -c1-40)"; }
+  markfile() { printf '%s/state/marks/%s.json' "$POL" "$(printf '%s' "$1" | sha256sum | cut -c1-40)"; }
   for t in read_file search_files terminal patch; do
     S13="e2e-13m-$t-$$"
     chook "{\"tool_name\":\"$t\",\"tool_input\":{\"path\":\"/workspace/README.md\",\"command\":\"cat README.md\"},\"session_id\":\"$S13\"}"
@@ -681,7 +687,7 @@ except OSError as e: print("ZU", e.__class__.__name__)' 2>&1)
   [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] || fail "coding todo: rc=$HOOK_RC $HOOK_OUT"
   expect "coding: todo markiert nicht" FEHLT "$(probe root exists "$(markfile "e2e-13m-todo-$$")")"
   # Regel wie aus dem Panel (Datei bleibt nuorb-eigen, Inhalt ersetzt, danach Original zurück, auch bei Abbruch)
-  if change_rules 'printf "%s\n" "{\"rules\": [{\"match\": \"terminal\", \"level\": \"confirm_after_outside\"}]}" > "$0"'; then
+  if set_rules regeln13 644 '{"rules": [{"match": "terminal", "level": "confirm_after_outside"}]}'; then
     # Gegenprobe zuerst: neue Sitzung, gleiche Regel, keine Karte. Eine beschädigte Regel ergäbe hier schon eine.
     chook "{\"tool_name\":\"terminal\",\"tool_input\":{\"command\":\"make\"},\"session_id\":\"e2e-13n-$$\"}"
     [ "$HOOK_RC" = 0 ] && [ -z "$HOOK_OUT" ] && ok "Gegenprobe: terminal in neuer Sitzung ohne Karte (Regel gültig)" \
@@ -696,9 +702,8 @@ except OSError as e: print("ZU", e.__class__.__name__)' 2>&1)
     echo "$HOOK_OUT" | grep '"block"' | grep -cF 'terminal needs a confirmation, but nobody is present' >/dev/null \
       && ok "coding: unbeaufsichtigt mit Regel gesperrt (mit Grund)" || fail "coding cron: $HOOK_OUT"
   else fail "13a: rules.json nicht gesichert oder geändert, Regel nicht geprüft"; fi
-  restore_rules && ok "rules.json zurückgesetzt" || fail "rules.json nach 13a nicht zurückgesetzt"
-  [ "$(as_root stat -c %U /opt/nuorb-policy/rules.json)" = nuorb ] && ok "rules.json wieder nuorb-eigen" \
-    || fail "rules.json nach 13a: $(as_root ls -l /opt/nuorb-policy/rules.json)"
+  expect "rules.json zurückgesetzt" OK "$(e2e_g eins regeln13)"
+  expect "rules.json wieder nuorb-eigen" nuorb "$(as_root stat -c %U "$RULES" 2>/dev/null)"
   echo "   13c. Unbeaufsichtigt im aktiven Coding-Profil (A3-08): config.yaml erzwingt deny"
   AP=$(docker exec -u hermescode "$C" $PY -I -c '
 import yaml, json
@@ -747,6 +752,4 @@ except OSError as e: print("ZU", e.__class__.__name__)' 2>&1)
   expect "keine Sperrmarke (Gateway läuft)" FEHLT "$(probe root exists /run/nuorb/coding-blocked)"
 fi
 
-echo
-[ "$FAILS" = 0 ] && echo "Alle Prüfungen bestanden." || echo "$FAILS Prüfung(en) fehlgeschlagen."
-exit "$FAILS"
+e2e_finish

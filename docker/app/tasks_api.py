@@ -20,6 +20,10 @@ Routen (noch keine Panel-Seite, die kommt mit dem Coding-Bereich):
     POST /api/tasks/{id}/cancel|pause     {key?}
     POST /api/tasks/{id}/resume           {key?, acknowledge_unknown?}
     POST /api/tasks/{id}/approval         {choice: once|deny, key?}
+    POST /api/tasks/{id}/answer           {answer, request_id, execution_generation?, key?}
+    POST /api/tasks/{id}/continue         {prompt, title?, budget?, acknowledge_unknown?, key?}  dieselbe Sitzung
+    GET  /api/tasks/feed                  Ereignisstrom (?cursor=&limit=&wait=&titles=), nuorb_task_feed
+    GET  /api/tasks/{id}/report|preview   Abschlussbericht, Vorschau der offenen Freigabe
     POST /api/tasks/{id}/quarantine       {confirm: true}  nur Admin, nur gesperrte Aufgaben, nie löschen
   Oberfläche/App (nur über nuorb-ui weitergereicht, Loopback + volles internes Token, Kopf X-NuOrb-Device mit der
   Geräte-ID des gekoppelten Geräts): dieselben unter /internal/tasks…, ohne Quarantäne.
@@ -41,17 +45,27 @@ from typing import Any, Callable
 
 from fastapi import Request
 
+import nuorb_devices
+import nuorb_task_feed as nf
+import nuorb_task_preview as np
+import nuorb_task_redact as rd
+import nuorb_task_report as nr
 import nuorb_tasks as nt
 
 DEVICE_RE = re.compile(r"d_[0-9a-f]{6,32}")
-ACTIONS = ("cancel", "pause", "resume", "approval", "quarantine", "steer", "answer", "fork", "archive", "unarchive")
-EXTRA_ACTIONS = ("steer", "answer", "fork", "archive", "unarchive")
+ACTIONS = ("cancel", "pause", "resume", "approval", "quarantine", "steer", "answer", "fork", "continue", "archive",
+           "unarchive")
+EXTRA_ACTIONS = ("steer", "answer", "fork", "continue", "archive", "unarchive")
 DEFAULT_RETENTION_DAYS = 90   # nur Hinweis „Frist abgelaufen“, gelöscht wird nie automatisch
 
 
 class ApprovalUnbound(nt.TaskError):
     """PK7: „once“ lässt sich keinem ausstehenden NuOrb-Aufruf eindeutig zuordnen: keine Freigabe (409)."""
     code = "approval_unbound"
+
+
+class ArgsTooLarge(ApprovalUnbound):
+    """Der Policy-Dienst hält die vollen Argumente nicht vor: keine Vorschau, keine Freigabe."""
 
 
 class TooMany(nt.TaskError):
@@ -72,7 +86,13 @@ class NotAccepted(nt.TaskError):
     code = "not_accepted"
 
 
+class OutcomeUnknown(nt.TaskError):
+    """An Hermes gesendet, Ausgang unklar (504). Nicht mit neuem Schlüssel wiederholen, erst den Stand ansehen."""
+    code = "outcome_unknown"
+
+
 HTTP_STATUS = (
+    (OutcomeUnknown, 504),
     (ApprovalUnbound, 409), (nt.TaskNotFound, 404), (nt.TaskLocked, 423), (nt.IdempotencyConflict, 409), (nt.InvalidTransition, 409),
     (nt.ApprovalMismatch, 409),
     (nt.NeedsDecision, 409), (nt.BudgetExceeded, 409), (nt.LogFull, 507), (TooMany, 429), (NotAccepted, 409),
@@ -116,12 +136,12 @@ class TaskRunner:
                  max_parallel: int = 1, local_provider: bool = True,
                  coding_transport: nt.RunsTransport | None = None, coding_ready: Callable[[], bool] | None = None,
                  project_get: Callable[[str], dict] | None = None,
-                 coding_blocked: Callable[[], str | None] | None = None):
+                 coding_blocked: Callable[[], str | None] | None = None, loop_limits: dict | None = None):
         self.store = store
         self.coding_ready = coding_ready or (lambda: coding_transport is not None)
         self.coding_blocked = coding_blocked or coding_block_reason
         self.project_get = project_get
-        self.adapter = nt.HermesRunsAdapter(store, transport, local_provider=local_provider,
+        self.adapter = nt.HermesRunsAdapter(store, transport, local_provider=local_provider, loop_limits=loop_limits,
                                             transports={"coding": coding_transport} if coding_transport else None)
         self.interval, self.max_parallel = interval, max(1, int(max_parallel))
         self.owner = False
@@ -245,6 +265,11 @@ class TaskRunner:
                 busy += 1
                 try:
                     res = self.adapter.start(t["id"], route=route, workdir=workdir)
+                except nt.SessionNotUsable as exc:
+                    busy -= 1
+                    with contextlib.suppress(nt.TaskError, OSError):
+                        self.store.set_blocked(t["id"], str(exc))
+                    continue
                 except (nt.TaskError, OSError) as exc:
                     log(f"{t['id']}: Start abgelehnt: {type(exc).__name__}: {exc}")
                     continue
@@ -252,7 +277,15 @@ class TaskRunner:
                     self._pump(t["id"])
 
     def plan(self, task: dict) -> tuple[str, str | None, str | None]:
-        """(Weg, Arbeitsordner, Sperrgrund). Sperrgrund gesetzt: nicht starten, Aufgabe bleibt queued."""
+        """(Weg, Arbeitsordner, Sperrgrund). Sperrgrund gesetzt: nicht starten, Aufgabe bleibt queued. Eine Folgeaufgabe
+        läuft nur über den Weg ihrer Quelle: nur dort gibt es die Hermes-Sitzung, sonst begänne sie still von vorn."""
+        route, workdir, blocked = self._plan(task)
+        before = (task.get("continued_from") or {}).get("route")
+        if not blocked and before and before != route:
+            return route, None, "Die Sitzung gehört zu einem anderen Gateway, Weiterführen nicht möglich"
+        return route, workdir, blocked
+
+    def _plan(self, task: dict) -> tuple[str, str | None, str | None]:
         pid = task.get("project")
         if not pid:
             return "voice", None, None
@@ -343,7 +376,7 @@ class PolicyGrants:
         return nuorb_policy.revoke_grant(grant_id)
 
 
-CARD_PREFIX = "plugin_rule:"   # Hermes: pattern_key = plugin_rule:<rule_key> (H:tools/approval.py request_tool_approval)
+CARD_PREFIX = "plugin_rule:"  # Hermes: pattern_key = plugin_rule:<rule_key> (H:tools/approval.py request_tool_approval)
 
 
 class TasksService:
@@ -353,8 +386,11 @@ class TasksService:
                  project_known: Callable[[str], bool] | None = None, policy: Any = None,
                  device_info: Callable[[str], dict | None] | None = None,
                  project_list: Callable[[], builtins.list] | None = None, limits: dict | None = None,
-                 clock: Callable[[], float] | None = None, retention_days: int = DEFAULT_RETENTION_DAYS):
+                 clock: Callable[[], float] | None = None, retention_days: int = DEFAULT_RETENTION_DAYS,
+                 notify_titles: bool = True, filters: Callable[[], rd.Filter] | None = None):
         self.store, self.runner = store, runner
+        self.filters = filters or rd.Factory()     # im Panel mit den geheimen Werten aus Hermes' .env (service)
+        self._feed = nf.TaskFeed(store, titles=notify_titles, filters=self.filters)
         # Geräte (Review P2): device_info(id) = Eintrag aus devices.json oder None. Recht „coding“ (Standard aus)
         # erlaubt Freigaben und Projekt-Aufgaben; ohne device_info gilt device_known ohne Rechte.
         self.device_info = device_info or (lambda did: {} if (device_known or (lambda d: False))(did) else None)
@@ -366,6 +402,14 @@ class TasksService:
         self.audit = audit or (lambda who, what: None)
         # Ohne Prüfer (Tests): nur die Form der Projekt-ID; im Panel die Projektliste (nuorb_projects, nicht archiviert)
         self.project_known = project_known or (lambda pid: True)
+
+    def _public(self, task: dict, flt: rd.Filter | None = None, source: str = "admin") -> dict:
+        """Aufgabe für jede Antwort an Panel und Geräte: gefiltert (nuorb_task_redact), von der Schleifenerkennung nur
+        die Markierung mit Grund, nicht die Hash-Liste. Ein Gerät sieht nur Verweise auf eigene Aufgaben."""
+        task = self.store.own_links(task, source)
+        out = (flt or self.filters()).task({**task, "loop": nt.loop_info(task)}, output_limit=nt.MAX_OUTPUT_TAIL,
+                                           running=task["state"] in nt.ACTIVE)
+        return {**out, "budget_not_enforced": list(nt.NOT_ENFORCED)}
 
     def source_for_device(self, did: Any) -> str:
         if not isinstance(did, str) or not DEVICE_RE.fullmatch(did) or self.device_info(did) is None:
@@ -427,6 +471,8 @@ class TasksService:
         tasks = self.store.list()
         if source != "admin":   # Gerät: nur eigene, keine gesperrten (Besitzer nicht prüfbar)
             tasks = [t for t in tasks if not t.get("locked") and t.get("created_by") == source]
+            own = {t["id"] for t in tasks}
+            tasks = [t if t.get("forked_from") in own else {**t, "forked_from": None} for t in tasks]
         if project is not None:
             tasks = [t for t in tasks if t.get("locked") or t.get("project") == project]
         # Archiv: Standard ausgeblendet (archived=0), nur archivierte (1) oder alle (all). Nach der Aufbewahrungsfrist
@@ -440,14 +486,61 @@ class TasksService:
         for t in tasks:
             if t.get("archived"):
                 t["retention_due"] = bool(t.get("archived_at") and t["archived_at"] < due)
-        return {"tasks": tasks, "states": list(nt.STATES), "labels": nt.LABELS_DE,
-                "default_budget": dict(self.store.default_budget), "runner": {"here": bool(r and r.owner)},
+        return {"tasks": self.filters().walk(tasks), "states": list(nt.STATES), "labels": nt.LABELS_DE,
+                "default_budget": dict(self.store.default_budget), "budget_not_enforced": list(nt.NOT_ENFORCED), "runner": {"here": bool(r and r.owner)},
                 "retention_days": self.retention_days}
 
     def detail(self, tid: str, limit: int = 200, source: str = "admin") -> dict:
-        task = self._own(source, tid)
+        """Details mit Ereignissen für GET /api/tasks/{id} und /internal/tasks/{id}: immer gefiltert."""
+        raw = self._own(source, tid)
+        flt = self.filters()
+        task = self._public(raw, flt, source)
         task["label"] = nt.LABELS_DE[task["state"]]
-        return {"task": task, "events": self.store.events(tid, limit)}
+        events = flt.events(self._own_events(raw, self.store.events(tid, limit), source), raw.get("actions") or {})
+        return {"task": task, "events": events, "filtered": rd.filtered([task, events])}
+
+    def _own_events(self, task: dict, events: builtins.list[dict], source: str) -> builtins.list[dict]:
+        """Für ein Gerät ohne Ereignisse, die auf Aufgaben anderer zeigen (siehe own_links)."""
+        if source == "admin":
+            return events
+        seen = self.store.own_links(task, source)
+        own = {*seen["forks"], *(seen.get("continued_by") or []), (seen.get("forked_from") or {}).get("task"),
+               (seen.get("continued_from") or {}).get("task")}
+        hidden = len(seen["forks"]) != len(task.get("forks") or [])
+        return [e for e in events if not (e["type"] in nt.LINKS and e["data"].get("task") not in own)
+                and not (hidden and e["type"] == "note" and e["data"].get("text") == nt.FORK_NOTE)]
+
+    def detail_raw(self, tid: str, limit: int = 200) -> dict:
+        """INTERN UND UNGEFILTERT, mit allen gespeicherten Zugangsdaten. Nur für die Coding-Ansicht des Panels
+        (POST /api/code/tasks/{tid}, nuorb_code_view): Sie schwärzt selbst und zeigt ein Original erst nach einem
+        Klick, der vorher im Audit-Protokoll steht. Ohne Quelle, damit kein Aufruf eines Geräts hier landen kann. Keine
+        Route dieses Moduls benutzt das, dafür gibt es detail."""
+        return {"task": self.store.get(tid), "events": self.store.events(tid, limit)}
+
+    def feed(self, source: str, cursor: str | None, limit: int, titles: bool) -> dict:
+        """Neue Ereignisse nach dem Zeiger (nuorb_task_feed). Ein Gerät bekommt nur eigene Aufgaben; seine Kopplung wird
+        bei jedem Aufruf neu geprüft, auch während eines wartenden Abrufs."""
+        if source != "admin":
+            self.source_for_device(source.split(":", 1)[-1])
+        return self._feed.read(source, cursor, limit, titles)
+
+    def feed_revision(self) -> int:
+        return self.store.revision
+
+    def _request_budget(self, budget: Any, key: str | None, base: dict | None = None) -> dict | None:
+        """Budget aus einer Anfrage. Ein kleineres max_steps als MIN_STEPS wird abgelehnt, weil es nicht wirkt
+        (nt.NOT_ENFORCED). Ausgenommen: der unveränderte Wert der weitergeführten Aufgabe und eine Wiederholung."""
+        if budget is None:
+            return None
+        if not isinstance(budget, dict):
+            raise nt.TaskError("budget muss ein Objekt sein")
+        steps = budget.get("max_steps")
+        if isinstance(steps, (int, float)) and steps < nt.MIN_STEPS and steps != (base or {}).get("max_steps") \
+                and not self.store.key_known(key):
+            raise nt.TaskError(f"max_steps unter {nt.MIN_STEPS} geht nicht: Modellrunden lassen sich nur je Lauf "
+                               "begrenzen, nicht je Aufgabe. Bitte max_steps weglassen und max_tool_calls oder "
+                               "max_runtime_s nutzen")
+        return budget
 
     def create(self, source: str, body: dict) -> dict:
         title, prompt = body.get("title"), body.get("prompt")
@@ -455,9 +548,7 @@ class TasksService:
             raise nt.TaskError("title: 1 bis 200 Zeichen")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > nt.MAX_PROMPT:
             raise nt.TaskError(f"prompt: 1 bis {nt.MAX_PROMPT} Zeichen")
-        budget = body.get("budget")
-        if budget is not None and not isinstance(budget, dict):
-            raise nt.TaskError("budget muss ein Objekt sein")
+        budget = self._request_budget(body.get("budget"), _key(body))
         project = body.get("project")
         if project is not None:
             if not isinstance(project, str) or not nt.PROJECT_ID.fullmatch(project):
@@ -470,9 +561,9 @@ class TasksService:
         with self.store.acting_as(source):
             res = self.store.create(title.strip(), prompt, budget=budget, key=_key(body), project=project)
         if not res.replayed:
-            self.audit(source, f"Aufgabe angelegt: {res.task['id']} {title.strip()[:60]}")
+            self.audit(source, f"Aufgabe angelegt: {res.task['id']} {self.filters().text(title.strip())[:60]}")
         self._wake()
-        return {"task": res.task, "replayed": res.replayed}
+        return {"task": self._public(res.task, source=source), "replayed": res.replayed}
 
     def command(self, source: str, tid: str, action: str, body: dict) -> dict:
         if action not in ACTIONS:
@@ -515,7 +606,7 @@ class TasksService:
         if not res.replayed:
             self.audit(source, f"Aufgabe {tid}: {action}" + (f" {choice}" if action == "approval" else ""))
         self._wake()
-        return {"task": res.task, "replayed": res.replayed}
+        return {"task": self._public(res.task, source=source), "replayed": res.replayed}
 
     # ---------------- Freigaben (PK7)
     def _approval(self, ad, source: str, tid: str, choice: str, key: str | None, request_id=None,
@@ -542,8 +633,10 @@ class TasksService:
             self._revoke(binding["grant_id"])
             raise
 
-    def _bind_card(self, tid: str, source: str, pa: dict) -> dict:
-        pk = pa.get("pattern_key") or ""
+    def _card_call(self, pa: dict) -> dict:
+        """Der eine ausstehende Aufruf zur Karte (Policy-Dienst, mit vollen Argumenten), sonst ApprovalUnbound oder
+        Unavailable. Dieselbe Zuordnung für Freigabe und Vorschau: gezeigt wird genau, was freigegeben würde."""
+        pk =pa.get("pattern_key") or ""
         rk = pk[len(CARD_PREFIX):] if pk.startswith(CARD_PREFIX) else ""
         if not rk.startswith("nuorb:"):
             raise ApprovalUnbound("Diese Freigabe gehört zu keiner NuOrb-Karte (z. B. Hermes' eigene Befehlsprüfung) und "
@@ -557,9 +650,44 @@ class TasksService:
         if len(hits) != 1:
             raise ApprovalUnbound(f"Ausstehender Aufruf zur Karte nicht eindeutig ({len(hits)} Treffer). Nicht freigegeben.")
         h = hits[0]
-        if h.get("tool") != tool or h.get("args_too_large") or not isinstance(h.get("args"), dict) \
+        if h.get("args_too_large"):
+            raise ArgsTooLarge("Ausstehender Aufruf: Argumente zu groß. Nicht freigegeben.")
+        if h.get("tool") != tool or not isinstance(h.get("args"), dict) \
                 or not str(h.get("args_sha256", "")).startswith(rk.split(":")[2]):
             raise ApprovalUnbound("Ausstehender Aufruf passt nicht zur Karte (Werkzeug, Argumente). Nicht freigegeben.")
+        return h
+
+    def approval_preview(self, tid: str, source: str = "admin") -> dict:
+        """Vorschau der offenen Freigabe (M29-06, nuorb_task_preview). Nur lesend, entscheidet nichts. Alle Argumente,
+        Zugangsdaten sichtbar geschwärzt (dann unvollständig und unklar), nur für den, der auch freigeben darf; nie
+        gespeichert. Die Prüfsumme entsteht aus den echten Argumenten. Jeder Abruf steht im Protokoll des
+        Policy-Dienstes (pending-read): einmal je request_id laden, nicht im Takt abfragen."""
+        task = self._own(source, tid)
+        if not self.can_code(source):
+            raise PermissionError("Freigaben nur im Admin-Panel oder mit dem Geräterecht „coding“")
+        pa = task.get("pending_approval")
+        if task["state"] != nt.WAITING or not pa:
+            raise nt.InvalidTransition("keine offene Freigabe")
+        flt = self.filters()
+        try:
+            h = self._card_call(pa)
+            view = np.build(h["tool"], h["args"], flt)
+            if np.args_hash(h["args"]) != h.get("args_sha256"):
+                raise ApprovalUnbound("Prüfsumme der Argumente passt nicht")
+        except ArgsTooLarge:
+            view = np.unavailable("too_large")
+        except ApprovalUnbound:
+            view = np.unavailable("not_bound")
+        except Unavailable:
+            view = np.unavailable("policy_unreachable")
+        # Text der Karte, wie Hermes ihn geschwärzt liefert: Ergänzung, kein Ersatz für die Argumente
+        card = {k: np.visible(flt.card(str(pa.get(k) or ""))) for k in ("tool", "command", "description")}
+        return {"preview": {"request_id": pa.get("request_id"), "execution_generation": pa.get("execution_generation"),
+                            "card": card, **view}}
+
+    def _bind_card(self, tid: str, source: str, pa: dict) -> dict:
+        h = self._card_call(pa)
+        rk = h["rule_key"]
         by_kind, by_id = ("admin", "admin") if source == "admin" else ("device", source.split(":", 1)[1])
         try:
             g = self.policy.grant(session=h["session"], task=tid, tool=h["tool"], args=h["args"], by_kind=by_kind,
@@ -594,10 +722,12 @@ class TasksService:
                 res = self.store.archive(tid, action == "archive", key=key)
             if not res.replayed:
                 self.audit(source, f"Aufgabe {tid}: {action}")
-            return {"task": res.task, "replayed": res.replayed}
+            return {"task": self._public(res.task, source=source), "replayed": res.replayed}
         # Projekt-Aufgaben (Coding): Steer, Antwort und Abzweigen nur Admin oder Gerät mit Recht „coding“
         if task.get("project") and not self.can_code(source):
             raise PermissionError("Bei Projekt-Aufgaben nur im Admin-Panel oder mit dem Geräterecht „coding“")
+        if action == "continue":
+            return self._continue(source, task, body, key)
         runner = self.runner
         if runner is None or not runner.owner:
             raise NotOwner("nur im Prozess des Runners")
@@ -616,25 +746,59 @@ class TasksService:
             if not res.replayed:
                 self.audit(source, f"Aufgabe {tid} abgezweigt: {res.task['id']}")
             self._wake()
-            return {"task": res.task, "replayed": res.replayed, "forked_from": tid}
+            return {"task": self._public(res.task, source=source), "replayed": res.replayed, "forked_from": tid}
         with self.store.acting_as(source):
             if action == "steer":
                 text = _alias(body, "text", "input")
-                res, ok, msg = ad.steer(tid, text, key=key)
+                res, outcome, msg = ad.steer(tid, text, key=key)
             else:
-                res, ok, msg = ad.answer(tid, body.get("answer"), key=key)
-        if not ok:
+                res, outcome, msg = ad.answer(tid, body.get("answer"), request_id=body.get("request_id"),
+                                              execution_generation=body.get("execution_generation"), key=key)
+        if outcome == "rejected":      # auch bei einer Wiederholung: das gespeicherte Ergebnis
             raise NotAccepted(f"Hermes hat nicht angenommen: {msg}"[:300])
+        if outcome != "accepted":
+            raise OutcomeUnknown(f"Ob Hermes es angenommen hat, ist unklar: {msg}"[:300])
         if not res.replayed:
             self.audit(source, f"Aufgabe {tid}: {action}")
         self._wake()
-        return {"task": res.task, "replayed": res.replayed, "accepted": True}
+        return {"task": self._public(res.task, source=source), "replayed": res.replayed, "accepted": True}
+
+    def _continue(self, source: str, task: dict, body: dict, key: str | None) -> dict:
+        """Folgeaufgabe in derselben Hermes-Sitzung (nuorb_tasks.continue_task). Gleiche Regeln wie beim Anlegen."""
+        title, prompt, budget = body.get("title", task["title"]), body.get("prompt"), body.get("budget")
+        if not isinstance(title, str) or not title.strip() or len(title) > 200:
+            raise nt.TaskError("title: 1 bis 200 Zeichen")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > nt.MAX_PROMPT:
+            raise nt.TaskError(f"prompt: 1 bis {nt.MAX_PROMPT} Zeichen")
+        budget = self._request_budget(budget, key, task["budget"])
+        if budget is not None:
+            budget = nt.normalize_budget(budget, task["budget"])
+        ack = body.get("acknowledge_unknown", False)
+        if not isinstance(ack, bool):
+            raise nt.TaskError("acknowledge_unknown muss true/false sein")
+        if task.get("project") and not self.project_known(task["project"]):
+            raise nt.TaskNotFound("Projekt unbekannt oder archiviert")
+        key = key or "srv-continue-" + __import__("secrets").token_hex(10)
+        self._limit_check(source, key)
+        with self.store.acting_as(source):
+            res = self.store.continue_task(task["id"], title=title.strip(), prompt=prompt, key=key, budget=budget,
+                                           acknowledge_unknown=ack)
+        if not res.replayed:
+            self.audit(source, f"Aufgabe {task['id']} weitergeführt: {res.task['id']}")
+        self._wake()
+        return {"task": self._public(res.task, source=source), "replayed": res.replayed, "continued_from": task["id"]}
+
+    def report(self, tid: str, source: str = "admin") -> dict:
+        """Abschlussbericht (nuorb_task_report), nur aus dem Speicher."""
+        flt = self.filters()
+        rep = flt.walk(nr.build(self.store.own_links(self._own(source, tid), source), self.store.ended_at(tid), flt))
+        return {"report": {**rep, "filtered": rd.filtered(rep)}}
 
     def sessions(self, tid: str, source: str = "admin") -> dict:
         self._own(source, tid)
         if not (self.runner and self.runner.owner):
             raise NotOwner("nur im Prozess des Runners")
-        return {"sessions": self.runner.adapter.sessions(tid)}
+        return {"sessions": self.filters().walk(self.runner.adapter.sessions(tid, source))}
 
     def verify(self, tid: str) -> dict:
         """Ganze Kette (alle Segmente) prüfen, nur Admin. Ein Bruch kommt als ok: false mit Grund, nichts wird geändert."""
@@ -657,7 +821,8 @@ def _error(exc: Exception):
         return JSONResponse({"detail": str(exc), "code": exc.code}, status_code=503)
     for cls, status in HTTP_STATUS:
         if isinstance(exc, cls):
-            return JSONResponse({"detail": str(exc), "code": getattr(exc, "code", "storage")}, status_code=status)
+            return JSONResponse({"detail": rd.Filter().text(str(exc)), "code": getattr(exc, "code", "storage")},
+                                status_code=status)
     return JSONResponse({"detail": "Aufgabenspeicher nicht nutzbar.", "code": "storage"}, status_code=503)
 
 
@@ -700,6 +865,70 @@ class Unavailable(nt.TaskError):
     code = "tasks_unavailable"
 
 
+# Wartender Abruf des Ereignisstroms: wartet nur im asyncio-Ablauf, nie in einem Thread des Pools und nie mit der
+# Sperre des Speichers. 20 s liegen unter der Frist der Weiterleitung (30 s, ui_tasks) und üblicher Proxys (60 s).
+FEED_WAIT_MAX = 20
+FEED_POLL = 1.0             # höchstens eine Prüfung je Sekunde und Abruf, auch wenn gerade Text strömt
+FEED_FULL_CHECK = 5.0       # auch ohne Hinweis prüfen (anderer Prozess, gesperrte oder verschobene Aufgabe)
+FEED_RETRY = 5
+
+
+class FeedWaiters:
+    """Plätze für wartende Abrufe. Je Quelle höchstens per_source: ein neuer Abruf löst den ältesten ab (nach einem
+    Netzwechsel hängt die alte Verbindung oft noch). Insgesamt höchstens total, darüber gibt es sofort eine Antwort
+    mit retry_after_s."""
+
+    def __init__(self, per_source: int = 2, total: int = 32):
+        self.per_source, self.total = per_source, total
+        self.slots: dict[str, builtins.list[dict]] = {}
+
+    def enter(self, source: str) -> dict | None:
+        mine = self.slots.get(source, [])
+        if len(mine) >= self.per_source:
+            mine.pop(0)["gone"] = True
+        if sum(map(len, self.slots.values())) >= self.total:
+            return None
+        slot = {"gone": False}
+        self.slots.setdefault(source, mine).append(slot)
+        return slot
+
+    def leave(self, source: str, slot: dict) -> None:
+        mine = [s for s in self.slots.pop(source, []) if s is not slot]
+        if mine:
+            self.slots[source] = mine
+
+
+async def feed_wait(request, waiters: FeedWaiters, source: str, wait: float, read: Callable, revision: Callable):
+    """read() ist eine Koroutine: Ergebnis (dict) oder Fehlerantwort. Wartet, bis etwas Neues da ist, der Platz
+    abgelöst wurde, der Client weg ist oder die Zeit um ist. Fehler (etwa Gerät entkoppelt) gehen sofort raus."""
+    res = await read()
+
+    def done(r) -> bool:
+        return not isinstance(r, dict) or bool(r["events"] or r["reset"])
+    if wait <= 0 or done(res):
+        return res
+    slot = waiters.enter(source)
+    if slot is None:
+        return {**res, "retry_after_s": FEED_RETRY}
+    loop = asyncio.get_running_loop()
+    now = checked = loop.time()
+    end = now + wait
+    seen = revision()
+    try:
+        while not done(res) and not slot["gone"] and now < end:
+            await asyncio.sleep(min(FEED_POLL, end - now))
+            if await request.is_disconnected():
+                break
+            now = loop.time()
+            rev = revision()
+            if rev != seen or now - checked >= FEED_FULL_CHECK or now >= end:
+                seen, checked = rev, now
+                res = await read()
+        return res
+    finally:
+        waiters.leave(source, slot)
+
+
 def build_routes(svc_or_factory: TasksService | Callable[[], TasksService]) -> list:
     """Routen. Statt des Dienstes darf eine Fabrik kommen (Speicher erst beim ersten Aufruf, Fehler → 503)."""
     from fastapi.routing import APIRoute
@@ -732,12 +961,56 @@ def build_routes(svc_or_factory: TasksService | Callable[[], TasksService]) -> l
     async def admin_verify(tid: str, request: Request):
         return await _call(svc.verify, tid)
 
+    async def admin_report(tid: str, request: Request):
+        return await _call(svc.report, tid)
+
+    async def dev_report(tid: str, request: Request):
+        try:
+            src = device(request)
+        except (PermissionError, nt.TaskError) as exc:
+            return _error(exc)
+        return await _call(svc.report, tid, src)
+
+    async def admin_preview(tid: str, request: Request):
+        return await _call(svc.approval_preview, tid)
+
+    async def dev_preview(tid: str, request: Request):
+        try:
+            src = device(request)
+        except (PermissionError, nt.TaskError) as exc:
+            return _error(exc)
+        return await _call(svc.approval_preview, tid, src)
+
     async def dev_sessions(tid: str, request: Request):
         try:
             src = device(request)
         except (PermissionError, nt.TaskError) as exc:
             return _error(exc)
         return await _call(svc.sessions, tid, src)
+
+    waiters = FeedWaiters()
+
+    async def feed(request: Request, source: str):
+        q = request.query_params
+        cursor, titles = q.get("cursor") or None, q.get("titles") != "0"
+        try:
+            limit, wait = int(q.get("limit") or nf.PAGE), float(q.get("wait") or 0)
+        except ValueError:
+            return _error(nt.TaskError("limit und wait müssen Zahlen sein"))
+        if not 1 <= limit <= nf.PAGE_MAX or not 0 <= wait <= FEED_WAIT_MAX:
+            return _error(nt.TaskError(f"limit: 1 bis {nf.PAGE_MAX}, wait: 0 bis {FEED_WAIT_MAX} Sekunden"))
+        return await feed_wait(request, waiters, source, wait, lambda: _call(svc.feed, source, cursor, limit, titles),
+                               lambda: svc.feed_revision())
+
+    async def admin_feed(request: Request):
+        return await feed(request, "admin")
+
+    async def dev_feed(request: Request):
+        try:
+            src = device(request)
+        except (PermissionError, nt.TaskError) as exc:
+            return _error(exc)
+        return await feed(request, src)
 
     async def admin_create(request: Request):
         try:
@@ -794,9 +1067,15 @@ def build_routes(svc_or_factory: TasksService | Callable[[], TasksService]) -> l
     return [
         APIRoute("/api/tasks", admin_list, methods=["GET"]),
         APIRoute("/api/tasks", admin_create, methods=["POST"]),
-        APIRoute("/api/tasks/{tid}", admin_detail, methods=["GET"]),
+        APIRoute("/api/tasks/feed", admin_feed, methods=["GET"]),        # vor {tid}
+        APIRoute("/internal/tasks/feed", dev_feed, methods=["GET"]),
+        APIRoute("/api/tasks/{tid}",admin_detail, methods=["GET"]),
         APIRoute("/api/tasks/{tid}/sessions", admin_sessions, methods=["GET"]),
         APIRoute("/api/tasks/{tid}/verify", admin_verify, methods=["GET"]),
+        APIRoute("/api/tasks/{tid}/preview", admin_preview, methods=["GET"]),
+        APIRoute("/internal/tasks/{tid}/preview", dev_preview, methods=["GET"]),
+        APIRoute("/api/tasks/{tid}/report", admin_report, methods=["GET"]),
+        APIRoute("/internal/tasks/{tid}/report", dev_report, methods=["GET"]),
         APIRoute("/internal/tasks/{tid}/sessions", dev_sessions, methods=["GET"]),
         APIRoute("/api/tasks/{tid}/{action}", admin_action, methods=["POST"]),
         APIRoute("/internal/tasks", dev_list, methods=["GET"]),
@@ -815,11 +1094,14 @@ def load_config(conf_dir: Path) -> dict:
     """<config>/tasks.json (nur nuorb, ohne Symlink gelesen):
       {"default_budget": {…},                       Vorschlag, der Betreiber legt fest
        "coding_gateway_url": "http://127.0.0.1:8643",  Coding-Gateway (nur Loopback, wie HttpTransport prüft)
-       "coding_key_file": "/pfad/zur/datei"}        API_SERVER_KEY des Coding-Profils (Zeile KEY oder API_SERVER_KEY=KEY)
+       "coding_key_file": "/pfad/zur/datei",        API_SERVER_KEY des Coding-Profils (Zeile KEY oder API_SERVER_KEY=KEY)
+       "notify_titles": false,                      Titel im Ereignisstrom weglassen (Vorgabe true)
+       "loop": {"repeat_warn": 8, "repeat_pause": 25, …}}  Grenzen der Schleifenerkennung, 0 = aus (nuorb_task_loops)
     Fehler: Vorgaben, ohne Coding-Gateway."""
     import nuorb_fsops as fs
     out: dict[str, Any] = {"default_budget": dict(nt.DEFAULT_BUDGET), "coding_gateway_url": None, "coding_key_file": None,
-           "limits": dict(DEFAULT_LIMITS), "retention_days": DEFAULT_RETENTION_DAYS}
+           "limits": dict(DEFAULT_LIMITS), "retention_days": DEFAULT_RETENTION_DAYS,
+           "loop": dict(nt.loops.DEFAULT_LIMITS), "notify_titles": True}
     try:
         dfd = fs.open_dir(str(conf_dir))
         try:
@@ -835,6 +1117,9 @@ def load_config(conf_dir: Path) -> dict:
             out["coding_gateway_url"] = url.strip().rstrip("/")
         if isinstance(kf, str) and kf.startswith("/"):
             out["coding_key_file"] = kf
+        out["loop"] = nt.loops.normalize_limits(d.get("loop"))
+        if "notify_titles" in d:   # alles außer true schaltet ab (der Titel kann sensibel sein)
+            out["notify_titles"] = d["notify_titles"] is True
         rd = d.get("retention_days")
         if isinstance(rd, int) and not isinstance(rd, bool) and 1 <= rd <= 36500:
             out["retention_days"] = rd
@@ -923,14 +1208,18 @@ def coding_transport(cfg: dict, listener_check: Callable[[int], str | None] | No
 
 
 def _device_info(adm) -> Callable[[str], dict | None]:
-    """Eintrag des Geräts aus devices.json (nur name, platform, coding) oder None (nicht gekoppelt, nicht lesbar)."""
+    """Eintrag des Geräts aus devices.json (nur name, platform, coding) oder None (nicht gekoppelt, keine Datei). Ist die
+    Datei nicht lesbar oder beschädigt: Unavailable (503), das ist kein „nicht gekoppelt“. Erlaubt ist in beiden Fällen
+    nichts."""
     def info(did: str) -> dict | None:
         f = getattr(adm, "DEVICES_FILE", None)
-        try:
-            data = json.loads(Path(f).read_text()) if f else {}
-        except (OSError, ValueError):
-            return None
-        v = data.get(did) if isinstance(data, dict) else None
+        try:   # dieselbe Prüfung wie überall, auch „verloren“ und „alle Geräte gesperrt“ (Bündel B4)
+            data = nuorb_devices.devices(Path(f)) if f else {}
+        except nuorb_devices.StoreError:
+            exc = Unavailable("Geräteliste gerade nicht verwendbar.")
+            exc.code = "device_store_unavailable"
+            raise exc from None
+        v = data.get(did)
         if not isinstance(v, dict):
             return None
         return {"name": v.get("name"), "platform": v.get("platform"), "coding": v.get("coding") is True}
@@ -971,12 +1260,15 @@ def service(adm, start_runner: bool = False, project_get: Callable[[str], dict] 
             transport = nt.HttpTransport(getattr(adm, "HERMES_URL", "http://127.0.0.1:8642"),
                                          key=lambda: adm.env_value("API_SERVER_KEY"))
             ctrans, cready = coding_transport(cfg)
-            runner = TaskRunner(store, transport, coding_transport=ctrans, coding_ready=cready, project_get=project_get)
+            runner = TaskRunner(store, transport, coding_transport=ctrans, coding_ready=cready, project_get=project_get,
+                                loop_limits=cfg["loop"])
             if start_runner:
                 runner.start()
             svc = TasksService(store, runner, audit=getattr(adm, "audit", None), device_info=_device_info(adm),
                                project_known=_project_checker(project_get), project_list=project_list,
-                               limits=cfg["limits"], retention_days=cfg["retention_days"])
+                               limits=cfg["limits"], retention_days=cfg["retention_days"],
+                               notify_titles=cfg["notify_titles"],
+                               filters=rd.Factory(lambda: adm.env_secret_values(), lambda: adm.TOKEN_PATTERNS))
             SERVICE = svc
         return svc
 

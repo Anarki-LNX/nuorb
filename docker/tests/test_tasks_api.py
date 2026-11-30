@@ -578,6 +578,33 @@ class FreigabePK7(unittest.TestCase):
     def test_policy_lehnt_ab_409(self):
         self.nicht_frei(fail="grant")
 
+    def test_geraeteliste_nicht_verwendbar_ist_503(self):
+        """Bündel B4: verloren, gesperrt, unsicher oder kaputt heißt nie „nicht gekoppelt“."""
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            f, lock = Path(d) / "devices.json", Path(d) / "devices.json.lock"
+            info = ta._device_info(SimpleNamespace(DEVICES_FILE=f))
+            self.assertIsNone(info("d_0123456789ab"))              # Ersteinrichtung
+            gut = json.dumps({"d_0123456789ab": {"name": "Handy", "platform": "android", "token": "a" * 64, "coding": True}})
+            lock.touch(0o600)
+            for name, text, modus, sperre in (("verloren", None, 0, 0o600), ("gesperrt", gut, 0o600, 0o400),
+                                              ("schreibbar", gut, 0o666, 0o600), ("kaputt", "{", 0o600, 0o600)):
+                with self.subTest(name):
+                    f.unlink(missing_ok=True)
+                    if text is not None:
+                        f.write_text(text)
+                        f.chmod(modus)
+                    lock.chmod(sperre)
+                    with self.assertRaises(ta.Unavailable) as c:
+                        info("d_0123456789ab")
+                    r = ta._error(c.exception)
+                    self.assertEqual((r.status_code, json.loads(r.body)["code"]), (503, "device_store_unavailable"))
+            f.write_text(gut)
+            f.chmod(0o600)
+            self.assertEqual(info("d_0123456789ab"), {"name": "Handy", "platform": "android", "coding": True})
+
     def test_policy_weg_503(self):
         self.aufbau(fail="pending")
         with self.assertRaises(ta.Unavailable):

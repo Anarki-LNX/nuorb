@@ -345,8 +345,9 @@ class MigrationsTests(unittest.TestCase):
 
     def test_nur_testprojekt_und_testvolumes(self):
         lib = self.text("mig-e2e-lib.sh")
-        self.assertIn("MIG_PROJECT=nuorb-mig\n", lib)
-        self.assertIn("MIG_MODELS=nuorb-test_models\n", lib)
+        self.assertIn("MIG_PROJECT=nuorb-mig-$MIG_LAUF\n", lib)     # je Lauf eigene Namen (Z2, test_ci_volumes.py)
+        self.assertIn("MIG_VOL=$MIG_VOL-$MIG_LAUF\n", lib)
+        self.assertIn("MIG_MODELS=${NUORB_MIG_MODELS:-${MIG_VOL}_models}\n", lib)
         self.assertRegex(lib, r'case "\$MIG_VOL" in nuorb-mig\*\) ;; \*\)[^\n]*exit 2')   # Schutz gegen andere Werte
         for name in ("mig-e2e.sh", "mig-fake-e2e.sh"):
             vols = re.findall(r"^MIG_VOL=(\S+)$", self.text(name), re.M)
@@ -356,14 +357,16 @@ class MigrationsTests(unittest.TestCase):
             src = self.text(name)
             for p in re.findall(r"docker compose -p (\S+)", src):
                 self.assertEqual(p, '"$MIG_PROJECT"', f"{name}: Projekt {p}")
-            for line in re.findall(r"^\s*docker volume rm.*$", src, re.M):
-                self.assertEqual(re.findall(r'"\$\{MIG_VOL\}_\w+"', line), re.findall(r'"[^"]*"', line), line)
+            self.assertEqual(re.findall(r"^\s*docker volume rm.*$", src, re.M), [])   # nur ci-volumes.sh, mit Label
             self.assertNotRegex(src, r"down\s+(-\w*v|--volumes)", name)
             self.assertNotRegex(src, r"\bprune\b|docker (rm|rmi|volume rm) [^\"$]", name)
             self.assertNotRegex(src, r"\bnuorb_(data|state|models|ollama)\b", name)
         # Volume-Namen in den erzeugten compose-Dateien: nur Testvolumes
-        for n in re.findall(r"^\s+name: (\S+)$", lib, re.M):
+        namen = re.findall(r'^  \w+: \{name: "([^"]+)", external: true\}$', lib, re.M)
+        self.assertEqual(len(namen), 7)                        # 0.7.7: data, models, ollama, dazu 0.7.8: state
+        for n in namen:
             self.assertTrue(n.startswith("${MIG_VOL}_") or n == "$MIG_MODELS", n)
+        self.assertEqual(re.findall(r"^\s+name: ", lib, re.M), [])
 
     def test_keine_privaten_muster(self):
         for name in (*self.SKRIPTE, "mig-e2e.py"):
@@ -551,7 +554,8 @@ class CodingBereich(unittest.TestCase):
 
     def test_oberflaeche_leitet_nur_weiter(self):
         ui = (APP / "ui_main.py").read_text(encoding="utf-8")
-        self.assertIn("*ui_tasks.install(ui, jc, _device)", ui)
+        self.assertIn("*ui_tasks.install(ui, jc, _adevice)", ui)
+        self.assertIn("return await ui.aside(_device, request)", ui)   # _adevice: dieselbe Prüfung in einem Thread (B4)
         fwd = (APP / "ui_tasks.py").read_text(encoding="utf-8")
         self.assertNotIn("nuorb_tasks", fwd, "die Oberfläche hat keinen eigenen Aufgabenspeicher")
         self.assertNotIn("quarantine", re.search(r"ACTIONS = \(([^)]*)\)", fwd).group(1))

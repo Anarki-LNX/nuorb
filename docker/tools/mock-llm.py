@@ -9,6 +9,7 @@ pro Ergebnis (für den Test „fremde Inhalte, dann Aktion“). GET /mock/last-t
 GET /mock/seen die Nutzertexte der letzten 500 Chat-Anfragen (Nachweis, dass eine Anfrage ankam oder eben nicht).
 """
 import re
+import uuid
 import json
 import sys
 import time
@@ -147,7 +148,9 @@ class H(BaseHTTPRequestHandler):
         usage = {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22}
         if tc:
             print("mock: Werkzeugaufruf", tc["name"], str(tc["arguments"])[:120], flush=True)
-            call = {"id": f"call_{int(time.time()*1000)}", "type": "function", "function": tc}
+            # eindeutig, auch bei parallelen Unteragenten: Hermes führt den pre-Hook je tool_call_id nur einmal
+            # gleichzeitig aus und sperrt einen zweiten Aufruf mit derselben Kennung (H:hermes_cli/plugins_dispatch.py:358)
+            call = {"id": f"call_{int(time.time()*1000)}_{uuid.uuid4().hex[:8]}", "type": "function", "function": tc}
             if not body.get("stream"):
                 return self.js(200, {"id": cid, "object": "chat.completion", "created": now, "model": MODEL,
                                      "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": [call]},

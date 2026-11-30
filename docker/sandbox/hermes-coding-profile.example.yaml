@@ -61,7 +61,7 @@ platform_toolsets:
 agent:
   # Lokal im NuOrb-Container laufend und darum gesperrt: web (SSRF ins Heimnetz aus dem NuOrb-Netz), browser,
   # vision, image_gen, code_execution (Datei-RPC zurück ins Gateway, erst nach eigener Prüfung), delegation
-  # (später, mit vererbter Marke und Budget), cronjob (Coding nie unbeaufsichtigt), memory/skills (Persistenz im
+  # (Standard aus, Opt-in siehe coding-sandbox.md Abschnitt 6, „Unteragenten“), cronjob (Coding nie unbeaufsichtigt), memory/skills (Persistenz im
   # Profil), connections, computer_use, kanban, tts, video.
   # NICHT die Sammel-Toolsets coding/debugging eintragen: Hermes zieht deren Mitglieder ab, also auch file und
   # terminal (im Lauf gesehen: write_file „not available in this execution context“). Sie sind ohnehin nicht in
@@ -69,6 +69,8 @@ agent:
   disabled_toolsets: [web, search, x_search, browser, vision, image_gen, code_execution, delegation, cronjob, memory,
                       skills, session_search, connections, computer_use, kanban, tts, video, video_gen, discord,
                       discord_admin]
+  image_input_mode: text             # das Gateway liest nie selbst Bilddateien oder Bildadressen (Review Gate E, E2)
+command_allowlist: []                # keine dauerhaften Freigaben (Review Gate E, P1)
 
 # A1: keine Ausführungskanäle ohne Werkzeugaufruf. NuOrb schreibt diese Werte bei jedem Start neu, der Guard prüft sie.
 mcp_servers: {}

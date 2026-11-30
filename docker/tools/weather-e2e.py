@@ -7,7 +7,10 @@ Voraussetzungen: NuOrb-Testcontainer läuft (compose.test.yaml, Ports 19443/1944
   2. Mock starten, Ort setzen, MCP-Eintrag mit Mock-Adresse neu registrieren (first_run)
   3. MCP direkt im Container: jetzt, morgen, Woche, Warnungen (DE), Ausland über Open-Meteo
   4. Über Hermes mit Mock-Gehirn: Werkzeug ohne Bestätigungskarte, Antwort mit DWD-Quelle
-  5. Aufräumen: Ort, Schlüssel und Zwischenspeicher löschen, Eintrag ohne Mock, Gehirn wie vorher
+  5. Zurück auf den gesicherten Stand: Ort, Schlüssel, Zwischenspeicher, config.yaml, Gehirn, Testgerät. Auch bei
+     Fehler, INT und TERM, nach kill -9 beim nächsten Lauf (e2e_host.py). Fremdes wird nie überschrieben.
+Nur gegen Testcontainer: Name und Volumes werden geprüft, und beide Adressen müssen zu diesem Container gehören.
+Exit: 0 bestanden und alles zurück, 1 Fehler, 97 bis 99 Abbruch (siehe e2e_host.py).
 Aufruf: E2E_PASSWORD=… python3 docker/tools/weather-e2e.py
 """
 from __future__ import annotations
@@ -30,6 +33,9 @@ assert spec is not None and spec.loader is not None
 e2e = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(e2e)
 check, Client = e2e.check, e2e.Client
+sys.path.insert(0, str(HIER))
+import e2e_host  # noqa: E402
+
 PY = "/opt/nuorb/venv/bin/python"
 CONF = "/opt/nuorb-state/nuorb/config"            # ab v0.7.8 im Zustands-Volume
 CACHE = "/opt/nuorb-state/hermes/cache/weather"   # schreibt das Wetter (hermes)
@@ -89,7 +95,22 @@ def main() -> int:
     ap.add_argument("--mock-port", type=int, default=18437)
     ap.add_argument("--password", default=os.environ.get("E2E_PASSWORD", ""))
     a = ap.parse_args()
-    C, mock_url = a.container, f"http://127.0.0.1:{a.weather_port}"
+    lauf = e2e_host.Lauf(a.container, "weather-e2e.py")
+    try:
+        e2e_host.check_urls(e2e_host.target(a.container), a.ui, a.admin)
+        with lauf:
+            tests(a, lauf)
+    except e2e_host.Abbruch as exc:
+        print(f"ABBRUCH {exc}")
+        return exc.code
+    bad = [n for n, ok, _ in e2e.results if not ok]
+    print(f"\n{len(e2e.results) - len(bad)}/{len(e2e.results)} Wetter-Prüfungen bestanden."
+          + (f" Fehlgeschlagen: {', '.join(bad)}" if bad else ""))
+    return 1 if bad or not lauf.ok else 0
+
+
+def tests(a: argparse.Namespace, lauf: e2e_host.Lauf) -> None:
+    C, mock_url = lauf.name, f"http://127.0.0.1:{a.weather_port}"
     work = HIER.parent / ".work"
     work.mkdir(exist_ok=True)
     insecure = ssl.create_default_context()
@@ -98,7 +119,15 @@ def main() -> int:
     adm.headers["X-NuOrb"] = "1"
     st, _ = adm.req("POST", "/api/auth/login", {"password": a.password})
     if not check("Admin-Anmeldung", st == 200):
-        return 1
+        return
+    # Alles sichern, was der Test direkt oder über das Panel ändert. Der Zwischenspeicher wird beiseitegelegt.
+    lauf.oeffnen({"config": ("/opt/data/config.yaml", "gehirn"), "ui": (f"{CONF}/ui.json", "ui"),
+                  "brain": ("/opt/nuorb-state/nuorb/admin/brain.json", "merker"),
+                  "fertig": (f"{CONF}/setup-done.json", "fertig"),
+                  "ort": (f"{CONF}/weather.json", "wetter"), "wkey": (f"{CONF}/weather.env", "wetter-key")})
+    a_cache = e2e_host.guard(lauf.name, "falle", lauf.run, "cache", CACHE, "-", "hermes", '{"cache": "log"}')
+    if a_cache not in ("OK", "OHNE"):
+        raise e2e_host.Abbruch(97, f"Zwischenspeicher nicht gesichert: {a_cache}")
 
     # ------------------------------------------------ 1. nach dem Start registriert
     cfg = dexec(C, "cat /opt/data/config.yaml")
@@ -124,8 +153,9 @@ def main() -> int:
                            stderr=subprocess.STDOUT)
     app = Client(a.ui, insecure)
     _, setup0 = adm.req("GET", "/api/setup")
-    old_url, model = setup0.get("ollama_url", ""), setup0.get("ollama_model", "")
+    model = setup0.get("ollama_model", "")
     try:
+        lauf.merken()
         time.sleep(1.5)
         # ------------------------------------------------ Verwaltung „Wetter“ (Abfragen laufen im Admin gegen den Mock)
         st, d = adm.req("GET", "/api/weather")
@@ -187,13 +217,18 @@ def main() -> int:
 
         # ------------------------------------------------ 4. über Hermes mit Mock-Gehirn
         out = dexec(C, "grep -A10 '  wetter:' /opt/data/config.yaml | grep -c NUORB_WEATHER_MOCK")
+        lauf.merken()
+        lauf.gateway = True
         dexec(C, "hermes config set tools.tool_search.enabled false >/dev/null 2>&1; true")
         st, d = adm.req("POST", "/api/setup/apply", {"mode": "local", "ollama_url": f"127.0.0.1:{a.mock_port}",
                                                     "ollama_model": model, "context": 65536, "remote_model": ""}, timeout=150)
         check("Gehirn auf Werkzeug-Mock umgestellt, MCP-Eintrag nutzt den Wetter-Mock", st == 200 and out.strip() == "1",
               f"{str(d)[:60]} {out.strip()[:20]}")
+        lauf.merken()
+        geraet = f"e2e-geraet-{lauf.run}"
+        lauf.g("vermerk", "geraet", geraet)
         st, pc = adm.req("POST", "/api/pairing/new", {})
-        st, d = app.req("POST", "/api/pair", {"code": pc.get("code", ""), "device": "Wetter-Test", "platform": "android"})
+        st, d = app.req("POST", "/api/pair", {"code": pc.get("code", ""), "device": geraet, "platform": "android"})
         app.headers["Authorization"] = f"Bearer {d.get('token', '')}"
         for _ in range(40):
             st, s = app.req("GET", "/api/status")
@@ -206,18 +241,8 @@ def main() -> int:
               and "Laut Deutschem Wetterdienst" in ans, f"{ans[:140]!r} {ev[-4:]}")
     finally:
         llm.terminate()
-        app.req("POST", "/api/unpair")
-        adm.req("POST", "/api/setup/apply", {"mode": "local", "ollama_url": old_url, "ollama_model": model,
-                                            "context": 65536, "remote_model": ""}, timeout=150)
-        dexec(C, f"rm -rf {CONF}/weather.json {CONF}/weather.env {CACHE}", user="root")
-        check("Aufgeräumt: Ort und Schlüssel gelöscht",
-              "nicht eingerichtet" in dexec(C, f"{PY} -I /opt/nuorb/app/nuorb_weather_mcp.py --satz jetzt de"))
         if wmock:
             wmock.terminate()
-
-    bad = [n for n, ok, _ in e2e.results if not ok]
-    print(f"\n{len(e2e.results) - len(bad)}/{len(e2e.results)} Wetter-Prüfungen bestanden." + (f" Fehlgeschlagen: {', '.join(bad)}" if bad else ""))
-    return 1 if bad else 0
 
 
 if __name__ == "__main__":

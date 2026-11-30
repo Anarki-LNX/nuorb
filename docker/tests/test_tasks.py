@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -844,6 +847,48 @@ class Adapter(unittest.TestCase):
         t = tk.HttpTransport(base, key="GEHEIM", peer_check=lambda s: jc.peer_problem(s, os.getuid()))
         self.assertEqual(t.get_run("r")["run_id"], "run_x")
         self.assertEqual(len(seen), 1)
+
+    def test_http_transport_fehler_im_body(self):
+        """Review 3b X8 (exp8_b.py): Fehler nach dem Antwortkopf sind TransportError mit definite=False."""
+        kopf = b"HTTP/1.1 200 OK\r\n"
+        chunked = kopf + b"Transfer-Encoding: chunked\r\n\r\nb\r\ndata: {\"a\":\r\n"
+        faelle = {"kein json": (kopf + b"Content-Length: 2\r\n\r\nxx", 0),
+                  "kein objekt": (kopf + b"Content-Length: 2\r\n\r\n[]", 0),
+                  "abgeschnitten": (kopf + b"Content-Length: 50\r\n\r\n{", 0),
+                  "haengt": (kopf + b"Content-Length: 50\r\n\r\n{", 2),
+                  "zu tief": (kopf + b"Content-Length: 100000\r\n\r\n" + b"[" * 100_000, 0),
+                  "strom": (chunked + b"f\r\nx", 0)}
+        for name, (antwort, offen) in faelle.items():
+            with self.subTest(name=name), socket.create_server(("127.0.0.1", 0)) as s:
+                def bedienen(s=s, antwort=antwort, offen=offen):
+                    c, _ = s.accept()
+                    with c:
+                        c.recv(65536)
+                        c.sendall(antwort)
+                        time.sleep(offen)
+                th = threading.Thread(target=bedienen, daemon=True)
+                th.start()
+                t = tk.HttpTransport(f"http://127.0.0.1:{s.getsockname()[1]}", key="GEHEIM", timeout=0.5)
+                with self.assertRaises(tk.TransportError) as cm:
+                    list(t.events("r")) if name == "strom" else t.get_run("r")
+                self.assertFalse(cm.exception.definite)
+                self.assertIsNone(cm.exception.status)
+                th.join(5)
+
+    def test_http_transport_schluessel_nie_in_der_meldung(self):
+        """Review 3b X8: gilt für jeden Weg über HttpTransport, also auch für 8642."""
+        seen: list = []
+        base = f"http://127.0.0.1:{self._server(seen).server_address[1]}"
+        for key in ("GEHEIM\nX: y", "GEHEIM\r\n", "GEHEIM mit Leerzeichen", "GEHEIMÄ", "GEHEIM\0"):
+            for k in (key, lambda key=key: key):
+                with self.subTest(key=key), self.assertRaises(tk.TransportError) as cm:
+                    tk.HttpTransport(base, key=k).get_run("r")
+                self.assertNotIn("GEHEIM", str(cm.exception))
+                self.assertIsNone(cm.exception.__cause__)
+        with self.assertRaises(tk.TransportError) as cm:
+            tk.HttpTransport(base, key="GEHEIM").start_run({"input": "x"}, "i\nKOPFZEILE")
+        self.assertNotIn("KOPFZEILE", str(cm.exception))
+        self.assertEqual(seen, [])
 
     def test_http_transport_tausch_zwischen_pruefung_und_verbindung(self):
         # exp_listener.py Versuch 4: der Port wechselt nach der Vorprüfung den Lauscher. Die Vorprüfung meldet frei,

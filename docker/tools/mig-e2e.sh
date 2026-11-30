@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Laufzeittest Update 0.7.7 -> 0.7.8 -> Rollback 0.7.7 -> wieder 0.7.8 mit echtem Altbestand (Admin, Gerät, Heim-CA).
-# Nur Testobjekte: Projekt nuorb-mig, Volumes nuorb-mig_data/_state/_ollama, Modelle nuorb-test_models (siehe
-# tools/mig-e2e-lib.sh). Container am Ende gestoppt, Volumes bleiben (down ohne -v).
+# Nur eigene Testobjekte mit Laufkennung (nuorb-mig-<lauf>…), Modelle und Aufräumen: siehe tools/mig-e2e-lib.sh.
 #   docker/tools/mig-e2e.sh      NEW=nuorb:test OLD=ghcr.io/anarki-lnx/nuorb:0.7.7 (beide lokal vorhanden)
 # shellcheck disable=SC2034  # gelesen von mig-e2e-lib.sh (source)
 MIG_VOL=nuorb-mig
@@ -9,7 +8,6 @@ MIG_VOL=nuorb-mig
 . "$(dirname "$0")/mig-e2e-lib.sh"
 
 echo "== 1. Alte Installation 0.7.7 einrichten"
-mig_reset_volumes
 "${OLDC[@]}" up -d --no-build >/dev/null
 wait_up && ok "0.7.7 läuft" || fail "0.7.7 startet nicht"
 CODE=$(old_setup_code) || { fail "kein Setup-Code in 0.7.7"; exit 1; }
@@ -45,10 +43,8 @@ docker exec -u root nuorb-test sh -c 'stat -c "%U:%G %a %n" /opt/nuorb-state /op
 docker exec -u hermes nuorb-test sh -c 'ls /opt/nuorb-state/nuorb/admin' >/dev/null 2>&1 && fail "hermes liest NuOrb-Adminbereich" \
   || ok "hermes liest NuOrb-Adminbereich nicht"
 docker logs nuorb-test 2>&1 | grep -i -E 'migr|layout|quarant|legacy|kept' | tail -15 || true
-bash tools/sec-e2e-files.sh nuorb-test > "$MIG_WORK/sec-files.log" 2>&1 && ok "sec-e2e-files nach Migration" \
-  || fail "sec-e2e-files nach Migration (siehe $MIG_WORK/sec-files.log)"
-bash tools/sec-e2e-policy.sh nuorb-test > "$MIG_WORK/sec-policy.log" 2>&1 && ok "sec-e2e-policy nach Migration" \
-  || fail "sec-e2e-policy nach Migration (siehe $MIG_WORK/sec-policy.log)"
+sec_check sec-e2e-files.sh "$MIG_WORK/sec-files.log"
+sec_check sec-e2e-policy.sh "$MIG_WORK/sec-policy.log"
 "${NEWC[@]}" down >/dev/null
 
 echo "== 3. Rollback auf 0.7.7 (Daten-Volume bleibt)"

@@ -1,0 +1,59 @@
+[
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = mittelwert([1, 2, 3, 4])",
+  "erwartet": 2.5
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = median([5, 1, 3])",
+  "erwartet": 3
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = median([4, 1, 3, 2])",
+  "erwartet": 2.5
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = median([10, 20])",
+  "erwartet": 15
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = spannweite([3, 9, -2])",
+  "erwartet": 11
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = median([])",
+  "fehler": "ValueError"
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = median([7])",
+  "erwartet": 7
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = median([-5, -1])",
+  "erwartet": -3
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = median([9, 2, 4, 100, 6, 8])",
+  "erwartet": 7
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = median([0.5, 2.5, 1.5, 3.5])",
+  "erwartet": 2
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = mittelwert([])",
+  "fehler": "ValueError"
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nergebnis = spannweite([])",
+  "fehler": "ValueError"
+ },
+ {
+  "code": "from rechner import median, mittelwert, spannweite\nx = [3, 1, 2, 4]\nmedian(x)\nergebnis = x",
+  "erwartet": [
+   3,
+   1,
+   2,
+   4
+  ]
+ }
+]
