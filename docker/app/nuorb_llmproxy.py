@@ -1193,7 +1193,8 @@ def _usage_of(obj) -> dict | None:
     u = obj.get("usage") if isinstance(obj, dict) else None
     if not isinstance(u, dict):
         return None
-    p, c, t = (u.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
+    zahlen: list[Any] = [u.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")]
+    p, c, t = zahlen
     if not all(type(x) is int and 0 <= x <= MAX_COUNT for x in (p, c, t)) or p < 1:
         return None
     out = {"prompt": p, "completion": c, "total": max(t, p + c)}
