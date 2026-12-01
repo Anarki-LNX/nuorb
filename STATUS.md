@@ -31,7 +31,7 @@ Practical tests so far: **amd64 only**, Docker 29, a local Qwen model with Ollam
 | **General tasks (0.7.8)** | Implemented, without a project and without the sandbox | On both systems | |
 | **Project tasks (coding, 0.7.8)** | Implemented. Need a sandbox project, otherwise they are rejected. Coding is optional (`--coding`) | Small tasks on both systems: reading a file or writing one | Reliability with larger tasks is not known. **There is no supported way yet** to copy your own project into the sandbox or to take over its changes. A change list can be incomplete after shell commands. NuOrb does not check test results named by the model |
 | **Coding sandbox and network control (0.7.8)** | Implemented: own container, no root, no Linux capabilities, no way into the home network, outside only through a proxy with a fixed list | On both systems, plus the security run below | The limit is the sandbox, not the project folder: tasks can reach other projects in the same sandbox. Needs Docker 28 or newer |
-| **Cancelling tasks (0.7.8)** | Implemented: the command that is running ends too | With `sleep 120` on both systems, the process was gone afterwards | In the extended tool mode, subagents can keep running. After a restart of only the coding gateway, coding can be blocked until the whole container restarts |
+| **Cancelling tasks (0.7.8)** | Implemented: the command that is running ends too. A task only counts as cancelled after a check that can rule out new processes of this task | With `sleep 120` on both systems, the process was gone afterwards. That was before the latest fix | Some processes cannot be recognized (see [known limits](#known-limits)). In the extended tool mode, subagents can keep running. After a restart of only the coding gateway, coding can be blocked until the whole container restarts |
 | **Speech** (recognition and reading aloud, on the server) | Implemented, German and English | 0.7.8: one German sentence was spoken and recognised again on a new installation | Recording in the browser and the voice UI were not tried again with 0.7.8. **The microphone is switched off in the admin panel** |
 | **Android app** (separate, its source code is not in this repository) | Implemented: pairing, conversations, dictation. A development version also has tasks | Task functions: **no** | Not publicly released yet. The task functions have 169 automated tests of their own, but no test on a phone and no independent review. Devices with the coding permission cannot start general tasks yet. During a cancel the app may briefly show "paused" |
 
@@ -57,9 +57,12 @@ The table shows different kinds of checks. **Please do not add the numbers up.**
 
 | Kind of check | Result (local, amd64, 1 December 2026) |
 |---|---|
-| **Automated tests** (unit tests and tests with imitated services) | 2,090 run, of which 15 were skipped, 0 failed. They include the tests of the installer |
+| **Automated tests** (unit tests and tests with imitated services) | 2,106 run, of which 15 were skipped, 0 failed (Python 3.11). They include the tests of the installer and 16 new tests for cancelling |
+| **Deliberate errors in cancelling** | 23 of 23 errors put into the cancelling code were found by these tests. This checks the tests, it is not 23 more product tests |
+| **Cancelling tasks** (real Hermes and processes, mock model) | 72 checks passed in the NuOrb container, 18 in the sandbox and 9 in a separate run with a paused sandbox, 0 failed. Some setup checks are part of both sandbox runs |
+| **Cancelling under load** (the cancelling code itself in both containers, 170 runs each) | Processes that start another one and then end, either once (85 runs) or again and again (85 runs). The old code reported the end too early in 81 runs, the new code in 0. The test programs were not started by a task |
 | **Deliberate errors** | 36 of 36 errors put into the installation were found by these tests. This checks the tests, it is not 36 more product tests |
-| **Security run of the sandbox** in a separate test setup (mock model) | 601 checks passed (164 sandbox, 206 files, 231 tool rules), 0 failed, 0 skipped |
+| **Security run of the sandbox** in a separate test setup (mock model) | 601 checks passed (164 sandbox, 206 files, 231 tool rules), 0 failed, 0 skipped. Repeated with the fix for cancelling, with the same result |
 | **The same sandbox checks** on a system installed with `install.sh` | 156 passed, 0 failed, 1 skipped (covered by the run above). A repeat on another system, not additional checks |
 | **New installation with real use** (local Qwen model) | The same 14 checks on two new installations (from source and release-like), all passed |
 | **Restart, new containers, updates, rollback** | The same 6 checks each time. All passed with the final code. Restart and new containers were tested with a slightly earlier build, before the last fix of the file permissions |
@@ -72,8 +75,24 @@ permissions, and the repeated update passed. The test results of the public repo
 tests, the linters and a check for known vulnerabilities in the Python packages. It does **not** run the Docker end-to-end
 test or the migration test.
 
+The other rows (new installation, restart, updates, rollback, Proxmox) are from before the fix for cancelling. They were not
+repeated with it.
+
+**Failed CI run and fix:** In the [CI run for commit `70ccc3b`](https://github.com/Anarki-LNX/nuorb/actions/runs/46631500453), one
+test failed (2,072 passed, 1 failed, 17 skipped). After a task was cancelled, one of its processes was still running.
+
+- **Proven:** The old check could miss a process. If a process started another one during the check and then ended, NuOrb could
+  report the end too early. This affected both the NuOrb container and the coding sandbox. A new test shows this every time with
+  the old code and passes with the new code.
+- **Likely, but not proven:** This also caused the failure in CI. It fits, but the CI log does not show the exact order of events.
+
 ## Known limits
 
+- Cancelling cannot recognize every process of a task: for example, processes that clear or overwrite their environment
+  variables, processes protected by the kernel (such as `ssh-agent`), and processes detached by the `execute_code` tool. It is not
+  a security boundary against malicious code. If NuOrb cannot prove that everything has ended, the task stays at "Cancelling".
+  This can happen while other programs in the same container start new processes without a break, or while the sandbox cannot
+  be reached. Confirming a cancellation needs Linux 5.1 or newer.
 - NuOrb is a young project and mostly written by AI ([AI declaration](AI_DECLARATION.md)). Before 0.7.8 is released, the
   maintainer still has to go through the open security points.
 - In the extended tool mode, shell and file tools run in the NuOrb container. This mode does not separate paired devices
