@@ -57,7 +57,7 @@ The table shows different kinds of checks. **Please do not add the numbers up.**
 
 | Kind of check | Result (local, amd64, 1 December 2026) |
 |---|---|
-| **Automated tests** (unit tests and tests with imitated services) | 2,106 run, of which 15 were skipped, 0 failed (Python 3.11). They include the tests of the installer and 16 new tests for cancelling. Five tests were added later: one for publishing development images and four for the migration test. They passed, but the full local run was not repeated with all of them. The current numbers are on the Actions page |
+| **Automated tests** (unit tests and tests with imitated services) | 2,106 run, of which 15 were skipped, 0 failed (Python 3.11). They include the tests of the installer and 16 new tests for cancelling. More tests were added later: one for publishing development images, four for the migration test and six for the end-to-end test. They passed, but the full local run was not repeated with all of them. The current numbers are on the Actions page |
 | **Deliberate errors in cancelling** | 23 of 23 errors put into the cancelling code were found by these tests. This checks the tests, it is not 23 more product tests |
 | **Cancelling tasks** (real Hermes and processes, mock model) | 72 checks passed in the NuOrb container, 18 in the sandbox and 9 in a separate run with a paused sandbox, 0 failed. Some setup checks are part of both sandbox runs |
 | **Cancelling under load** (the cancelling code itself in both containers, 170 runs each) | Processes that start another one and then end, either once (85 runs) or again and again (85 runs). The old code reported the end too early in 81 runs, the new code in 0. The test programs were not started by a task |
@@ -103,6 +103,16 @@ coding sandbox (5c, 5d and 13). If the migration test fails in a run started by 
   script that was running at the time started such processes, and NuOrb itself might do so too. The check was not made less strict, so
   this error can come back and would fail the test.
 - The larger rollback test is not part of the automated tests and has still not passed.
+
+**Second full run and fixes:** In the [second full run (commit `451df89`)](https://github.com/Anarki-LNX/nuorb/actions/runs/46704879333),
+the migration test had no errors but was incomplete (without 5c, 5d and 13). Two other jobs failed:
+
+- **Unit tests:** one test used only a part of the migration script. The new waiting function was missing there. The test now
+  includes it and still checks the same eight cases.
+- **End-to-end test:** "Brain uses the new address" failed, and the weather and security checks after it did not run. Very
+  likely, all three attempts ended while Hermes was still restarting. The log does not contain the HTTP codes, so this is not
+  proven. The test now waits up to 90 seconds, but only after HTTP 502 or 503. Its own question must reach the new address,
+  and an empty answer still fails the test. NuOrb itself was not changed.
 
 ## Known limits
 

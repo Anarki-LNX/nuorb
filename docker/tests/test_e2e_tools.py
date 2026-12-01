@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 import _ersatz
 from _lade import DOCKER, lade, temp_ordner
@@ -436,6 +437,78 @@ class SandboxLesen(unittest.TestCase):
         t = (TOOLS / "sandbox-e2e.sh").read_text()
         self.assertLess(t.index("G5-Gegenprobe: nuorb liest dieselbe Datei"), t.index("G5: $u liest nichts"))
         self.assertNotIn("grep -lsE", t)             # zählte unlesbare Dateien als 0 Treffer
+
+
+
+class Adresswechsel(unittest.TestCase):
+    """e2e-test.py, „Gehirn nutzt die neue Adresse“: echtes ask() an einem Ersatz für die Oberfläche, mit simulierter Uhr.
+    So war es in der CI: Hermes startet etwa 9 s lang neu, solange kommt 503. Schon vorher treffen fremde POST ein."""
+
+    def setUp(self):
+        self.m, self.t, self.fragen, self.neu = lade("e2e_test_py", TOOLS / "e2e-test.py", {}), 0.0, 0, []
+        for ziel, name, ersatz in ((self.m.time, "sleep", self.schlaf), (self.m.time, "monotonic", lambda: self.t),
+                                   (self.m, "mock_saw", lambda port, marke: any(marke in x for x in self.neu))):
+            p = mock.patch.object(ziel, name, ersatz)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def schlaf(self, s):
+        self.t += s
+
+    def req(self, methode, pfad, body=None, **k):
+        if pfad != "/api/ask":
+            return [f"data: {json.dumps(self.ereignis)}".encode()]
+        self.fragen += 1
+        self.neu.append("fremde Anfrage")
+        if self.t < self.bereit:
+            return self.gesperrt, {"detail": "Hermes nicht erreichbar"}
+        self.angenommen += 1
+        if self.angenommen > self.alt:
+            self.neu.append(body["text"])
+        return 200, {"run_id": "r1"}
+
+    def lauf(self, *, bereit=0.0, gesperrt=503, alt=0, ereignis=None):
+        self.bereit, self.gesperrt, self.alt, self.angenommen = bereit, gesperrt, alt, 0
+        self.ereignis = ereignis or {"event": "run.completed", "output": "Testantwort"}
+        self.t, self.fragen, self.neu = 0.0, 0, []
+        return self.m.ask_moved(self, 18438)
+
+    def test_neustart_und_langsamer_neustart(self):
+        for bereit in (0, 9.1, 12, 60):
+            ja, verlauf = self.lauf(bereit=bereit)
+            self.assertTrue(ja, verlauf)
+            self.assertEqual((self.angenommen, verlauf.count("HTTP 503")), (1, self.fragen - 1))
+
+    def test_hermes_kommt_nie_wieder(self):
+        ja, verlauf = self.lauf(bereit=10**6)
+        self.assertEqual((ja, "angekommen, Antwort='Test" in verlauf), (False, False))
+        self.assertTrue(90 <= self.t < 95, self.t)
+
+    def test_andere_ablehnung_wird_nicht_wiederholt(self):
+        for code in (400, 401, 403, 404, 409, 429, 500):
+            ja, verlauf = self.lauf(bereit=5, gesperrt=code)
+            self.assertEqual((ja, self.fragen), (False, 1), verlauf)
+            self.assertIn(f"HTTP {code}", verlauf)
+
+    def test_alte_adresse_hoechstens_zweimal(self):
+        for alt, erwartet, fragen in ((1, True, 2), (2, True, 3), (3, False, 3), (99, False, 3)):
+            ja, verlauf = self.lauf(bereit=9.1, alt=alt)
+            self.assertEqual((ja, self.angenommen), (erwartet, fragen), verlauf)      # 503 verbraucht keinen dieser Versuche
+
+    def test_leere_oder_gescheiterte_antwort_der_neuen_adresse_ist_ein_fehler(self):
+        for ereignis in ({"event": "run.completed", "output": ""}, {"event": "run.failed"}, {"event": "run.cancelled"}, {"event": "anders"}):
+            ja, verlauf = self.lauf(ereignis=ereignis)
+            self.assertEqual((ja, self.fragen), (False, 1), verlauf)
+            self.assertIn("HTTP 200, angekommen", verlauf)
+
+    def test_mock_zaehlt_nur_diese_frage(self):
+        mock.patch.stopall()
+        antwort = mock.MagicMock()
+        antwort.__enter__.return_value.read.return_value = b'{"texts": ["\\"Wie spaet? Kennung-1a2b\\"", "Titel"]}'
+        m = lade("e2e_test_py2", TOOLS / "e2e-test.py", {})
+        with mock.patch.object(m.urllib.request, "urlopen", return_value=antwort) as auf:
+            self.assertEqual((m.mock_saw(18438, "Kennung-1a2b"), m.mock_saw(18438, "Kennung-ffff")), (True, False))
+        self.assertEqual(auf.call_args.args[0], "http://127.0.0.1:18438/mock/seen")
 
 
 if __name__ == "__main__":

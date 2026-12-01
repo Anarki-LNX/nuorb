@@ -58,7 +58,7 @@ Die Tabelle zeigt verschiedene Arten von Prüfungen. **Bitte zähle die Zahlen n
 
 | Art der Prüfung | Ergebnis (lokal, amd64, 1. Dezember 2026) |
 |---|---|
-| **Automatische Tests** (Unit-Tests und Tests mit nachgebauten Diensten) | 2106 gelaufen, davon 15 übersprungen, 0 fehlgeschlagen (Python 3.11). Darin sind die Tests des Installers und 16 neue Tests zum Abbruch enthalten. Später kamen fünf Tests dazu: einer für die Veröffentlichung von Entwicklungsimages und vier für den Migrationstest. Sie haben bestanden, der volle lokale Lauf wurde aber nicht mit allen wiederholt. Die aktuellen Zahlen stehen auf der Actions-Seite |
+| **Automatische Tests** (Unit-Tests und Tests mit nachgebauten Diensten) | 2106 gelaufen, davon 15 übersprungen, 0 fehlgeschlagen (Python 3.11). Darin sind die Tests des Installers und 16 neue Tests zum Abbruch enthalten. Später kamen weitere Tests dazu: einer für die Veröffentlichung von Entwicklungsimages, vier für den Migrationstest und sechs für den Ende-zu-Ende-Test. Sie haben bestanden, der volle lokale Lauf wurde aber nicht mit allen wiederholt. Die aktuellen Zahlen stehen auf der Actions-Seite |
 | **Absichtlich eingebaute Fehler beim Abbruch** | Diese Tests fanden 23 von 23 Fehlern, die in den Code für den Abbruch eingebaut wurden. Das prüft die Tests selbst und zählt nicht als 23 weitere Produkttests |
 | **Aufgaben abbrechen** (echtes Hermes und echte Prozesse, Mock-Modell) | 72 Prüfungen im NuOrb-Container bestanden, 18 in der Sandbox und 9 in einem eigenen Lauf mit angehaltener Sandbox, 0 Fehler. Einige Prüfungen der Einrichtung kommen in beiden Sandbox-Läufen vor |
 | **Abbruch unter Last** (der Code für den Abbruch selbst in beiden Containern, je 170 Durchgänge) | Prozesse, die einen weiteren starten und dann enden, entweder einmal (85 Durchgänge) oder immer wieder (85 Durchgänge). Der alte Code meldete das Ende in 81 Durchgängen zu früh, der neue in 0. Die Testprogramme wurden nicht von einer Aufgabe gestartet |
@@ -108,6 +108,16 @@ gestarteten Lauf fehl, werden keine Entwicklungsimages veröffentlicht.
   Messskript, das dabei mitlief, startete solche Prozesse. Auch NuOrb selbst könnte das tun. Die Prüfung ist
   genauso streng wie vorher. Der Fehler kann also wieder auftreten, und der Test würde dann fehlschlagen.
 - Der größere Rollback-Test gehört nicht zu den automatischen Tests und hat weiterhin nicht bestanden.
+
+**Zweiter vollständiger Lauf und Korrekturen:** Im [zweiten vollständigen Lauf (Commit `451df89`)](https://github.com/Anarki-LNX/nuorb/actions/runs/46704879333)
+hatte der Migrationstest keine Fehler, war aber unvollständig (ohne 5c, 5d und 13). Zwei andere Jobs sind fehlgeschlagen:
+
+- **Unit-Tests:** Ein Test nutzte nur einen Teil des Migrationsskripts. Dort fehlte die neue Wartefunktion. Jetzt gehört sie dazu,
+  und der Test prüft weiterhin dieselben acht Fälle.
+- **Ende-zu-Ende-Test:** „Gehirn nutzt die neue Adresse“ ist fehlgeschlagen, die Wetter- und Sicherheitsprüfungen danach liefen
+  nicht. Sehr wahrscheinlich endeten alle drei Versuche, während Hermes noch neu startete. Die HTTP-Codes stehen nicht im Log,
+  deshalb ist das nicht bewiesen. Der Test wartet jetzt bis zu 90 Sekunden, aber nur nach HTTP 502 oder 503. Seine eigene Frage
+  muss an der neuen Adresse ankommen, und eine leere Antwort ist weiterhin ein Fehler. NuOrb selbst ist unverändert.
 
 ## Bekannte Grenzen
 

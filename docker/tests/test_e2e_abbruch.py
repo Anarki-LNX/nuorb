@@ -776,7 +776,9 @@ class ExitCodes(unittest.TestCase):
 
     def test_migration_gibt_96_weiter(self):
         t = (TOOLS / "mig-e2e-lib.sh").read_text()
-        fn = t[t.index("sec_check() {"):]
+        # ab der Bereitschaftsprüfung, die sec_check braucht. Ersetzt ist nur die Abfrage im Container (stt_probe, erst nach
+        # dem Einlesen). Ob sie richtig wartet und ob ohne Bereitschaft nichts läuft, prüft test_ci_volumes.py.
+        fn = t[t.index("\nMIG_STT_SEC="):]
         d = T / "mig/tools"
         d.mkdir(parents=True, exist_ok=True)
         shutil.copy(TOOLS / "ci-ergebnis.sh", d)
@@ -786,8 +788,8 @@ class ExitCodes(unittest.TestCase):
             (d / n).write_text((f"echo 'E2E-ERGEBNIS {n} {sub} skip={skip}'\n" if skip else "") + f"exit {sub}\n")
             r = subprocess.run(["bash", "-Eeuo", "pipefail", "-c", 'FAILS=0; SKIPS=0; ok() { echo "OK $*"; }; '
                                 '. tools/ci-ergebnis.sh; fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }\n' + fn +
-                                f'\nsec_check {n} log; mig_finish Test'], capture_output=True, text=True, cwd=d.parent,
-                               env=_ersatz.umgebung(_ersatz.werkzeuge()))
+                                f'\nstt_probe() {{ echo BEREIT; }}\nsec_check {n} log; mig_finish Test'],
+                               capture_output=True, text=True, cwd=d.parent, env=_ersatz.umgebung(_ersatz.werkzeuge()))
             self.assertEqual(r.returncode, erwartet, (sub, skip, r.stdout, r.stderr))
             self.assertEqual("bestanden (Test)" in r.stdout, erwartet == 0)
 
