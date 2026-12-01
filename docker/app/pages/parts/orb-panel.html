@@ -1,25 +1,29 @@
 <!-- NuOrb (Docker): Orb im Admin-Panel (M21), aufklappbar auf jeder Seite. Logik in orb-panel.js, Aussehen in orb-panel.css. -->
-<div id="opRoot" class="op" data-noi18n data-orb="css" data-state="idle" data-alert="false" data-size="compact">
+<div id="opRoot" class="op" data-noi18n data-orb="css" data-state="idle" data-alert="false" data-size="compact" data-view="calm">
   <button id="opToggle" class="op-toggle" type="button" aria-expanded="false" aria-controls="opPanel" data-t-label="open">
     <span class="op-ball" aria-hidden="true"></span><span data-t="title">Orb</span><span class="op-badge" aria-hidden="true">!</span>
   </button>
   <section id="opPanel" class="op-panel" aria-labelledby="opTitle" hidden>
     <header class="op-head">
-      <div class="op-orb" aria-hidden="true">
+      <h2 id="opTitle" class="op-title" data-t="name">NuOrb</h2>
+      <p id="opLink" class="op-link" hidden><span class="dot" aria-hidden="true"></span><span id="opLinkText"></span></p>
+      <div class="op-tools">
+        <button id="opNew" class="btn ghost small" type="button" data-t="new">New conversation</button>
+        <button id="opSize" class="btn ghost small" type="button"></button>
+        <button id="opClose" class="btn ghost small" type="button" data-t="close">Close</button>
+      </div>
+    </header>
+
+    <div id="opStage" class="op-stage">
+      <div id="opOrb" class="op-orb" aria-hidden="true">
         <div class="orb-css"><i class="oc-ring r1"></i><i class="oc-ring r2"></i><i class="oc-glow"></i><b class="oc-core"></b></div>
         <canvas id="opCanvas"></canvas>
       </div>
-      <div class="op-title">
-        <h2 id="opTitle" data-t="title">Orb</h2>
-        <p id="opState" role="status"></p>
-      </div>
-      <div id="opWave" class="op-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-      <button id="opNew" class="btn ghost small" type="button" data-t="new">New conversation</button>
-      <button id="opSize" class="btn ghost small" type="button"></button>
-      <button id="opClose" class="btn ghost small" type="button" data-t="close">Close</button>
-    </header>
+      <p id="opState" class="op-state" role="status"></p>
+      <p id="opHello" class="op-hello" data-t="hello">How can I help you?</p>
+    </div>
 
-    <div class="op-body">
+    <div id="opBody" class="op-body">
       <div id="opLog" class="op-log" role="log" tabindex="0" data-t-label="log"></div>
 
       <section id="opCard" class="op-card" role="group" aria-labelledby="opCardTitle" aria-describedby="opNote" tabindex="-1" hidden>
@@ -32,8 +36,8 @@
         </div>
       </section>
 
-      <details class="op-box">
-        <summary data-t="tasks">Tasks</summary>
+      <details id="opTasksBox" class="op-box" hidden>
+        <summary id="opTasksSum" data-t="tasks">Tasks</summary>
         <ul id="opTasks" class="op-list"></ul>
       </details>
       <details id="opMore" class="op-box">
@@ -48,27 +52,33 @@
     </div>
 
     <form id="opForm" class="op-form">
-      <div class="op-kinds" role="radiogroup" data-t-label="kinds">
-        <label class="op-kind"><input id="opKindChat" type="radio" name="opKind" value="chat"><span data-t="kind_chat">Conversation</span></label>
-        <label class="op-kind"><input id="opKindGeneral" type="radio" name="opKind" value="general"><span data-t="kind_general">General task</span></label>
-        <label class="op-kind"><input id="opKindCoding" type="radio" name="opKind" value="coding"><span data-t="kind_coding">Project task</span></label>
+      <div class="op-bar">
+        <label id="opInput" class="op-label" for="opText"></label>
+        <textarea id="opText" rows="2" maxlength="4000" aria-describedby="opKindNote opHint"></textarea>
+        <div id="opProjectRow" class="op-project" hidden>
+          <label class="op-label" for="opProject" data-t="project">Project</label>
+          <select id="opProject" aria-describedby="opProjectNote"></select>
+          <p id="opProjectNote" class="op-warn" role="status"></p>
+        </div>
+        <div class="op-tray">
+          <div class="op-kinds" role="radiogroup" data-t-label="kinds">
+            <label class="op-kind"><input id="opKindChat" type="radio" name="opKind" value="chat"><span data-t="kind_chat">Conversation</span></label>
+            <label class="op-kind"><input id="opKindGeneral" type="radio" name="opKind" value="general"><span data-t="kind_general">General task</span></label>
+            <label class="op-kind"><input id="opKindCoding" type="radio" name="opKind" value="coding"><span data-t="kind_coding">Project task</span></label>
+          </div>
+          <div class="op-go">
+            <button id="opMic" class="btn" type="button" aria-pressed="false" aria-describedby="opMicNote" data-t="mic" disabled>Speak</button>
+            <button id="opMicCancel" class="btn ghost" type="button" data-t="mic_cancel" hidden>Discard</button>
+            <button id="opStop" class="btn danger" type="button" data-t="stop" disabled hidden>Stop</button>
+            <button id="opSend" class="btn primary" type="submit">Send</button>
+          </div>
+        </div>
       </div>
-      <p id="opKindNote" class="op-note"></p>
-      <div id="opProjectRow" hidden>
-        <label class="op-label" for="opProject" data-t="project">Project</label>
-        <select id="opProject" aria-describedby="opProjectNote"></select>
-        <p id="opProjectNote" class="op-warn" role="status"></p>
+      <div class="op-foot">
+        <p id="opKindNote"></p>
+        <label class="op-check"><input id="opRead" type="checkbox"> <span data-t="read">Read answers aloud</span></label>
+        <p id="opMicNote"></p>
       </div>
-      <label id="opInput" class="op-label" for="opText"></label>
-      <textarea id="opText" rows="2" maxlength="4000" aria-describedby="opHint"></textarea>
-      <div class="op-row">
-        <button id="opSend" class="btn primary" type="submit">Send</button>
-        <button id="opStop" class="btn danger" type="button" data-t="stop" disabled>Stop</button>
-        <button id="opMic" class="btn" type="button" aria-pressed="false" aria-describedby="opMicNote" data-t="mic" disabled>Speak</button>
-        <button id="opMicCancel" class="btn ghost" type="button" data-t="mic_cancel" hidden>Discard</button>
-      </div>
-      <label class="op-check"><input id="opRead" type="checkbox"> <span data-t="read">Read answers aloud</span></label>
-      <p id="opMicNote" class="muted small"></p>
     </form>
   </section>
 </div>

@@ -13,6 +13,7 @@ import unittest
 from _lade import APP, SRC
 
 PAGES = APP / "pages"
+LIVING = SRC / "admin/static/orb-living.js"
 JS, HTML, CSS = PAGES / "orb-panel.js", PAGES / "parts/orb-panel.html", PAGES / "orb-panel.css"
 NODE = shutil.which("node")
 
@@ -59,6 +60,7 @@ class El {
   append(...x) { for (const k of x) { if (typeof k === "string") { const e = new El("#"); e.text = k; k2(this, e); } else k2(this, k); } }
   prepend(k) { k2(this, k); this.kinder.unshift(this.kinder.pop()); }
   replaceChildren(...x) { this.kinder = []; this.text = ""; this.append(...x); }
+  replaceWith(k) { const l = this.parent.kinder; k.parent = this.parent; l[l.indexOf(this)] = k; }
   remove() { if (this.parent) this.parent.kinder = this.parent.kinder.filter((k) => k !== this); }
   contains(e) { for (; e; e = e.parent) if (e === this) return true; return false; }
   alle() { return [this, ...this.kinder.flatMap((k) => k.alle())]; }
@@ -112,6 +114,13 @@ function browser(lang, policy) {
       const st = w.status[pfad] || 200;
       return { ok: st < 400, status: st, json: async () => w.antwort[pfad], blob: async () => ({}), headers: { get: () => policy } };
     } };
+  // Orb: Zeichnen ersetzt, Sprachanalyse und Abspieluhr sind die echten aus orb-living.js
+  const L = require(process.argv[3]);
+  w.orbs = [];
+  win.NuOrbLiving = { ...L, create: (canvas, opt) => {
+    const o = { canvas, opt, states: [], lauf: [], weg: 0, set: (x) => o.states.push(x.state), run: (x) => o.lauf.push(x), destroy: () => o.weg++ };
+    w.orbs.push(o); return o;
+  } };
   w.win = win; w.$ = (id) => finde(html, id); w.shell = shell; w.raus = raus; w.head = head; w.body = body;
   w.auth = async (a) => { shell.dataset.auth = a; w.beob.forEach((f) => f()); await ruhe(); };
   w.sag = async (e) => { w.sende(e); await ruhe(); };
@@ -127,7 +136,7 @@ class Ablauf(unittest.TestCase):
     def node(self, skript: str) -> None:
         code = VORSPANN + DOM + "(async () => {\n" + skript + \
             "\nconsole.log('fertig'); process.exit(0);\n})().catch((e) => { console.error(e); process.exit(1); });"
-        p = subprocess.run([str(NODE), "-e", code, str(JS), str(HTML)], capture_output=True, text=True, timeout=60)
+        p = subprocess.run([str(NODE), "-e", code, str(JS), str(HTML), str(LIVING)], capture_output=True, text=True, timeout=60)
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "fertig"), p.stdout + p.stderr)
 
     def test_anmeldung_gespraech_freigabe_abmelden(self):
@@ -142,14 +151,14 @@ assert.ok(w.body.textContent.includes("Nachricht an NuOrb") && !w.body.textConte
 
 await $("opToggle").feuer("click"); await ruhe();
 assert.deepEqual([$("opPanel").hidden, $("opToggle").attr["aria-expanded"], aktiv.id], [false, "true", "opText"]);
-// Orb: zweite Instanz von /ui/orb.js, danach gehört window.Orb wieder der Statusanzeige
-const sc = w.head.children.find((e) => e.src === "/ui/orb.js"), alt = w.win.Orb, gesetzt = [];
-assert.equal($("orb"), w.body.alle().find((e) => e.tag === "canvas"));
-w.win.Orb = { calm: (x) => gesetzt.push(x), set: (x) => gesetzt.push(x.state) };
-await sc.feuer("load");
-assert.deepEqual([w.win.Orb, $("orb"), !!$("opCanvas"), gesetzt[0]], [alt, null, true, true]);
+// Orb: genau einer, auf dem eigenen Canvas. window.Orb gehört weiter der Statusanzeige.
+const orb = w.orbs[0], gesetzt = orb.states;
+assert.deepEqual([w.orbs.length, orb.canvas === $("opCanvas"), w.win.Orb.wem, orb.opt.level()], [1, true, "Statusanzeige", 0]);
+assert.equal($("opRoot").dataset.orb, "css"); orb.opt.drawn(true); assert.equal($("opRoot").dataset.orb, "canvas");
+orb.opt.drawn(false); assert.equal($("opRoot").dataset.orb, "css");               // ohne Grafik bleibt der CSS-Orb
 // Mikrofon: das Panel sperrt es, also aus, auch wenn der Browser es könnte. Auch ein Klick öffnet nichts.
-assert.deepEqual([$("opMic").disabled, $("opMicNote").hidden, $("opStop").disabled], [true, false, true]);
+assert.deepEqual([$("opMic").disabled, $("opMicNote").hidden, $("opStop").disabled, $("opStop").hidden, $("opMic").hidden], [true, false, true, true, true]);
+assert.ok($("opMicNote").textContent.includes("sperrt das Mikrofon"));
 assert.ok($("opStatus").textContent.includes("Sprachmodell: bereit") && $("opStatus").textContent.includes("Vorlesen: aus"));
 assert.equal(w.medien, 0);
 
@@ -196,7 +205,7 @@ await $("opStop").feuer("click"); await ruhe();
 assert.deepEqual([$("opStop").disabled, $("opCard").hidden, $("opSend").disabled], [true, true, false]);
 
 // Abmelden: erst Stopp, dann ist alles weg
-$("opText").value = "Entwurf"; await $("opSend").parent.parent.feuer("submit"); await ruhe();
+$("opText").value = "Entwurf"; await $("opForm").feuer("submit"); await ruhe();
 const vorher = w.rufe.filter((r) => r[0].endsWith("/stop")).length;
 await w.raus.feuer("click"); await ruhe();
 assert.equal(w.rufe.filter((r) => r[0].endsWith("/stop")).length, vorher + 1);
@@ -209,6 +218,10 @@ assert.deepEqual([$("opRoot").hidden, $("opPanel").hidden, $("opLog").textConten
 const n = w.rufe.length;
 await w.auth("in");
 assert.deepEqual([$("opRoot").hidden, w.rufe.length], [false, n]);          // wieder da, leer, nichts neu geladen
+// Der Orb ist nach dem Abmelden abgebaut. Beim nächsten Öffnen entsteht genau ein neuer auf einem frischen Canvas.
+assert.deepEqual([orb.weg, w.orbs.length, $("opRoot").dataset.view], [1, 1, "calm"]);
+await $("opToggle").feuer("click"); await ruhe();
+assert.deepEqual([w.orbs.length, w.orbs[1].canvas === $("opCanvas"), w.orbs[1].canvas !== orb.canvas, w.orbs[1].weg], [2, true, true, 0]);
 """)
 
     def test_aufgaben_nur_ueber_die_vorhandenen_routen(self):
@@ -322,9 +335,8 @@ const lage = () => [$("opPanel").hidden, $("opRoot").dataset.size, w.shell.datas
 assert.deepEqual(lage(), [true, "compact", "compact", false, true]);
 await $("opToggle").feuer("click"); await ruhe();
 assert.deepEqual([...lage(), $("opSize").textContent], [false, "docked", "docked", false, true, "Groß"]);
-// Eigener Orb: er zeichnet nur, solange das Panel offen ist
-const status = w.win.Orb, eigen = [], sc = w.head.children.find((e) => e.src === "/ui/orb.js");
-w.win.Orb = { calm() {}, set() {}, run: (x) => eigen.push(x) }; await sc.feuer("load"); assert.equal(w.win.Orb, status);
+// Eigener Orb: er zeichnet nur, solange das Panel offen ist. Es bleibt bei jedem Wechsel derselbe.
+const eigen = w.orbs[0].lauf;
 $("opText").value = "Frage"; await $("opForm").feuer("submit"); await ruhe();
 await w.sag({ event: "message.delta", delta: "Ant" });
 $("opText").value = "Entwurf"; await $("opKindGeneral").feuer("change");
@@ -334,7 +346,7 @@ await $("opSize").feuer("click");
 assert.deepEqual([...lage(), $("opSize").textContent], [false, "max", "max", true, false, "Andocken"]); bleibt();
 await w.sag({ event: "message.delta", delta: "wort" }); assert.ok($("opLog").textContent.includes("Antwort"), "der Lauf geht weiter");
 await $("opPanel").feuer("keydown", { key: "Escape" });                      // eine Stufe kleiner
-assert.deepEqual(lage(), [false, "docked", "docked", false, true]); bleibt(); assert.equal(eigen.at(-1), true);
+assert.deepEqual(lage(), [false, "docked", "docked", false, true]); bleibt(); assert.deepEqual([eigen.at(-1), w.orbs.length], [true, 1]);
 await $("opPanel").feuer("keydown", { key: "Escape" });
 assert.deepEqual([...lage(), eigen.at(-1), aktiv.id], [true, "compact", "compact", false, true, false, "opToggle"]); bleibt();
 assert.equal(w.rufe.filter((r) => r[0].endsWith("/stop")).length, 0);
@@ -348,6 +360,89 @@ assert.deepEqual([...lage(), $("opSize").hidden], [false, "docked", "docked", fa
 // Abmelden in der großen Ansicht: die Anmeldung muss wieder bedienbar sein
 await $("opSize").feuer("click"); await w.auth("out");
 assert.deepEqual([...lage(), $("opLog").textContent, $("opText").value], [true, "compact", "compact", false, true, "", ""]);
+""")
+
+
+    def test_orb_folgt_der_abgespielten_sprache(self):
+        """Echte Auswertung und echte Abspieluhr, nur Player und Zeichnen sind ersetzt."""
+        self.node(r"""
+const w = browser("de", "microphone=()"), $ = w.$, spieler = [];
+// WAV, 16 Bit: 0,5 s Stille, 0,5 s Ton, 0,5 s Stille
+const rate = 16000, n = rate * 1.5, wav = Buffer.alloc(44 + n * 2);
+wav.write("RIFF", 0); wav.writeUInt32LE(36 + n * 2, 4); wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+wav.writeUInt32LE(rate, 24); wav.writeUInt32LE(rate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(n * 2, 40);
+for (let i = rate / 2; i < rate; i++) wav.writeInt16LE(Math.round(9000 * Math.sin(i * 2 * Math.PI * 180 / rate) + 6000 * Math.sin(i * 2 * Math.PI * 900 / rate)), 44 + i * 2);
+let datei = { size: wav.length, arrayBuffer: async () => wav.buffer.slice(wav.byteOffset, wav.byteOffset + wav.length) }, frei = 0, nr = 0;
+w.win.URL = { createObjectURL: () => "u" + ++nr, revokeObjectURL: () => frei++ };
+w.win.Audio = class { constructor() { this.paused = true; this.ended = false; this.currentTime = 0; this.volume = 1; this.playbackRate = 1; spieler.push(this); }
+  pause() { this.paused = true; } async play() { this.paused = this.ended = false; this.currentTime = 0; } };
+const altesFetch = w.win.fetch;
+w.win.fetch = async (pfad, init) => (pfad === "/api/orb/tts" ? { ok: true, status: 200, blob: async () => datei } : altesFetch(pfad, init));
+O.mount(w.win); await w.auth("in"); await $("opToggle").feuer("click"); await ruhe();
+const orb = w.orbs[0], a = spieler[0], hoere = orb.opt.voice;
+const ende = async () => { a.ended = true; a.paused = true; a.onended(); await ruhe(); };
+assert.deepEqual([spieler.length, hoere()], [1, null], "ohne Wiedergabe bewegt nichts den Orb");
+$("opRead").checked = true;
+const frage = async () => { $("opText").value = "Hallo"; await $("opForm").feuer("submit"); await ruhe(); await w.sag({ event: "run.completed", output: "Antwort" }); };
+await frage();
+assert.deepEqual([a.src, a.paused, orb.states.at(-1), $("opState").textContent, $("opStop").hidden], ["u1", false, "speaking", "Spricht", false]);
+a.currentTime = 0.25; assert.ok(hoere().level < 0.02, "Stille am Anfang bleibt still");
+a.currentTime = 0.75; const laut = hoere(); assert.ok(laut.level > 0.5 && laut.low > 0.3 && laut.mid > 0.2 && laut.high < 0.2, JSON.stringify(laut));
+a.volume = 0.5; assert.ok(Math.abs(hoere().level - laut.level / 2) < 0.06); a.volume = 1;
+a.muted = true; assert.equal(hoere().level, 0); a.muted = false;
+a.paused = true; assert.equal(hoere().level, 0, "Pause"); a.paused = false;
+a.currentTime = 1.4; assert.ok(hoere().level < 0.05, "Stille am Ende");
+await ende();
+assert.deepEqual([hoere(), orb.states.at(-1), frei, $("opStop").hidden], [null, "idle", 1, true]);
+// Stopp mitten im Satz: Ton und Bewegung enden sofort
+await frage(); a.currentTime = 0.75; assert.ok(hoere().level > 0.5);
+await $("opStop").feuer("click"); await ruhe();
+assert.deepEqual([a.paused, hoere(), orb.states.at(-1), frei], [true, null, "idle", 2]);
+// Ist die Datei nicht auswertbar, kaputt oder zu groß, wird trotzdem vorgelesen. Der Orb bleibt dann ruhig.
+for (const x of [{ size: 9, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }, { size: 9, arrayBuffer: async () => { throw new Error("x"); } },
+                 { size: 5e6, arrayBuffer: () => { throw new Error("darf nicht gelesen werden"); } }, {}]) {
+  datei = x; await frage();
+  assert.deepEqual([a.paused, a.src, orb.states.at(-1), hoere()], [false, "u" + nr, "speaking", null]);
+  await ende();
+}
+assert.ok(!$("opLog").textContent.includes("lässt sich nicht abspielen"));
+delete w.win.NuOrbLiving.parseWav; await frage(); assert.equal(a.paused, false); await ende();
+assert.equal(frei, nr, "jede Adresse wird wieder freigegeben");
+""")
+
+    def test_zustaende_nur_aus_echten_aufgaben(self):
+        self.node(r"""
+const w = browser("de", "microphone=()"), $ = w.$, A = "/api/tasks";
+const t = (nr, state, extra) => ({ id: "t_" + nr, title: "Aufgabe " + nr, state, updated_at: nr, ...extra });
+O.mount(w.win); await w.auth("in");
+const neu = async (tasks) => { w.antwort[A] = { tasks }; if (!$("opPanel").hidden) await $("opClose").feuer("click"); await $("opToggle").feuer("click"); await ruhe(); };
+const lage = () => [$("opRoot").dataset.state, $("opState").textContent, $("opTasksBox").hidden];
+assert.equal($("opLink").hidden, true, "vor der ersten Antwort keine Aussage zur Verbindung");
+// Nichts läuft: keine leere Aufgabenliste, der Orb steht frei
+await neu([t(1, "completed"), t(2, "failed")]);
+assert.deepEqual([...lage(), $("opRoot").dataset.view, $("opLink").hidden, $("opLinkText").textContent], ["idle", "Bereit", true, "calm", false, "Verbunden"]);
+// Wartet nur auf den Start, ist pausiert oder gesperrt: sichtbar, aber nicht „in Arbeit“
+await neu([t(1, "queued"), t(2, "paused"), t(3, "running", { locked: true })]);
+assert.deepEqual([...lage(), $("opTasksSum").textContent], ["idle", "Bereit", false, "Aufgaben: 3"]);
+await neu([t(1, "running")]);
+assert.deepEqual([...lage(), $("opTasksSum").textContent, $("opTasksBox").open], ["working", "Eine Aufgabe läuft", false, "Aufgaben: 1 · 1 in Arbeit", false]);
+assert.equal(w.orbs[0].states.at(-1), "working");
+// Wartet etwas auf dich, geht der Weg dorthin sofort auf. Freigaben gibt es weiter nur unter „Aufgaben“.
+await neu([t(1, "running"), t(2, "waiting_for_approval")]);
+assert.deepEqual([...lage(), $("opTasksBox").open, $("opTasksBox").dataset.alert, $("opRoot").dataset.view],
+  ["approval", "Eine Aufgabe wartet auf dich", false, true, "true", "full"]);
+assert.ok($("opTasksSum").textContent.includes("1 wartet auf dich") && $("opTasks").textContent.includes("Freigabe unter Aufgaben prüfen"));
+assert.equal($("opCard").hidden, true);
+// Zugeklappt fragt niemand nach: kein alter Stand am Knopf
+await $("opClose").feuer("click"); assert.equal($("opToggle").dataset.state, "idle");
+// Liste nicht ladbar: keine erfundene Arbeit, aber ein sichtbarer Fehler
+await $("opToggle").feuer("click"); await ruhe();
+w.status[A] = 500; await $("opClose").feuer("click"); await $("opToggle").feuer("click"); await ruhe();
+assert.deepEqual([...lage(), $("opTasksSum").textContent], ["idle", "Bereit", false, "Aufgaben lassen sich nicht laden"]);
+delete w.status[A];
+// Keine Verbindung: das zählt mehr als eine laufende Aufgabe
+w.antwort["/api/orb/status"] = { hermes: false }; await neu([t(1, "running")]);
+assert.deepEqual([lage()[0], $("opLinkText").textContent, $("opLink").dataset.ok], ["offline", "Nicht erreichbar", "false"]);
 """)
 
 
@@ -754,7 +849,7 @@ class Seite(unittest.TestCase):
         pfade = set(re.findall(r'["`](/(?:api|static|ui|internal)[^"`]*)["`]', self.code))
         run = "/api/orb/runs/${encodeURIComponent("
         self.assertEqual(pfade, {
-            "/static/docker/parts/orb-panel.html", "/static/docker/orb-panel.css", "/ui/orb.js",
+            "/static/docker/parts/orb-panel.html", "/static/docker/orb-panel.css",
             "/api/orb/ask", "/api/orb/stt", "/api/orb/tts", "/api/orb/status", "/api/orb/cards",
             run + "job.id)}", run + "job.id)}/stop", run + "job.id)}/events", run + "card.job.id)}/approval",
             "/api/tasks", "/api/tasks/${encodeURIComponent(x.id)}/cancel", "/api/projects"})
@@ -805,17 +900,29 @@ class Seite(unittest.TestCase):
             for teil in regel.split(","):
                 self.assertTrue(teil.strip().startswith(".op"), f"wirkt außerhalb: {teil}")
 
-    def test_orb_ist_der_vorhandene(self):
-        self.assertIn('sc.src = "/ui/orb.js"', self.js)
-        orb = (SRC / "ui/static/orb.js").read_text(encoding="utf-8")
-        self.assertIn('let canvas = document.getElementById("orb");', orb)       # darauf baut loadOrb() auf
-        self.assertIn('canvas.closest("[data-orb]")', orb)
-        for zustand in ("idle", "listening", "thinking", "speaking", "offline", "error"):
-            self.assertRegex(orb, rf"STATES = .*\b{zustand}:")
-        admin = (SRC / "admin/server.py").read_text(encoding="utf-8")
-        self.assertRegex(admin, r'UI_SHARED = \{[^}]*"orb\.js"[^}]*\}')
+    def test_orb_kommt_aus_dem_panel(self):
+        """Ein Baustein für Übersicht und Gespräch. /ui/orb.js bleibt der Orb von Sprachoberfläche, App und Gerät."""
+        seite, admin = (SRC / "admin/static/index.html").read_text(encoding="utf-8"), (SRC / "admin/static/admin.js").read_text(encoding="utf-8")
+        self.assertEqual(seite.count('<script src="/static/orb-living.js"></script>'), 1)
+        self.assertLess(seite.index("/static/orb-living.js"), seite.index("/static/admin.js"))
+        self.assertNotIn("/ui/orb.js", seite + admin + self.js)
+        self.assertEqual(admin.count("NuOrbLiving.create("), 1)
+        self.assertEqual(self.code.count("NuOrbLiving.create("), 1)
+        self.assertIn("orb.js", (SRC / "ui/static/index.html").read_text(encoding="utf-8"))
+        self.assertIn('/ui/orb.css', seite)                                      # Ersatz ohne Grafik
         self.assertIn("doc.body.prepend(", self.js)
         self.assertNotIn('class="orb-wrap"', self.html)                          # moveOrb() des Panels nimmt die erste .orb-wrap
+        # Beide Dateien rechnen mit derselben Canvasgröße
+        living = LIVING.read_text(encoding="utf-8")
+        self.assertIn("EXT = 1.62;", living)
+        self.assertEqual(self.css.count("calc(var(--d) * 1.62)"), 2)
+
+    def test_keine_gespielte_sprechbewegung(self):
+        """Der Orb bewegt sich beim Sprechen nur nach der abgespielten Datei, beim Zuhören nur nach dem echten Pegel."""
+        for verboten in ("Math.sin", "opWave", "op-wave"):
+            self.assertNotIn(verboten, self.js + self.html + self.css, verboten)
+        self.assertEqual(re.findall(r".*Math\.random.*", self.code), re.findall(r".*const key = \(\) =>.*", self.code))   # nur der Ersatz für randomUUID
+        self.assertIn("if (!meter) return 0;", self.code)
 
     def test_eingehaengt_erst_nach_der_anmeldung(self):
         t = (PAGES / "admin-extra.js").read_text(encoding="utf-8")

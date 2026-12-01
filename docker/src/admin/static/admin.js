@@ -261,6 +261,8 @@ window.addEventListener("hashchange", () => show(hashView()));
 function actions(html) { setHTML($("#pageActions"), html); return $("#pageActions"); }
 
 /* ------------------------------------------------------------ Orb + Statuschip */
+// Ohne orb-living.js oder Grafik bleibt der Orb aus orb.css stehen. orb-panel.js schaltet ihn ab, solange er verdeckt ist.
+try { if (window.NuOrbLiving) window.Orb = NuOrbLiving.create($("#orb"), { drawn: (ok) => { shell.dataset.orb = ok ? "canvas" : "css"; } }); } catch { /* CSS-Orb */ }
 function applyStatus(s) {
   lastStatus = s;
   const hermesOn = s.hermes.online, remote = s.mode === "remote", brainOn = remote || s.brain.online;

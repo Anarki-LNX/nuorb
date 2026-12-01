@@ -5,45 +5,76 @@
 .op-toggle:hover, .op-toggle[aria-expanded="true"] { border-color: var(--cyan); }
 .op-ball { width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--cyan);
   background: radial-gradient(circle at 50% 35%, var(--cyan-soft), var(--bg-1) 70%); }
-.op-toggle[data-state="error"] .op-ball, .op-toggle[data-alert="true"] .op-ball { border-color: var(--amber); }
+.op-toggle[data-state="working"] .op-ball { border-color: var(--cyan-soft); background: radial-gradient(circle, var(--cyan), var(--bg-1) 75%); }
+.op-toggle[data-state="error"] .op-ball, .op-toggle[data-state="approval"] .op-ball, .op-toggle[data-alert="true"] .op-ball { border-color: var(--amber); }
 .op-toggle[data-state="offline"] .op-ball { border-color: var(--text-3); }
 .op-badge { display: none; width: 20px; height: 20px; border-radius: 50%; background: var(--amber); color: var(--bg-0); font-weight: 700; line-height: 20px; text-align: center; }
 .op-toggle[data-alert="true"] .op-badge { display: inline-block; }
 
-/* Angedockt: Spalte rechts, der Inhalt des Panels macht dafür Platz (admin.css, --dock-w). Groß: ganzes Fenster. */
-.op-panel { position: fixed; right: 0; top: 0; bottom: 0; z-index: 40; display: flex; flex-direction: column; width: var(--dock-w, 420px);
-  overflow: hidden; border-left: 1px solid var(--line-strong); background: linear-gradient(180deg, var(--bg-2), var(--bg-1) 30%, var(--bg-0)); }
-.op[data-size="max"] .op-panel { left: 0; width: auto; border: 0; padding-bottom: env(safe-area-inset-bottom);
-  background: radial-gradient(55% 45% at 50% 18%, rgba(20, 150, 160, .2), transparent 75%), var(--bg-0); }
-.op-head { display: flex; align-items: center; gap: 8px; flex: none; padding: 10px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-.op-title { flex: 1 1 70px; min-width: 0; }
-.op-head .btn { padding-inline: 9px; }
-.op-title h2 { margin: 0; font-size: 17px; }
-.op-title p { margin: 0; color: var(--text-2); font-size: 13px; }
-.op-orb { --op-d: 124px; order: 5; position: relative; flex: 1 0 100%; width: 100%; height: var(--op-d); }
-.op-orb canvas, .op-orb .orb-css { position: absolute; inset: 0 auto 0 50%; width: var(--op-d); height: var(--op-d); transform: translateX(-50%); }
-.op[data-orb="css"] .op-orb canvas { visibility: hidden; }
-/* Wellen nur, solange der Orb zuhört oder spricht */
-.op-wave { order: 6; flex: 1 0 100%; display: none; align-items: center; justify-content: center; gap: 4px; height: 28px; }
-.op[data-state="listening"] .op-wave, .op[data-state="speaking"] .op-wave { display: flex; }
-.op-wave i { width: 3px; height: 100%; border-radius: 2px; background: var(--cyan); transform: scaleY(.3); animation: op-wave 1s ease-in-out infinite alternate; }
-.op-wave i:nth-child(2n) { animation-delay: -.35s; }
-.op-wave i:nth-child(3n) { animation-delay: -.7s; }
-@keyframes op-wave { to { transform: scaleY(1); } }
+/* Angedockt: Spalte rechts, der Inhalt des Panels macht dafür Platz (admin.css, --dock-w). Groß: ganzes Fenster.
+   --d ist der Durchmesser der Kugel. Das Canvas ist 1,62-mal so groß (EXT in orb-living.js): Platz für Aura und Bewegung.
+   Es liegt hinter allem und fängt nichts ab, darum darf es über seinen Platz hinausragen, ohne etwas zu verschieben. */
+.op-panel { --text: 104px; --d: max(48px, min(236px, 30vh, 100cqh - var(--text))); position: fixed; right: 0; top: 0; bottom: 0; z-index: 40; display: flex; flex-direction: column; width: var(--dock-w, 420px);
+  overflow: hidden; isolation: isolate; border-left: 1px solid var(--line-strong); background: linear-gradient(180deg, var(--bg-2), var(--bg-1) 30%, var(--bg-0)); }
+.op[data-view="full"] .op-panel { --d: min(168px, 20vh); }
+.op[data-size="max"] .op-panel { --d: max(48px, min(620px, 50vh, 100cqh - var(--text))); left: 0; width: auto; border: 0; padding-bottom: env(safe-area-inset-bottom);
+  background: radial-gradient(60% 55% at 50% 42%, rgba(16, 74, 110, .20), transparent 72%), var(--bg-0); }
+.op[data-size="max"][data-view="full"] .op-panel { --d: min(480px, 40vh, 100vh - 440px); }
+/* Freigabe im Gespräch: die Karte geht vor */
+.op[data-size="docked"][data-alert="true"] .op-panel { --d: min(120px, 14vh); }
+.op[data-size="max"][data-view="full"][data-alert="true"] .op-panel { --d: min(300px, 25vh); }
+.op[data-alert="true"] .op-log { flex: 0 0 auto; max-height: 30vh; }
+.op-panel[hidden] { display: none; }
 
-.op-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 12px 14px; }
-.op-status { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.op-head { display: flex; align-items: center; gap: 6px 10px; flex: none; padding: 10px 14px; }
+.op-title { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: .02em; }
+.op-link { display: inline-flex; align-items: center; gap: 7px; margin: 0; color: var(--text-2); font-size: 12.5px; }
+.op-link[hidden] { display: none; }
+.op-link .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green, #4ee6a8); }
+.op-link[data-ok="false"] { color: var(--amber); }
+.op-link[data-ok="false"] .dot { background: var(--amber); }
+.op[data-size="docked"] .op-link:not([data-ok="false"]) span:last-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.op[data-size="docked"] .op-head { flex-wrap: wrap; }
+.op-tools { display: flex; gap: 4px; margin-left: auto; }
+.op-tools .btn { padding-inline: 10px; border-color: transparent; background: none; color: var(--text-2); white-space: nowrap; }
+.op-tools .btn:hover { border-color: var(--line-strong); color: var(--text); }
+.op[data-size="max"] .op-head { padding: 16px 22px 6px; }
+
+.op-stage { position: relative; z-index: -1; flex: none; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 10px 14px 6px; text-align: center; }
+.op-orb { position: relative; flex: none; width: var(--d); height: var(--d); margin-bottom: calc(10px + var(--d) * .05); }
+.op-orb canvas, .op-orb .orb-css { position: absolute; left: 50%; top: 50%; width: calc(var(--d) * 1.62); height: calc(var(--d) * 1.62); transform: translate(-50%, -50%); pointer-events: none; }
+.op-orb .orb-css { width: calc(var(--d) * 1.9); height: calc(var(--d) * 1.9); }
+.op-orb::before { content: ""; position: absolute; inset: 0; border-radius: 50%; }          /* Berührungen nur auf der Kugel */
+.op[data-orb="css"] .op-orb canvas { visibility: hidden; }
+.op[data-state="approval"] .orb-css { --c: 255, 184, 92; }
+.op-state { margin: 0; color: var(--text-2); font-size: 14px; transition: color .6s; }
+.op[data-state="approval"] .op-state { color: var(--amber); }
+.op[data-state="error"] .op-state { color: #ffb3ba; }
+.op-hello { display: none; margin: 0; font: 500 clamp(20px, 2.1vw, 30px)/1.25 "Space Grotesk", sans-serif; letter-spacing: -.01em; }
+.op[data-view="calm"][data-state="idle"] .op-hello { display: block; }
+/* Frei stehend misst sich die Kugel am Platz, der zwischen Kopf und Eingabe wirklich bleibt (cqh der Bühne) */
+.op[data-view="calm"] .op-stage { flex: 1 1 0; min-height: 0; container-type: size; }
+.op[data-view="full"] .op-stage { padding-block: 2px 4px; }
+.op[data-view="full"] .op-orb { margin-bottom: calc(6px + var(--d) * .04); }
+
+.op-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 6px 14px; }
+.op[data-view="calm"] .op-body { flex: none; overflow: visible; }
+.op-status { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
 .op-status .chip { white-space: normal; height: auto; min-height: 26px; }
-.op-log { flex: 1 0 140px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 2px; }
-.op-msg { border: 1px solid var(--line); border-radius: 12px; padding: 8px 11px; background: var(--panel); }
-.op-user { margin-left: 28px; background: var(--panel-hi); }
-.op-tool { border-style: dashed; font-size: 12.5px; }
+.op-log { display: flex; flex-direction: column; gap: 10px; }
+.op-log:not(:empty) { flex: 1 0 120px; overflow-y: auto; padding: 2px; }
+.op-msg { max-width: 94%; align-self: flex-start; border: 1px solid transparent; border-radius: 16px; padding: 8px 14px; }
+.op-ai { border-color: var(--line); background: rgba(12, 32, 44, .55); }
+.op-user { align-self: flex-end; border-color: var(--line); background: var(--panel-hi); }
+.op-sys, .op-tool { color: var(--text-2); font-size: 13px; padding-block: 4px; }
+.op-tool { border-color: var(--line); border-style: dashed; }
 .op-err { border-color: var(--red); }
 .op-who { display: block; font-size: 11.5px; color: var(--text-2); }
 .op-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .op-say { margin-top: 6px; }
 
-.op-card { flex: none; border: 2px solid var(--amber); border-radius: 12px; padding: 12px; background: var(--bg-2); }
+.op-card { flex: none; border: 1px solid var(--amber); border-radius: 16px; padding: 14px; background: linear-gradient(180deg, rgba(255, 181, 71, .08), transparent 60%), var(--bg-2); }
+.op-card[hidden] { display: none; }
 .op-card h3 { color: var(--amber); }
 /* Nichts gekürzt: lange Angaben rollen innerhalb der Karte */
 .op-facts { margin: 0; max-height: 280px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; }
@@ -51,48 +82,105 @@
 .op-facts dd { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .op-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 
-.op-box { flex: none; border-top: 1px solid var(--line); padding-top: 8px; }
-.op-box summary { cursor: pointer; color: var(--cyan-soft); }
+.op-box { flex: none; font-size: 13.5px; }
+.op-box[hidden] { display: none; }
+.op-box summary { width: fit-content; padding: 3px 2px; cursor: pointer; color: var(--text-2); }
+.op-box summary:hover { color: var(--text); }
+.op-box[data-alert="true"] summary { color: var(--amber); }
 .op-box h3 { margin: 8px 0 2px; font-size: 13px; }
-.op-list { margin: 6px 0 0; padding: 0; list-style: none; }
+.op-list { margin: 4px 0 0; padding: 0; list-style: none; }
 .op-list li { padding: 5px 0; overflow-wrap: anywhere; }
 .op-list .warn { color: var(--amber); }
 
-.op-form { flex: none; padding: 10px 14px 12px; border-top: 1px solid var(--line); max-height: 62%; overflow-y: auto; }
-.op-kinds { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
-.op-kind { position: relative; display: flex; align-items: center; justify-content: center; min-height: 46px; padding: 6px 8px; border: 1px solid var(--line);
-  border-radius: 12px; background: var(--panel); color: var(--text-2); text-align: center; font-size: 13.5px; line-height: 1.25; cursor: pointer; }
-.op-kind input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
-.op-kind:hover { border-color: var(--line-strong); }
-.op-kind:has(input:checked) { border-color: var(--cyan); background: var(--panel-hi); color: var(--text); font-weight: 600; }
+/* Eine zusammenhängende Eingabe: Text, bei Bedarf das Projekt, darunter Art und Knöpfe */
+.op-form { flex: none; padding: 6px 14px 12px; max-height: 62%; overflow-y: auto; }
+.op-bar { border: 1px solid var(--line-strong); border-radius: 22px; padding: 6px 8px 8px; background: rgba(8, 24, 34, .82);
+  transition: border-color .25s, box-shadow .25s; }
+.op-bar:focus-within { border-color: var(--cyan); box-shadow: 0 0 0 1px rgba(50, 215, 225, .25), 0 8px 40px rgba(20, 130, 170, .16); }
+.op-bar > .op-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.op-bar textarea { display: block; width: 100%; min-height: 56px; max-height: 32vh; resize: none; field-sizing: content; padding: 10px 12px 6px; border: 0; background: none; color: var(--text); font-size: 15.5px; }
+.op-bar textarea:focus, .op-bar textarea:focus-visible { border: 0; outline: 0; box-shadow: none; }                             /* der Rahmen der ganzen Eingabe zeigt den Fokus */
+.op-bar textarea::placeholder { color: var(--text-2); opacity: 1; }
+.op-project { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 4px 12px 8px; }
+.op-project[hidden] { display: none; }
+.op-project .op-label { color: var(--text-2); font-size: 13px; }
+.op-project select { flex: 1 1 180px; width: auto; max-width: 340px; min-height: 38px; margin: 0; }
+.op-warn { flex-basis: 100%; margin: 0; color: var(--amber); font-size: 13px; }
+.op-warn:empty { display: none; }
+.op-tray { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.op-kinds { display: flex; gap: 2px; padding: 3px; border-radius: 999px; background: rgba(120, 190, 215, .08); }
+.op-kind { position: relative; display: flex; align-items: center; min-height: 34px; padding: 0 12px; border-radius: 999px;
+  color: var(--text-2); font-size: 13px; line-height: 1.15; text-align: center; cursor: pointer; transition: background .25s, color .25s; }
+.op-kind input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.op-kind:hover { color: var(--text); }
+.op-kind:has(input:checked) { background: rgba(50, 215, 225, .17); color: var(--text); box-shadow: inset 0 0 0 1px rgba(50, 215, 225, .5); }
 .op-kind:has(input:focus-visible) { outline: 2px solid var(--cyan); outline-offset: 2px; }
-.op-form .op-note { margin: 6px 0 8px; color: var(--text-2); font-size: 13px; }
-.op-form .op-warn { color: var(--amber); font-size: 13px; }
-.op-form .op-warn:empty { display: none; }
-.op-form select { margin-bottom: 4px; }
-.op-label { display: block; margin: 6px 0 4px; color: var(--text-2); font-size: 13px; }
-.op-form textarea { display: block; width: 100%; min-height: 54px; resize: vertical; padding: 8px 10px; border: 1px solid var(--line-strong);
-  border-radius: 10px; background: var(--bg-0); }
-.op-check { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; }
-.op-form p { margin: 4px 0 0; }
+.op-kind:has(input:disabled) { opacity: .5; }
+.op-go { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.op-go .btn { min-height: 40px; border-radius: 999px; padding-inline: 18px; }
+.op-go .btn[hidden] { display: none; }
+.op-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 16px; padding: 8px 12px 0; color: var(--text-2); font-size: 12.5px; }
+.op-foot p { margin: 0; }
+.op-foot p[hidden] { display: none; }
+.op-check { display: flex; align-items: center; gap: 7px; margin: 0; min-height: 28px; color: inherit; font-size: inherit; cursor: pointer; }
+.op-foot p:first-child { flex: 1 1 200px; }
+.op-foot p:last-child { flex-basis: 100%; }
 .op :focus-visible, .op-toggle:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
 
-/* Große Ansicht: Orb in der Mitte, darunter Gespräch und Eingabe in lesbarer Breite */
-.op[data-size="max"] .op-head { justify-content: flex-end; border: 0; padding: 14px 20px 0; }
-.op[data-size="max"] .op-orb { --op-d: min(34vh, 330px); }
-.op[data-size="max"] .op-body, .op[data-size="max"] .op-form { width: min(880px, 100%); margin-inline: auto; }
-.op[data-size="max"] .op-form { border: 0; }
-
-/* Schmal oder niedrig: größere Tippflächen, kleinerer Orb */
-@media (max-width: 560px) {
-  .op[data-size="max"] .op-head { padding: 8px 12px 0; }
-  .op[data-size="max"] .op-orb { --op-d: 120px; }
-  .op-panel .btn { min-height: 44px; }
-  .op-form textarea { font-size: 16px; }   /* sonst zoomt iOS beim Schreiben */
-  .op-form { max-height: 60%; }
+/* Große Ansicht: Orb in der Mitte, Gespräch und Eingabe in lesbarer Breite. Alles andere tritt zurück. */
+.op[data-size="max"] .op-body, .op[data-size="max"] .op-form { width: min(860px, 100%); margin-inline: auto; }
+.op[data-size="max"] .op-form { padding-bottom: 18px; }
+.op[data-size="max"][data-view="calm"] .op-body { flex-direction: row; justify-content: center; gap: 26px; }
+@media (max-height: 800px) {
+  .op[data-size="max"] .op-head { padding-block: 8px 0; }
+  .op-bar textarea { min-height: 44px; }
+  .op-form { padding-top: 2px; }
+  .op[data-size="max"] .op-form { padding-bottom: 8px; }
+  .op-stage { padding-block: 4px; gap: 2px; }
+  .op-hello { font-size: 20px; }
 }
-@media (max-height: 620px) {
-  .op .op-orb, .op[data-size="max"] .op-orb { --op-d: 64px; }
-  .op-log { flex-basis: 110px; }
+/* Breit, aber niedrig: Gespräch neben dem Orb, damit beides Platz hat */
+@media (max-height: 800px) and (min-width: 1181px) {
+  .op[data-size="max"][data-view="full"] .op-panel { --d: min(460px, 58vh, 34vw); display: grid; grid-template: auto minmax(0, 1fr) auto / 46% minmax(0, 1fr); }
+  .op[data-size="max"][data-view="full"] .op-head { grid-column: 1 / -1; }
+  .op[data-size="max"][data-view="full"] .op-stage { grid-column: 1; grid-row: 2 / 4; }
+  .op[data-size="max"][data-view="full"] .op-body { grid-column: 2; padding-right: 26px; margin: 0; }
+  .op[data-size="max"][data-view="full"] .op-form { grid-column: 2; max-height: none; padding-right: 26px; margin: 0; }
+}
+
+/* Handy und Tablet: größere Tippflächen, der Orb richtet sich nach der Breite */
+@media (max-width: 1180px) {
+  .op[data-size="max"] .op-panel { --d: max(48px, min(440px, 44vh, 62vw, 100cqh - var(--text))); }
+  .op[data-size="max"][data-view="full"] .op-panel { --d: max(72px, min(340px, 27vh, 56vw, 100vh - 620px)); }
+  .op[data-size="max"][data-view="full"][data-alert="true"] .op-panel { --d: max(64px, min(220px, 14vh)); }
+}
+@media (max-width: 560px) {
+  .op[data-size="max"] .op-head { flex-wrap: wrap; padding: 10px 12px 0; }
+  .op-tools .btn { padding-inline: 8px; }
+  .op-panel .btn { min-height: 44px; }
+  .op-form { padding-inline: 10px; }
+  .op-kinds { flex: 1 1 100%; }
+  .op-kind { flex: 1 1 auto; justify-content: center; min-height: 44px; padding: 0 7px; }
+  .op-go { flex: 1 1 auto; }
+  .op-go .btn { flex: 1 1 auto; }
+  .op-bar textarea { font-size: 16px; }   /* sonst zoomt iOS beim Schreiben */
+  .op-check { min-height: 44px; }
+}
+/* Sehr niedrig (Handy quer): Orb links, alles andere rechts */
+@media (max-height: 560px) and (min-width: 561px) {
+  .op[data-size="max"] .op-panel, .op[data-size="max"][data-view="full"] .op-panel { --d: min(54vh, 25vw); display: grid; grid-template: auto minmax(130px, 1fr) auto / 36% minmax(0, 1fr); overflow-y: auto; }
+  .op[data-size="max"] .op-head { grid-column: 1 / -1; padding-block: 4px; }
+  .op[data-size="max"] .op-stage { grid-column: 1; grid-row: 2 / 4; }
+  .op[data-size="max"] .op-hello { font-size: 16px; }
+  .op[data-size="max"] .op-body, .op[data-size="max"] .op-form { grid-column: 2; margin: 0; }
+  .op[data-size="max"] .op-body { overflow-y: auto; }
+  .op[data-size="max"] .op-form { max-height: none; }
+}
+@media (max-height: 700px) and (max-width: 560px) {                        /* kleines Handy: der Platz gehört Orb und Eingabe */
+  .op .op-panel { --text: 56px; }
+  .op[data-size="max"][data-view][data-state] .op-hello { display: none; }
+  .op[data-view="full"] .op-panel { overflow-y: auto; }              /* alles bleibt erreichbar, auch eine Freigabe */
+  .op[data-view="full"] .op-body { flex: 1 0 auto; min-height: 210px; }
+  .op[data-view="full"] .op-form { max-height: none; }
 }
 @media (prefers-reduced-motion: reduce) { .op * { animation: none !important; transition: none !important; scroll-behavior: auto; } }
