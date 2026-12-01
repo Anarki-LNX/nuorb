@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
-<meta name="theme-color" content="#040507">
+<meta name="theme-color" content="#02090d">
 <title>Admin</title>
 <link rel="icon" href="/ui/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/ui/tokens.css">
@@ -15,7 +15,8 @@
 <body>
 <div class="bg" aria-hidden="true"></div>
 
-<div id="shell" data-orb="css" data-state="idle" data-auth="unknown">
+<div id="shell" data-orb="css" data-state="idle" data-auth="unknown" data-mode="standard">
+  <button class="skip" id="skip" type="button">Zum Inhalt</button>
   <aside class="side">
     <div class="side-head">
       <div class="orb-wrap" title="Systemzustand">
@@ -25,11 +26,11 @@
       <div class="side-brand">
         <div class="brand"><span class="brand-mark"></span><span class="brand-word" data-brand data-noi18n></span></div>
         <div class="brand-sub">Verwaltung</div>
-        <div class="brand-row"><div class="chip" id="chipBrain" data-ok=""><span class="dot"></span><span>Prüfe …</span></div><div class="lang-toggle" role="group" aria-label="Sprache · Language" data-langtoggle data-noi18n><button type="button" data-lang="de">DE</button><button type="button" data-lang="en">EN</button></div></div>
       </div>
     </div>
     <nav class="nav" id="nav" aria-label="Bereiche"></nav>
     <div class="side-foot">
+      <div class="chip" id="chipBrain" data-ok=""><span class="dot"></span><span>Prüfe …</span></div>
       <button class="btn ghost small" id="btnLogout" type="button">Abmelden</button>
       <span class="muted mono" id="clock"></span>
       <div class="muted small server-name" data-server data-noi18n></div>
@@ -37,6 +38,12 @@
   </aside>
 
   <main class="main" id="main" tabindex="-1">
+    <div class="topbar">
+      <div class="lang-toggle" role="group" aria-label="Sprache · Language" data-langtoggle data-noi18n><button type="button" data-lang="de">DE</button><button type="button" data-lang="en">EN</button></div>
+      <div class="seg" role="group" aria-label="Ansicht" title="Ändert nur die Darstellung, keine Rechte" data-modetoggle>
+        <button type="button" data-setmode="standard">Standard</button><button type="button" data-setmode="expert">Experte</button></div>
+      <div id="orbSlot" class="orb-entry"></div>
+    </div>
     <header class="page-head">
       <div>
         <div class="eyebrow" id="pageEyebrow"></div>
@@ -45,6 +52,7 @@
       </div>
       <div class="page-actions" id="pageActions"></div>
     </header>
+    <nav class="tabs" id="pageTabs" aria-label="Einstellungen" hidden></nav>
     <div id="banner" class="banner" hidden></div>
     <section id="view" class="view" aria-live="polite"></section>
   </main>

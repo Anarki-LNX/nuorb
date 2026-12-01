@@ -121,7 +121,10 @@ class RunnerLauf(unittest.TestCase):
         self.assertNotIn(("stop", "run_1"), fake.calls)
         lauf(r, 1)
         self.assertIn(("stop", "run_1"), fake.calls)
-        self.assertEqual(store.get(tid)["state"], "cancelled")
+        self.assertEqual((store.get(tid)["state"], nt.cancelling(store.get(tid))), ("paused", True), "der Run läuft noch")
+        fake.runs["run_1"]["events"].append({"event": "run.cancelled"})
+        lauf(r, 1)
+        self.assertEqual((store.get(tid)["state"], store.get(tid)["run_active"]), ("cancelled", False))
 
     def test_start_wiederanlauf_und_reconcile(self):
         store, fake, r = neu()
@@ -157,7 +160,7 @@ class Dienst(unittest.TestCase):
                                    device_known=lambda d: d == DEV)
 
     def test_quelle_und_erzeugter_schluessel(self):
-        res = self.svc.create("admin", {"title": "T", "prompt": "P"})
+        res = self.svc.create("admin", {"title": "T", "prompt": "P", "kind": "general"})
         self.assertEqual(res["task"]["created_by"], "admin")
         src = self.svc.source_for_device(DEV)
         with self.assertRaises(nt.TaskNotFound):            # fremde Aufgabe (des Admins): für das Gerät nicht da
@@ -171,7 +174,7 @@ class Dienst(unittest.TestCase):
         self.assertIn((src, f"Aufgabe angelegt: {tid} T"), self.audit)
 
     def test_freigabe_mit_bindungsfeld(self):
-        tid = self.svc.create("admin", {"title": "T", "prompt": "P"})["task"]["id"]
+        tid = self.svc.create("admin", {"title": "T", "prompt": "P", "kind": "general"})["task"]["id"]
         lauf(self.r, 1)
         self.assertEqual(self.store.get(tid)["state"], "waiting_for_approval")
         with self.assertRaises(nt.TaskError):
@@ -183,7 +186,7 @@ class Dienst(unittest.TestCase):
 
     def test_freigabe_ohne_runner_abgelehnt(self):
         svc = ta.TasksService(self.store, ta.TaskRunner(nt.TaskStore(self.store.root), self.fake))
-        tid = self.svc.create("admin", {"title": "T", "prompt": "P"})["task"]["id"]
+        tid = self.svc.create("admin", {"title": "T", "prompt": "P", "kind": "general"})["task"]["id"]
         lauf(self.r, 1)
         with self.assertRaises(ta.NotOwner):
             svc.command("admin", tid, "approval", {"choice": "once"})
@@ -194,7 +197,7 @@ class Dienst(unittest.TestCase):
                 self.svc.source_for_device(d)
 
     def test_quarantaene(self):
-        tid = self.svc.create("admin", {"title": "T", "prompt": "P", "key": "q-1"})["task"]["id"]
+        tid = self.svc.create("admin", {"title": "T", "prompt": "P", "key": "q-1", "kind": "general"})["task"]["id"]
         with self.assertRaises(nt.InvalidTransition):
             self.svc.command("admin", tid, "quarantine", {"confirm": True})   # nicht gesperrt
         (self.store.root / tid / "state.json").write_text("{}")
@@ -210,7 +213,7 @@ class Dienst(unittest.TestCase):
         self.assertFalse((self.store.root / tid).exists())
         self.assertEqual(len(list((self.store.root / "quarantine").glob("*.json"))), 1, "Index mit verschoben")
         self.assertNotIn(tid, [t["id"] for t in self.store.list()])
-        neu_tid = self.svc.create("admin", {"title": "T", "prompt": "P", "key": "q-1"})["task"]["id"]
+        neu_tid = self.svc.create("admin", {"title": "T", "prompt": "P", "key": "q-1", "kind": "general"})["task"]["id"]
         self.assertNotEqual(neu_tid, tid)
 
     def test_eingaben(self):
@@ -236,7 +239,7 @@ class CodingBereich(unittest.TestCase):
     def test_projekt_und_filter(self):
         a = self.svc.create("admin", {"title": "A", "prompt": "p", "project": self.P1})["task"]["id"]
         self.svc.create("admin", {"title": "B", "prompt": "p", "project": self.P2})
-        self.svc.create("admin", {"title": "C", "prompt": "p"})
+        self.svc.create("admin", {"title": "C", "prompt": "p", "kind": "general"})
         self.assertEqual([t["id"] for t in self.svc.list(self.P1)["tasks"]], [a])
         self.assertEqual(len(self.svc.list()["tasks"]), 3)
         with self.assertRaises(nt.TaskNotFound):
@@ -252,17 +255,17 @@ class CodingBereich(unittest.TestCase):
         store = nt.TaskStore(self.store.root, default_budget={"max_tokens": 5000})
         svc = ta.TasksService(store, None)
         self.assertEqual(svc.list()["default_budget"]["max_tokens"], 5000)
-        self.assertEqual(svc.create("admin", {"title": "t", "prompt": "p"})["task"]["budget"]["max_tokens"], 5000)
+        self.assertEqual(svc.create("admin", {"title": "t", "prompt": "p", "kind": "general"})["task"]["budget"]["max_tokens"], 5000)
 
     def test_freigabekarte_mit_werkzeug_und_argumenten(self):
-        tid = self.svc.create("admin", {"title": "t", "prompt": "p"})["task"]["id"]
+        tid = self.svc.create("admin", {"title": "t", "prompt": "p", "kind": "general"})["task"]["id"]
         lauf(self.r, 1)
         pa = self.store.get(tid)["pending_approval"]
         self.assertEqual((pa["tool"], pa["args"], pa["command"], pa["pattern_key"]),
                          ("terminal", "rm -r build", "rm -r build", "rm_recursive"))
 
     def test_diff(self):
-        tid = self.svc.create("admin", {"title": "t", "prompt": "p"})["task"]["id"]
+        tid = self.svc.create("admin", {"title": "t", "prompt": "p", "kind": "general"})["task"]["id"]
         self.assertIsNone(self.svc.detail(tid)["task"]["diff"])
         self.store.record_diff(tid, "--- a/x\n+++ b/x\n" + "+\"zeile\"\n" * 20000, source="git")
         d = self.svc.detail(tid)
@@ -287,7 +290,7 @@ class FreigabeAbgleich(unittest.TestCase):
                                                "execution_generation": 4, "command": "rm -r x"}]])
         self.r.start(thread=False)
         self.svc = ta.TasksService(self.store, self.r, device_info=lambda d: {"coding": True} if d == DEV else None)
-        self.tid = self.svc.create(f"device:{DEV}", {"title": "t", "prompt": "p"})["task"]["id"]
+        self.tid = self.svc.create(f"device:{DEV}", {"title": "t", "prompt": "p", "kind": "general"})["task"]["id"]
         lauf(self.r, 1)
         self.assertEqual(self.store.get(self.tid)["state"], "waiting_for_approval")
         app = FastAPI()
@@ -338,13 +341,13 @@ class FreigabeAbgleich(unittest.TestCase):
             self.assertEqual(r.status_code, 400, body)
         self.assertEqual(self.post({"decision": "deny", "choice": "deny", "request_id": "p7",
                                     "idempotency_key": "g", "key": "g"}).status_code, 200, "gleiche Werte sind kein Widerspruch")
-        r = self.c.post("/api/tasks", json={"title": "t", "prompt": "p", "idempotency_key": "x", "key": "y"})
+        r = self.c.post("/api/tasks", json={"title": "t", "prompt": "p", "idempotency_key": "x", "key": "y", "kind": "general"})
         self.assertEqual(r.status_code, 400)
 
     def test_idempotency_key_bei_anderen_befehlen(self):
-        r = self.c.post("/api/tasks", json={"title": "t2", "prompt": "p", "idempotency_key": "neu-1"})
+        r = self.c.post("/api/tasks", json={"title": "t2", "prompt": "p", "idempotency_key": "neu-1", "kind": "general"})
         tid = r.json()["task"]["id"]
-        self.assertTrue(self.c.post("/api/tasks", json={"title": "t2", "prompt": "p", "key": "neu-1"}).json()["replayed"])
+        self.assertTrue(self.c.post("/api/tasks", json={"title": "t2", "prompt": "p", "key": "neu-1", "kind": "general"}).json()["replayed"])
         self.c.post(f"/api/tasks/{tid}/pause", json={"idempotency_key": "pz-1"})
         self.assertIn("pz-1", self.store.get(tid)["commands"])
 
@@ -363,11 +366,11 @@ class Routen(unittest.TestCase):
 
     def test_admin_ablauf(self):
         c = self.c
-        r = c.post("/api/tasks", json={"title": "T", "prompt": "P", "key": "k-r1"})
+        r = c.post("/api/tasks", json={"title": "T", "prompt": "P", "key": "k-r1", "kind": "general"})
         self.assertEqual(r.status_code, 200, r.text)
         tid = r.json()["task"]["id"]
-        self.assertTrue(c.post("/api/tasks", json={"title": "T", "prompt": "P", "key": "k-r1"}).json()["replayed"])
-        self.assertEqual(c.post("/api/tasks", json={"title": "X", "prompt": "P", "key": "k-r1"}).status_code, 409)
+        self.assertTrue(c.post("/api/tasks", json={"title": "T", "prompt": "P", "key": "k-r1", "kind": "general"}).json()["replayed"])
+        self.assertEqual(c.post("/api/tasks", json={"title": "X", "prompt": "P", "key": "k-r1", "kind": "general"}).status_code, 409)
         self.assertIn(tid, [t["id"] for t in c.get("/api/tasks").json()["tasks"]])
         d = c.get(f"/api/tasks/{tid}?limit=5").json()
         self.assertEqual((d["task"]["state"], d["events"][0]["type"]), ("queued", "task.created"))
@@ -383,7 +386,7 @@ class Routen(unittest.TestCase):
 
     def test_gesperrt_423_und_quarantaene(self):
         c = self.c
-        tid = c.post("/api/tasks", json={"title": "T", "prompt": "P"}).json()["task"]["id"]
+        tid = c.post("/api/tasks", json={"title": "T", "prompt": "P", "kind": "general"}).json()["task"]["id"]
         (self.store.root / tid / "events.jsonl").write_text("kaputt\n")
         self.assertEqual(c.get(f"/api/tasks/{tid}").status_code, 423)
         self.assertEqual(c.post(f"/api/tasks/{tid}/cancel", json={}).status_code, 423)
@@ -480,7 +483,7 @@ class FreigabePK7(unittest.TestCase):
         self.r.start(thread=False)
         self.pol = FakePolicy([self.ITEM] if items is None else items, fail)
         self.svc = ta.TasksService(self.store, self.r, device_info=lambda d: {"coding": True} if d == DEV else None, policy=self.pol)
-        self.tid = self.svc.create(f"device:{DEV}", {"title": "T", "prompt": "P"})["task"]["id"]
+        self.tid = self.svc.create(f"device:{DEV}", {"title": "T", "prompt": "P", "kind": "general"})["task"]["id"]
         lauf(self.r, 1)
         self.assertEqual(self.store.get(self.tid)["state"], "waiting_for_approval")
 
@@ -631,7 +634,7 @@ class FreigabeVorschau(unittest.TestCase):
                                {"event": "approval.request", "prompt_id": "p1", "pattern_key": "plugin_rule:nuorb:t:-:1"}]])
         r.start(thread=False)
         svc = ta.TasksService(store, r)
-        tid = svc.create("admin", {"title": "T", "prompt": "P"})["task"]["id"]
+        tid = svc.create("admin", {"title": "T", "prompt": "P", "kind": "general"})["task"]["id"]
         lauf(r, 1)
         pa = store.get(tid)["pending_approval"]
         self.assertEqual(pa["tool"], "terminal")

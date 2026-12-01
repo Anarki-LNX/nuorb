@@ -8,6 +8,8 @@ import json
 import os
 import sys
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from _lade import APP, lade, temp_ordner
 
@@ -223,6 +225,145 @@ class Diffs(unittest.TestCase):
         self.assertLessEqual(len(t["diff"]["text"]), nt.MAX_DIFF)
 
 
+class WegErzwingen(unittest.TestCase):
+    """T10 (Auftrag 004): Coding-Aufgaben laufen nur mit gültigem Projekt und nur über das Coding-Gateway."""
+    MIT, OHNE = "d_aaaaaaaaaaaa", "d_bbbbbbbbbbbb"      # Gerät mit und ohne Recht „coding“
+
+    def aufbau(self, **kw):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        self.rechte = {self.MIT: {"coding": True}, self.OHNE: {}}
+        self.store, self.fv, self.fc, self.r = neu([[{"event": "run.completed"}] for _ in range(6)],
+                                                   [[{"event": "run.completed"}] for _ in range(6)], **kw)
+        self.r.may_code = lambda source: ta.may_code(source, self.rechte.get)
+        self.svc = ta.TasksService(self.store, self.r, device_info=self.rechte.get,
+                                   project_known=ta._project_checker(get_project))
+        app = FastAPI()
+        app.router.routes[0:0] = ta.build_routes(lambda: self.svc)
+        self.c = TestClient(app)
+
+    def post(self, geraet=None, **mehr):
+        _n[0] += 1
+        body = {"title": "t", "prompt": "p", "idempotency_key": f"weg-{_n[0]}", **mehr}
+        if geraet:
+            return self.c.post("/internal/tasks", json=body, headers={"x-nuorb-device": geraet})
+        return self.c.post("/api/tasks", json=body)
+
+    def starts(self):
+        return [len([c for c in f.calls if c[0] == "start"]) for f in (self.fv, self.fc) if f is not None]
+
+    def test_ohne_oder_mit_ungueltigem_projekt_wird_nichts_angelegt(self):
+        self.aufbau()
+        for wer in (None, self.MIT):      # Panel (auch direkt, ohne WebUI) und Gerät mit Coding-Recht
+            for body, status, code in (({}, 400, "project_required"), ({"kind": "coding"}, 400, "project_required"),
+                                       ({"kind": "coding", "project": None}, 400, "project_required"),
+                                       ({"kind": "coding", "project": ""}, 400, None), ({"project": "../x"}, 400, None),
+                                       ({"project": ["x"]}, 400, None), ({"project": "p_00000000000000ff"}, 404, None),
+                                       ({"project": P_ARCH}, 404, None), ({"kind": "shell"}, 400, None),
+                                       ({"kind": ["coding"]}, 400, None), ({"kind": ""}, 400, None),
+                                       ({"kind": "general", "project": P_SBX}, 400, None)):
+                a = self.post(wer, **body)
+                self.assertEqual(a.status_code, status, (wer, body, a.text))
+                if code:
+                    self.assertEqual(a.json().get("code"), code)
+                    self.assertIn("Wähle zuerst ein Projekt", a.json()["detail"])
+        lauf(self.r)
+        self.assertEqual((self.store.list(), self.starts()), ([], [0, 0]))
+
+    def test_geraet_ohne_recht_nur_allgemeine_aufgaben(self):
+        self.aufbau()
+        self.assertEqual(self.post(self.OHNE, project=P_SBX).status_code, 403)
+        self.assertEqual(self.post(self.OHNE, kind="coding", project=P_SBX).status_code, 403)
+        self.assertEqual(self.post(self.OHNE, kind="coding").json()["code"], "project_required")
+        a = self.post(self.OHNE)      # ältere App ohne kind
+        self.assertEqual((a.status_code, a.json()["task"]["kind"]), (200, "general"))
+        lauf(self.r)
+        self.assertEqual(self.starts(), [1, 0])
+
+    def test_gueltiges_projekt_nur_coding_allgemein_nur_sprache(self):
+        self.aufbau()
+        coding = self.post(kind="coding", project=P_SBX).json()["task"]["id"]
+        alt = self.post(project=P_SBX).json()["task"]["id"]      # ohne kind: Das Projekt sagt es schon
+        allg = self.post(kind="general").json()["task"]["id"]
+        lauf(self.r, 8)
+        self.assertEqual([(self.store.get(x)["run_route"], self.store.get(x)["state"]) for x in (coding, alt, allg)],
+                         [("coding", "completed"), ("coding", "completed"), ("voice", "completed")])
+        self.assertEqual(self.starts(), [1, 2])
+        for weg, body in (("continue", {"prompt": "x"}), ("fork", {"title": "f", "prompt": "x"})):
+            a = self.c.post(f"/api/tasks/{allg}/{weg}", json=body)
+            self.assertEqual((a.status_code, a.json()["task"]["kind"]), (200, "general"), a.text)
+            lauf(self.r, 3)
+
+    def test_ohne_coding_gateway_kein_ausweichen(self):
+        for kw in ({"coding_on": False}, {"ready": lambda: False}):
+            self.aufbau(**kw)
+            tid = self.post(kind="coding", project=P_SBX).json()["task"]["id"]
+            lauf(self.r)
+            t = self.store.get(tid)
+            self.assertEqual((t["state"], t["attempt"], t["run_route"], t["blocked"]), ("queued", 0, None, ta.CODING_NOT_SET))
+            self.assertEqual(sum(self.starts()), 0)
+        self.aufbau()
+        tid = self.post(kind="coding", project=P_SBX).json()["task"]["id"]
+        for grund in ("Dienst aus", RuntimeError("unlesbar")):
+            with mock.patch.object(self.r, "coding_blocked", side_effect=[grund] * 9):
+                lauf(self.r)
+            self.assertEqual((self.store.get(tid)["state"], self.starts()), ("queued", [0, 0]))
+        lauf(self.r)
+        self.assertEqual((self.store.get(tid)["run_route"], self.starts()), ("coding", [0, 1]))
+
+    def test_projekt_verschwindet_nach_dem_anlegen(self):
+        self.aufbau()
+        tid = self.post(project=P_SBX).json()["task"]["id"]
+        for falsch in (mock.Mock(side_effect=KeyError("weg")), lambda pid: None,
+                       lambda pid: {**PROJECTS[P_SBX], "archived": True}, lambda pid: PROJECTS[P_LOCAL],
+                       lambda pid: {**PROJECTS[P_SBX], "path": "../x"}, None):
+            with mock.patch.object(self.r, "project_get", falsch):
+                lauf(self.r)
+            t = self.store.get(tid)
+            self.assertEqual((t["state"], bool(t["blocked"]), self.starts()), ("queued", True, [0, 0]), falsch)
+
+    def test_recht_wird_vor_jedem_start_geprueft(self):
+        self.aufbau()
+        tid = self.post(self.MIT, project=P_SBX).json()["task"]["id"]
+        for eintrag in ({}, {"coding": False}, {"coding": "true"}, None):      # entzogen, falscher Typ, entkoppelt
+            self.rechte[self.MIT] = eintrag
+            lauf(self.r)
+            t = self.store.get(tid)
+            self.assertEqual((t["state"], t["blocked"], self.starts()), ("queued", ta.NO_RIGHT, [0, 0]), eintrag)
+        with mock.patch.object(self.r, "may_code", side_effect=ta.Unavailable("Liste kaputt")):
+            lauf(self.r)
+        self.assertEqual((self.store.get(tid)["state"], self.starts()), ("queued", [0, 0]))
+        self.rechte[self.MIT] = {"coding": True}
+        lauf(self.r)
+        self.assertEqual((self.store.get(tid)["state"], self.starts()), ("completed", [0, 1]))
+        self.assertEqual([ta.may_code(x, self.rechte.get) for x in ("admin", None, "", "runner", "device:unbekannt")],
+                         [True, False, False, False, False])
+
+    def test_alte_aufgaben_ohne_projekt(self):
+        # Bis 8134692 stand bei jeder Aufgabe kind=coding, auch bei allgemeinen
+        self.aufbau()
+        with self.store.acting_as("admin"):
+            tid = self.store.create("alt", "p", kind="coding").task["id"]
+        lauf(self.r)
+        t = self.store.get(tid)
+        self.assertEqual((t["state"], t["blocked"], t["run_route"], self.starts()), ("queued", ta.NO_PROJECT, None, [0, 0]))
+        self.assertEqual(self.c.post(f"/api/tasks/{tid}/cancel", json={}).json()["task"]["state"], "cancelled")
+        for weg, body in (("continue", {"prompt": "x"}), ("fork", {"title": "f", "prompt": "x"})):
+            a = self.c.post(f"/api/tasks/{tid}/{weg}", json=body)
+            self.assertEqual((a.status_code, a.json().get("code")), (400, "project_required"), weg)
+        self.assertEqual((len(self.store.list()), self.fv.calls, self.fc.calls), (1, [], []))
+
+    def test_letzte_grenze_im_speicher(self):
+        # Auch wer den Adapter direkt aufruft, bekommt nie den anderen Weg
+        self.aufbau()
+        for kind, project, falsch in (("coding", P_SBX, "voice"), ("coding", None, "voice"), ("general", None, "coding"),
+                                      ("general", P_SBX, "voice"), ("shell", None, "voice")):
+            tid = self.store.create("t", "p", kind=kind, project=project).task["id"]
+            with self.assertRaises(nt.TaskError):
+                self.r.adapter.start(tid, route=falsch)
+            self.assertEqual((self.store.get(tid)["state"], self.starts()), ("queued", [0, 0]), (kind, project))
+
+
 class Konfiguration(unittest.TestCase):
     def _conf(self, data, key_text=None, key_name="coding.env"):
         _n[0] += 1
@@ -264,6 +405,112 @@ class Konfiguration(unittest.TestCase):
         self.assertEqual(ta.read_key_file(str(d / "k4")), "", "Symlink wird nicht gefolgt")
         self.assertEqual(ta.read_key_file("relativ/pfad"), "")
         self.assertEqual(ta.read_key_file(None), "")
+
+    @unittest.skipIf(os.geteuid() == 0, "root darf jeden Ordner lesen, siehe nächster Test")
+    def test_schluessel_hinter_nur_durchgehbarem_ordner(self):
+        # Auftrag 003: /opt/coding ist 0711 (durchgehen ja, auflisten nein). Der Schlüssel dahinter muss lesbar sein.
+        _n[0] += 1
+        base = T / f"durch{_n[0]}"
+        gw = base / "gateway"
+        gw.mkdir(parents=True)
+        (gw / "api.key").write_text("API_SERVER_KEY=abcdefghijklmnop1234\n")
+        os.symlink(gw, base / "umweg")
+        base.chmod(0o111)
+        self.addCleanup(base.chmod, 0o700)
+        with self.assertRaises(PermissionError):
+            os.listdir(base)
+        self.assertEqual(ta.read_key_file(str(gw / "api.key")), "abcdefghijklmnop1234")
+        self.assertEqual(ta.read_key_file(str(base / "umweg/api.key")), "", "auch beim Durchgehen keinem Symlink folgen")
+        self.assertEqual(ta.read_key_file(str(gw / "api.key/x")), "", "eine Datei ist kein Ordner")
+        gw.chmod(0o600)   # ohne Durchgehrecht gibt es auch keinen Schlüssel
+        self.addCleanup(gw.chmod, 0o700)
+        self.assertEqual(ta.read_key_file(str(gw / "api.key")), "")
+
+    @unittest.skipUnless(os.geteuid() == 0, "braucht root (läuft im Image)")
+    def test_schluessel_mit_echten_benutzern(self):
+        # Wie prepare(): root 0711 / root:nuorb 0750 / root:nuorb 0640. Nur die Gruppe nuorb kommt an den Schlüssel.
+        import tempfile
+        nuorb_g, fremd = 54321, 54322
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            base.chmod(0o711)
+            gw = base / "gateway"
+            gw.mkdir()
+            os.chown(gw, 0, nuorb_g)
+            gw.chmod(0o750)
+            key = gw / "api.key"
+            key.write_text("API_SERVER_KEY=abcdefghijklmnop1234\n")
+            os.chown(key, 0, nuorb_g)
+            key.chmod(0o640)
+
+            def als(uid: int, gid: int) -> int:
+                pid = os.fork()
+                if pid == 0:
+                    code = 9
+                    try:
+                        os.setgroups([])
+                        os.setgid(gid)
+                        os.setuid(uid)
+                        code = 0 if ta.read_key_file(str(key)) == "abcdefghijklmnop1234" else 1
+                    finally:
+                        os._exit(code)
+                return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            self.assertEqual(als(54320, nuorb_g), 0, "der Panel-Benutzer liest den Schlüssel")
+            self.assertEqual(als(fremd, fremd), 1, "hermes, hermescode und andere nicht")
+
+    def test_overlay_bringt_den_coding_weg_mit(self):
+        # Auftrag 003: niemand schreibt tasks.json. Mit aktivem Overlay gilt der Weg, den prepare() anlegt.
+        import nuorb_coding as nc
+        soll = (f"http://127.0.0.1:{nc.PORT}", nc.KEY_FILE)
+
+        def weg(d):
+            cfg = ta.load_config(d)
+            return cfg["coding_gateway_url"], cfg["coding_key_file"]
+        leer = T / "conf-ohne-tasks-json"
+        leer.mkdir()
+        with mock.patch.object(nc, "enabled", return_value=True):
+            self.assertEqual(weg(leer), soll)
+            self.assertEqual(weg(self._conf({"notify_titles": False})), soll)
+            self.assertEqual(weg(self._conf({"coding_gateway_url": None})), (None, None), "ausdrücklich aus")
+            self.assertEqual(weg(self._conf({"coding_gateway_url": "http://127.0.0.1:19643"})),
+                             ("http://127.0.0.1:19643", None), "Eigenes nie mit Vorgaben mischen")
+            kaputt = self._conf({})
+            (kaputt / "tasks.json").write_text("{kaputt")
+            self.assertEqual(weg(kaputt), (None, None), "unlesbar: Coding bleibt aus")
+            t, _ = ta.coding_transport(ta.load_config(leer))
+            self.assertTrue(callable(t.listener_check) and callable(t.peer_check), "beide Prüfungen bleiben an")
+        with mock.patch.object(nc, "enabled", return_value=False):
+            self.assertEqual(weg(leer), (None, None), "ohne Overlay kein Coding")
+
+    def test_gateway_lauscht_noch_nicht_dann_wartet_die_aufgabe(self):
+        # Auftrag 003: kurz nach dem Start lauscht noch niemand. Die Aufgabe wartet und läuft danach von selbst an.
+        grund = ["nothing listens, key not sent"]
+        _n[0] += 1
+        d = T / f"wartet{_n[0]}"
+        d.mkdir()
+        fc = nt.FakeTransport([[{"event": "run.completed"}]])
+        fc.port, fc.listener_check = 8643, lambda port: grund[0] if port == 8643 else "falscher Port"
+        store = nt.TaskStore(d / "tasks")
+        r = ta.TaskRunner(store, nt.FakeTransport(), coding_transport=fc, project_get=get_project,
+                          coding_ready=lambda: True, coding_blocked=ta.coding_wait_reason(fc, str(d / "keine-marke")))
+        r.start(thread=False)
+        tid = store.create("t", "p", project=P_SBX).task["id"]
+        for _ in range(2):
+            lauf(r)
+            t = store.get(tid)
+            self.assertEqual((t["state"], t["attempt"], fc.calls), ("queued", 0, []))
+            self.assertIn("nothing listens", t["blocked"])
+        grund[0] = "is held by uid 10000, expected 10020: key not sent"
+        lauf(r)
+        self.assertEqual((store.get(tid)["state"], fc.calls), ("queued", []), "fremder Lauscher: kein Start")
+        grund[0] = None
+        lauf(r)
+        self.assertEqual(len([c for c in fc.calls if c[0] == "start"]), 1)
+        self.assertEqual(store.get(tid)["state"], "completed")
+        marke = d / "marke"
+        marke.write_text("kein Proxy-Token")
+        self.assertEqual(ta.coding_wait_reason(fc, str(marke))(), "kein Proxy-Token", "die Marke des Dienstes gilt weiter")
+        self.assertIsNone(ta.coding_wait_reason(None, str(d / "keine-marke"))())
 
     def test_lauscher_wird_vor_jedem_schluessel_geprueft(self):
         # Review Gate D G2: der Transport zum Coding-Gateway hat immer eine Lauscherprüfung (Besitzer hermescode)

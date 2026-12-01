@@ -19,7 +19,7 @@
 #
 # Options for scripted use (all optional, --help lists them): --yes, --ctid,
 # --hostname, --cores, --ram, --disk, --storage, --bridge, --ip, --gw, --vlan,
-# --lang, --llm, --ports.
+# --lang, --llm, --ports, --coding, --registry.
 set -Eeuo pipefail
 
 REPO="Anarki-LNX/nuorb"
@@ -48,6 +48,8 @@ VLAN=""
 NU_LANG=""
 LLM=""
 PORTS="8443,8444"
+CODING=0
+REGISTRY=""
 YES=0
 
 # ------------------------------------------------------------------ output
@@ -89,6 +91,10 @@ NuOrb on Proxmox VE: create a NuOrb LXC container, or update one.
   --llm URL          local language model server (Ollama or OpenAI compatible),
                      e.g. http://192.168.1.50:11434 (default: choose later in the setup)
   --ports UI,ADMIN   ports of the app and the admin panel (default: 8443,8444)
+  --coding           also install coding (isolated sandbox and proxy). With update: add it
+                     to this container. An update keeps coding as it is. Needs up to 2 GB
+                     more memory and about 1 GB more disk
+  --registry NAME    where the images come from: ghcr (default) or dockerhub
   --help
 EOF
 }
@@ -116,10 +122,16 @@ while [ $# -gt 0 ]; do
     --vlan) need_arg "$@"; VLAN="$2"; shift ;;
     --llm|--ollama) need_arg "$@"; LLM="$2"; shift ;;
     --ports) need_arg "$@"; PORTS="$2"; shift ;;
+    --coding) CODING=1 ;;
+    --registry) need_arg "$@"; REGISTRY="$2"; shift ;;
     *) die "$(t "Unknown option: $1" "Unbekannte Option: $1")" "$(usage)" ;;
   esac
   shift
 done
+case "$REGISTRY" in ""|ghcr|dockerhub) ;; *) die "--registry ghcr|dockerhub" ;; esac
+MORE_ARGS=()   # passed on to install.sh (install and update)
+[ "$CODING" = 1 ] && MORE_ARGS+=(--coding)
+[ -n "$REGISTRY" ] && MORE_ARGS+=(--registry "$REGISTRY")
 if [ -n "$NU_LANG" ]; then
   case "$NU_LANG" in de|en) UL="$NU_LANG" ;; *) die "--lang de|en" ;; esac
 fi
@@ -381,7 +393,7 @@ install_nuorb() {   # install_nuorb ID IP
   run "$(t "Copying install.sh" "install.sh kopieren")" pct push "$1" "$WORK/install.sh" /root/nuorb-install.sh --perms 0700
   local rel=(); [ -n "$RELEASE" ] && rel=(--release "$RELEASE")
   if ! pct exec "$1" -- env HOME=/root bash /root/nuorb-install.sh --yes --no-firewall --lang "$NU_LANG" --ip "$2" --llm "$llm" \
-      --ports "$PORTS" "${rel[@]}" 2>&1 | tee -a "$LOG" | screen; then
+      --ports "$PORTS" "${rel[@]}" "${MORE_ARGS[@]}" 2>&1 | tee -a "$LOG" | screen; then
     die "$(t "install.sh failed in container $1. Log:" "install.sh ist in Container $1 fehlgeschlagen. Log:") $LOG"
   fi
   pct exec "$1" -- rm -f /root/nuorb-install.sh >/dev/null 2>&1 || true
@@ -392,7 +404,7 @@ summary() {   # summary ID
   ip=$(ct_ip "$id"); ip=${ip:-<IP>}
   ui=$(pct exec "$id" -- sed -n 's/^NUORB_UI_PORT_PUBLIC=//p' /root/nuorb/.env 2>/dev/null | tail -n 1 || true); ui=${ui:-8443}
   admin=$(pct exec "$id" -- sed -n 's/^NUORB_ADMIN_PORT_PUBLIC=//p' /root/nuorb/.env 2>/dev/null | tail -n 1 || true); admin=${admin:-8444}
-  code=$(pct exec "$id" -- docker exec nuorb cat /opt/data/nuorb/admin/setup-code.txt 2>/dev/null || true)
+  code=$(pct exec "$id" -- /usr/local/bin/nuorb-setup-code 2>/dev/null || true)
   pct set "$id" --description "NuOrb, self-hosted voice assistant. Admin panel: https://${ip}:${admin} · App: https://${ip}:${ui} · Update: type update in the container. ${GITHUB}" >/dev/null 2>&1 || true
   printf '\n%s' "$B$G"
   printf '  ══════════════════════════════════════════════════════════════\n'
@@ -444,7 +456,7 @@ cmd_install() {
     printf '%-11s %s\n' "Container" "${CTID} (${CT_HOSTNAME}), Debian 12, $(t "unprivileged" "unprivilegiert"), nesting, keyctl"
     printf '%-11s %s\n' "$(t "Resources" "Ressourcen")" "${CORES} $(t "cores" "Kerne"), ${RAM} MB RAM, ${DISK} GB $(t "on" "auf") ${STORAGE}"
     printf '%-11s %s\n' "$(t "Network" "Netz")" "${BRIDGE}, ${NET_IP}${GW:+, gw $GW}${VLAN:+, VLAN $VLAN}"
-    printf '%-11s %s\n' "NuOrb" "$(t "language" "Sprache") ${NU_LANG}, $(t "ports" "Ports") ${PORTS/,//}, $(t "brain" "Gehirn") ${LLM:-$(t "choose in the setup" "in der Einrichtung wählen")}"
+    printf '%-11s %s\n' "NuOrb" "$(t "language" "Sprache") ${NU_LANG}, $(t "ports" "Ports") ${PORTS/,//}, $(t "brain" "Gehirn") ${LLM:-$(t "choose in the setup" "in der Einrichtung wählen")}$([ "$CODING" = 1 ] && echo ", Coding" || true)"
   )
   if [ "$WT" = 1 ]; then
     yesno "$(t "Create the NuOrb container?" "NuOrb-Container anlegen?")" "$text" 13 || { t "Nothing changed." "Nichts geändert."; echo; exit 0; }
@@ -495,13 +507,15 @@ cmd_update() {
     run "$(t "Starting container $id" "Container $id starten")" pct start "$id"
     wait_network "$id"
   fi
-  if ! pct exec "$id" -- test -x /usr/local/bin/update; then
+  # Also refresh the tools of containers from before v0.7.8: their nuorb-setup-code and nuorb-reset-password
+  # look in the old folder only
+  if ! pct exec "$id" -- test -x /usr/local/bin/update || ! pct exec "$id" -- grep -q nuorb-state /usr/local/bin/nuorb-reset-password; then
     setup_ct "$id"
   fi
   printf '\n## %s  update in %s\n' "$(date '+%F %T')" "$id" >> "$LOG"
   local lang_arg=()
   [ -n "$NU_LANG" ] && lang_arg=(--lang "$NU_LANG")
-  pct exec "$id" -- env NUORB_RELEASE="$RELEASE" /usr/local/bin/update "${lang_arg[@]}" 2>&1 | tee -a "$LOG" | screen \
+  pct exec "$id" -- env NUORB_RELEASE="$RELEASE" /usr/local/bin/update "${lang_arg[@]}" "${MORE_ARGS[@]}" 2>&1 | tee -a "$LOG" | screen \
     || die "$(t "Update failed in container $id. Log:" "Update in Container $id fehlgeschlagen. Log:") $LOG"
   summary "$id"
 }

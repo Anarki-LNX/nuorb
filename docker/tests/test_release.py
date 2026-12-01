@@ -230,7 +230,9 @@ FAKE_DOCKER = r'''#!/usr/bin/env bash
 echo "$*" >> "$FAKE_LOG"
 vol() { [ -n "${FAKE_VOLS:-}" ] || { [ -z "${FAKE_NO_STATE:-}" ] || case "$1" in *_state) return 1 ;; esac; return 0; }; [ -e "$FAKE_VOLS/$1" ]; }
 case "$*" in
-  *"config --images"*) echo "ghcr.io/anarki-lnx/nuorb:$(sed -n 's/^NUORB_VERSION=//p' .env 2>/dev/null | tail -1)" ;;
+  "compose config")   # wie Compose: alle Dienste, NuOrb nicht zuerst
+    v=$(sed -n 's/^NUORB_VERSION=//p' .env 2>/dev/null | tail -1)
+    printf 'name: nuorb\nservices:\n  egress:\n    image: ghcr.io/anarki-lnx/nuorb-egress:%s\n  nuorb:\n    environment:\n      image: falsch\n    image: ghcr.io/anarki-lnx/nuorb:%s\n  sandbox:\n    image: ghcr.io/anarki-lnx/nuorb-sandbox:%s\nvolumes:\n  nuorb:\n    image: falsch\n' "$v" "$v" "$v" ;;
   *"ps -q"*) echo abc123 ;;
   "image inspect"*|*" pull "*) [ -z "${FAKE_NO_IMAGE:-}" ] || exit 1 ;;
   "run "*)
@@ -265,7 +267,7 @@ class ImageDigest(unittest.TestCase):
         self.d = Path(temp_ordner("imgpin"))
         (self.d / ".env").write_text("NUORB_VERSION=0.7.8\nNUORB_IMAGE_DIGEST=\n")
         _ersatz.schreibe(self.d / "docker", '#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG"\ncase "$*" in\n'
-                         '  *"config --images"*) echo "${FAKE_REF:-ghcr.io/anarki-lnx/nuorb:0.7.8}" ;;\n'
+                         '  "compose config") printf "services:\\n  egress:\\n    image: %s\\n  nuorb:\\n    image: %s\\n" "${FAKE_EGRESS:-x/falsch:1}" "${FAKE_REF:-ghcr.io/anarki-lnx/nuorb:0.7.8}" ;;\n'
                          '  "image inspect"*) printf \'%s\\n\' $FAKE_DIGESTS ;;\nesac\n')
         (self.d / "gh").write_text(FAKE_GH)
         (self.d / "gh").chmod(0o755)
@@ -343,12 +345,12 @@ class ImageDigest(unittest.TestCase):
         self.assertIn("has no digest", r.stderr)
 
     def test_compose_haengt_den_digest_an(self):
-        zeile = next(z for z in (DOCKER / "compose.yaml").read_text().splitlines() if "anarki-lnx/nuorb" in z and "image:" in z)
-        self.assertEqual(zeile.strip(), "image: ghcr.io/anarki-lnx/nuorb:${NUORB_VERSION:-latest}${NUORB_IMAGE_DIGEST:-}")
+        zeile = next(z for z in (DOCKER / "compose.yaml").read_text().splitlines() if "image:" in z and "/nuorb:" in z)
+        self.assertEqual(zeile.strip(), "image: ${NUORB_REGISTRY:-ghcr.io/anarki-lnx}/nuorb:${NUORB_VERSION:-latest}${NUORB_IMAGE_DIGEST:-}")
         text = INSTALL.read_text()
         start = text[text.index("start() {"):]
-        self.assertLess(start.index('set_env NUORB_IMAGE_DIGEST ""'), start.index("dc pull --quiet nuorb"))
-        self.assertLess(start.index("dc pull --quiet nuorb"), start.index("&& pin_image"))
+        self.assertLess(start.index('set_env NUORB_IMAGE_DIGEST ""'), start.index('dc pull --quiet "${svcs[@]}"'))
+        self.assertLess(start.index('dc pull --quiet "${svcs[@]}"'), start.index("&& pin_image"))
         self.assertLess(start.index("&& pin_image"), start.index("dc up -d"))
 
 

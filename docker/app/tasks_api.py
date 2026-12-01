@@ -15,9 +15,12 @@ Prozess den Befehl gab). Hermes-Zugang wie das übrige Panel: HERMES_URL und API
 Routen (noch keine Panel-Seite, die kommt mit dem Coding-Bereich):
   Admin (Sitzung, CSRF über X-NuOrb wie alle Panel-Routen):
     GET  /api/tasks                       Liste (gesperrte mit Grund)
-    POST /api/tasks                       anlegen {title, prompt, budget?, key?}
+    POST /api/tasks                       anlegen {title, prompt, kind?, project?, budget?, key?}; kind: coding (mit
+                                          Projekt) oder general (ohne), Vorgabe siehe TasksService._check_target
     GET  /api/tasks/{id}                  Details mit Ereignissen (?limit=)
     POST /api/tasks/{id}/cancel|pause     {key?}
+        cancel mit aktivem Run: erst paused mit „cancelling“: true (nicht fortsetzbar, offene Freigaben ungültig),
+        cancelled erst mit dem Ende des Runs. Ist das Ende nicht bestätigt, failed mit Grund cancel_unknown.
     POST /api/tasks/{id}/resume           {key?, acknowledge_unknown?}
     POST /api/tasks/{id}/approval         {choice: once|deny, key?}
     POST /api/tasks/{id}/answer           {answer, request_id, execution_generation?, key?}
@@ -40,6 +43,7 @@ import json
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -66,6 +70,11 @@ class ApprovalUnbound(nt.TaskError):
 
 class ArgsTooLarge(ApprovalUnbound):
     """Der Policy-Dienst hält die vollen Argumente nicht vor: keine Vorschau, keine Freigabe."""
+
+
+class ProjectRequired(nt.TaskError):
+    """Coding-Aufgabe ohne Projekt (400, T10). Sie wird nicht angelegt und läuft nie über das Sprach-Gateway."""
+    code = "project_required"
 
 
 class TooMany(nt.TaskError):
@@ -109,7 +118,13 @@ def log(msg: str) -> None:
 
 
 # ------------------------------------------------------------------ Runner
+# Gilt ein gestoppter Run weiter als aktiv: nach so vielen Sekunden bei Hermes nachfragen und notfalls erneut stoppen
+STOP_RETRY_S = 15.0
 CODING_NOT_SET = "Coding-Gateway nicht eingerichtet"
+KINDS = ("coding", "general")
+NO_PROJECT = ("Coding-Aufgabe ohne Projekt: Sie startet nicht. Wähle zuerst ein Projekt und lege die Aufgabe "
+              "dort an.")
+NO_RIGHT = "Das Gerät, das diese Aufgabe angelegt hat, darf keine Coding-Aufgaben starten (Geräterecht „coding“)"
 CODING_BLOCKED = "/run/nuorb/coding-blocked"   # Grund vom s6-Dienst nuorb-coding-gw (z. B. kein Proxy-Token)
 
 
@@ -127,8 +142,8 @@ _REL = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
 
 class TaskRunner:
-    """Weg je Aufgabe: ohne Projekt über das Sprach-Gateway (transport). Mit Projekt vom Typ sandbox über das
-    Coding-Gateway (coding_transport) mit Arbeitsordner /workspace/<projekt-pfad>. Fehlt das Coding-Gateway (oder sein
+    """Weg je Aufgabe (nuorb_tasks.needs_coding): nur ausdrücklich allgemeine Aufgaben ohne Projekt laufen über das
+    Sprach-Gateway (transport). Alle anderen brauchen ein Projekt vom Typ sandbox und laufen nur über das Coding-Gateway (coding_transport) mit Arbeitsordner /workspace/<projekt-pfad>. Fehlt das Coding-Gateway (oder sein
     Schlüssel), bleibt die Aufgabe queued mit Grund „Coding-Gateway nicht eingerichtet“. local und remote werden noch
     nicht ausgeführt (ebenfalls queued mit Grund)."""
 
@@ -136,10 +151,12 @@ class TaskRunner:
                  max_parallel: int = 1, local_provider: bool = True,
                  coding_transport: nt.RunsTransport | None = None, coding_ready: Callable[[], bool] | None = None,
                  project_get: Callable[[str], dict] | None = None,
-                 coding_blocked: Callable[[], str | None] | None = None, loop_limits: dict | None = None):
+                 coding_blocked: Callable[[], str | None] | None = None, loop_limits: dict | None = None,
+                 may_code: Callable[[str | None], bool] | None = None):
         self.store = store
         self.coding_ready = coding_ready or (lambda: coding_transport is not None)
         self.coding_blocked = coding_blocked or coding_block_reason
+        self.may_code = may_code or (lambda source: True)   # ohne Prüfer (Tests): jede Quelle. Das Panel setzt ihn immer
         self.project_get = project_get
         self.adapter = nt.HermesRunsAdapter(store, transport, local_provider=local_provider, loop_limits=loop_limits,
                                             transports={"coding": coding_transport} if coding_transport else None)
@@ -150,7 +167,7 @@ class TaskRunner:
         self._halt = threading.Event()
         self._thread: threading.Thread | None = None
         self._pumps: dict[str, threading.Thread] = {}
-        self._stopped: set[str] = set()       # Runs, für die schon ein Stop geschickt wurde
+        self._stopped: dict[str, float] = {}  # Run, für den schon ein Stopp geschickt wurde → nächste Prüfung
         self._mu = threading.Lock()
 
     # ---------------- Lock
@@ -240,9 +257,13 @@ class TaskRunner:
                 tid, st = t["id"], t["state"]
                 try:
                     if t["run_active"] and t.get("run_id") and st not in nt.ACTIVE:
-                        if t["run_id"] not in self._stopped:   # pausiert/abgebrochen (auch aus anderem Prozess)
-                            self._stopped.add(t["run_id"])
-                            self.adapter._stop_run(t)
+                        due, now = self._stopped.get(t["run_id"]), time.monotonic()
+                        if due is None or now >= due:   # pausiert/abgebrochen (auch aus anderem Prozess)
+                            self._stopped[t["run_id"]] = now + STOP_RETRY_S
+                            if due is None:
+                                self.adapter._stop_run(t)
+                            else:                       # immer noch aktiv: nachfragen, notfalls erneut stoppen
+                                self.adapter.check_stopped(tid)
                         self._pump(tid)                        # Ende des Runs noch abholen
                     elif st in nt.ACTIVE:
                         task, stop = self.store.tick(tid)
@@ -286,23 +307,31 @@ class TaskRunner:
         return route, workdir, blocked
 
     def _plan(self, task: dict) -> tuple[str, str | None, str | None]:
+        if not nt.needs_coding(task):
+            return "voice", None, None
+        # Ab hier nur noch das Coding-Gateway oder gar kein Start, nie das Sprach-Gateway (T10)
         pid = task.get("project")
         if not pid:
-            return "voice", None, None
+            return "coding", None, NO_PROJECT
+        try:   # vor jedem Lauf: Das Recht kann seit dem Anlegen entzogen oder das Gerät entkoppelt worden sein
+            if not self.may_code(task.get("created_by")):
+                return "coding", None, NO_RIGHT
+        except Exception:   # noqa: BLE001  Geräteliste nicht lesbar: nicht starten
+            return "coding", None, "Coding-Recht des Geräts gerade nicht prüfbar"
         if self.project_get is None:
-            return "voice", None, "Projektliste nicht verfügbar"
+            return "coding", None, "Projektliste nicht verfügbar"
         try:
             p = self.project_get(pid)
         except Exception:   # unbekannt, Registry gesperrt: nicht starten (fail closed)
-            return "voice", None, "Projekt unbekannt oder nicht lesbar"
+            return "coding", None, "Projekt unbekannt oder nicht lesbar"
         if not isinstance(p, dict) or p.get("archived"):
-            return "voice", None, "Projekt archiviert oder unbekannt"
+            return "coding", None, "Projekt archiviert oder unbekannt"
         kind = p.get("kind")
         if kind != "sandbox":
-            return "voice", None, f"Projektart {kind} wird noch nicht ausgeführt"
+            return "coding", None, f"Projektart {kind} wird noch nicht ausgeführt"
         path = p.get("path")
         if not isinstance(path, str) or not _REL.fullmatch(path) or any(x in (".", "..") for x in path.split("/")):
-            return "voice", None, "Projektordner ungültig"
+            return "coding", None, "Projektordner ungültig"
         try:
             ready = bool(self.coding_ready())
         except Exception:
@@ -409,7 +438,7 @@ class TasksService:
         task = self.store.own_links(task, source)
         out = (flt or self.filters()).task({**task, "loop": nt.loop_info(task)}, output_limit=nt.MAX_OUTPUT_TAIL,
                                            running=task["state"] in nt.ACTIVE)
-        return {**out, "budget_not_enforced": list(nt.NOT_ENFORCED)}
+        return {**out, "cancelling": nt.cancelling(task), "budget_not_enforced": list(nt.NOT_ENFORCED)}
 
     def source_for_device(self, did: Any) -> str:
         if not isinstance(did, str) or not DEVICE_RE.fullmatch(did) or self.device_info(did) is None:
@@ -418,12 +447,30 @@ class TasksService:
 
     def can_code(self, source: str) -> bool:
         """Admin immer; ein Gerät nur mit Recht „coding“ in devices.json (Panel, Geräte-Seite)."""
-        if source == "admin":
-            return True
-        if not source.startswith("device:"):
-            return False
-        info = self.device_info(source.split(":", 1)[1])
-        return isinstance(info, dict) and info.get("coding") is True
+        return may_code(source, self.device_info)
+
+    def _check_target(self, source: str, kind: Any, project: Any) -> str:
+        """Art einer neuen Aufgabe prüfen (Anlegen, Weiterführen, Abzweigen), bevor etwas gespeichert wird (T10).
+        Ohne Angabe gilt „coding“, wenn es ein Projekt gibt oder die Quelle Coding-Aufgaben starten darf. Wer das darf,
+        muss eine allgemeine Aufgabe also ausdrücklich mit kind: general anlegen. Ein Gerät ohne dieses Recht kann nur
+        allgemeine Aufgaben anlegen."""
+        if kind is None:
+            kind = "coding" if project is not None or self.can_code(source) else "general"
+        if kind not in KINDS:
+            raise nt.TaskError("kind: coding oder general")
+        if project is not None and (not isinstance(project, str) or not nt.PROJECT_ID.fullmatch(project)):
+            raise nt.TaskError("ungültige Projekt-ID")
+        if kind == "general":
+            if project is not None:
+                raise nt.TaskError("Eine allgemeine Aufgabe (kind: general) hat kein Projekt")
+            return kind
+        if project is None:
+            raise ProjectRequired(NO_PROJECT)
+        if not self.can_code(source):
+            raise PermissionError("Projekt-Aufgaben nur im Admin-Panel oder mit dem Geräterecht „coding“")
+        if not self.project_known(project):
+            raise nt.TaskNotFound("Projekt unbekannt oder archiviert")
+        return kind
 
     def _own(self, source: str, tid: str) -> dict:
         """Aufgabe für diese Quelle. Ein Gerät sieht nur eigene (created_by); fremde, gesperrte (Besitzer nicht
@@ -495,7 +542,7 @@ class TasksService:
         raw = self._own(source, tid)
         flt = self.filters()
         task = self._public(raw, flt, source)
-        task["label"] = nt.LABELS_DE[task["state"]]
+        task["label"] = nt.label_de(raw)
         events = flt.events(self._own_events(raw, self.store.events(tid, limit), source), raw.get("actions") or {})
         return {"task": task, "events": events, "filtered": rd.filtered([task, events])}
 
@@ -550,16 +597,10 @@ class TasksService:
             raise nt.TaskError(f"prompt: 1 bis {nt.MAX_PROMPT} Zeichen")
         budget = self._request_budget(body.get("budget"), _key(body))
         project = body.get("project")
-        if project is not None:
-            if not isinstance(project, str) or not nt.PROJECT_ID.fullmatch(project):
-                raise nt.TaskError("ungültige Projekt-ID")
-            if not self.can_code(source):
-                raise PermissionError("Projekt-Aufgaben nur im Admin-Panel oder mit dem Geräterecht „coding“")
-            if not self.project_known(project):
-                raise nt.TaskNotFound("Projekt unbekannt oder archiviert")
+        kind = self._check_target(source, body.get("kind"), project)
         self._limit_check(source, _key(body))
         with self.store.acting_as(source):
-            res = self.store.create(title.strip(), prompt, budget=budget, key=_key(body), project=project)
+            res = self.store.create(title.strip(), prompt, budget=budget, key=_key(body), project=project, kind=kind)
         if not res.replayed:
             self.audit(source, f"Aufgabe angelegt: {res.task['id']} {self.filters().text(title.strip())[:60]}")
         self._wake()
@@ -738,6 +779,7 @@ class TasksService:
                 raise nt.TaskError("title: 1 bis 200 Zeichen")
             if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > nt.MAX_PROMPT:
                 raise nt.TaskError(f"prompt: 1 bis {nt.MAX_PROMPT} Zeichen")
+            self._check_target(source, task["kind"], task["project"])   # vor dem Kopieren der Sitzung bei Hermes
             seq = body.get("from_seq")
             key = key or "srv-fork-" + __import__("secrets").token_hex(10)
             self._limit_check(source, key)   # Abzweigen legt eine Aufgabe an: gleiche Grenzen
@@ -776,8 +818,7 @@ class TasksService:
         ack = body.get("acknowledge_unknown", False)
         if not isinstance(ack, bool):
             raise nt.TaskError("acknowledge_unknown muss true/false sein")
-        if task.get("project") and not self.project_known(task["project"]):
-            raise nt.TaskNotFound("Projekt unbekannt oder archiviert")
+        self._check_target(source, task["kind"], task["project"])
         key = key or "srv-continue-" + __import__("secrets").token_hex(10)
         self._limit_check(source, key)
         with self.store.acting_as(source):
@@ -1097,7 +1138,10 @@ def load_config(conf_dir: Path) -> dict:
        "coding_key_file": "/pfad/zur/datei",        API_SERVER_KEY des Coding-Profils (Zeile KEY oder API_SERVER_KEY=KEY)
        "notify_titles": false,                      Titel im Ereignisstrom weglassen (Vorgabe true)
        "loop": {"repeat_warn": 8, "repeat_pause": 25, …}}  Grenzen der Schleifenerkennung, 0 = aus (nuorb_task_loops)
+    Steht keiner der beiden coding_-Einträge darin (auch ohne Datei) und ist das Sandbox-Overlay aktiv, gilt der Weg,
+    den nuorb_coding.prepare anlegt. Eigene Einträge werden nie mit dieser Vorgabe gemischt (null schaltet Coding aus).
     Fehler: Vorgaben, ohne Coding-Gateway."""
+    import nuorb_coding as nc
     import nuorb_fsops as fs
     out: dict[str, Any] = {"default_budget": dict(nt.DEFAULT_BUDGET), "coding_gateway_url": None, "coding_key_file": None,
            "limits": dict(DEFAULT_LIMITS), "retention_days": DEFAULT_RETENTION_DAYS,
@@ -1117,6 +1161,8 @@ def load_config(conf_dir: Path) -> dict:
             out["coding_gateway_url"] = url.strip().rstrip("/")
         if isinstance(kf, str) and kf.startswith("/"):
             out["coding_key_file"] = kf
+        if "coding_gateway_url" not in d and "coding_key_file" not in d and nc.enabled():
+            out["coding_gateway_url"], out["coding_key_file"] = f"http://127.0.0.1:{nc.PORT}", nc.KEY_FILE
         out["loop"] = nt.loops.normalize_limits(d.get("loop"))
         if "notify_titles" in d:   # alles außer true schaltet ab (der Titel kann sensibel sein)
             out["notify_titles"] = d["notify_titles"] is True
@@ -1144,7 +1190,7 @@ def read_key_file(path: str | None) -> str:
         return ""
     parent, name = os.path.split(path)
     try:
-        dfd = fs.open_dir(parent or "/")
+        dfd = fs.open_dir(parent or "/", search=True)   # /opt/coding ist 0711: durchgehen ja, auflisten nein
         try:
             raw = fs.read_at(dfd, name, 4096)
         finally:
@@ -1207,6 +1253,17 @@ def coding_transport(cfg: dict, listener_check: Callable[[int], str | None] | No
     return t, lambda: bool(read_key_file(kf))
 
 
+def coding_wait_reason(t: nt.RunsTransport | None, path: str = CODING_BLOCKED) -> Callable[[], str | None]:
+    """Sperrgrund vor dem Start (Auftrag 003): Marke des Dienstes, sonst die Lauscherprüfung des Transports. Solange das
+    Gateway nach einem (Neu-)Start noch nicht lauscht, bleibt die Aufgabe queued statt mit submit_unknown zu enden. Vor
+    dem Senden des Schlüssels prüft der Transport weiterhin selbst."""
+    check, port = getattr(t, "listener_check", None), getattr(t, "port", None)
+
+    def why() -> str | None:
+        return coding_block_reason(path) or (check(port) if check else None)
+    return why
+
+
 def _device_info(adm) -> Callable[[str], dict | None]:
     """Eintrag des Geräts aus devices.json (nur name, platform, coding) oder None (nicht gekoppelt, keine Datei). Ist die
     Datei nicht lesbar oder beschädigt: Unavailable (503), das ist kein „nicht gekoppelt“. Erlaubt ist in beiden Fällen
@@ -1224,6 +1281,16 @@ def _device_info(adm) -> Callable[[str], dict | None]:
             return None
         return {"name": v.get("name"), "platform": v.get("platform"), "coding": v.get("coding") is True}
     return info
+
+
+def may_code(source: str | None, device_info: Callable[[str], dict | None]) -> bool:
+    """Darf diese Quelle Coding-Aufgaben starten? Admin ja, ein Gerät nur mit Recht „coding“, alles andere nein."""
+    if source == "admin":
+        return True
+    if not isinstance(source, str) or not source.startswith("device:"):
+        return False
+    info = device_info(source.split(":", 1)[1])
+    return isinstance(info, dict) and info.get("coding") is True
 
 
 def _device_known(adm) -> Callable[[str], bool]:
@@ -1260,11 +1327,13 @@ def service(adm, start_runner: bool = False, project_get: Callable[[str], dict] 
             transport = nt.HttpTransport(getattr(adm, "HERMES_URL", "http://127.0.0.1:8642"),
                                          key=lambda: adm.env_value("API_SERVER_KEY"))
             ctrans, cready = coding_transport(cfg)
+            info = _device_info(adm)
             runner = TaskRunner(store, transport, coding_transport=ctrans, coding_ready=cready, project_get=project_get,
-                                loop_limits=cfg["loop"])
+                                coding_blocked=coding_wait_reason(ctrans), loop_limits=cfg["loop"],
+                                may_code=lambda source: may_code(source, info))
             if start_runner:
                 runner.start()
-            svc = TasksService(store, runner, audit=getattr(adm, "audit", None), device_info=_device_info(adm),
+            svc = TasksService(store, runner, audit=getattr(adm, "audit", None), device_info=info,
                                project_known=_project_checker(project_get), project_list=project_list,
                                limits=cfg["limits"], retention_days=cfg["retention_days"],
                                notify_titles=cfg["notify_titles"],

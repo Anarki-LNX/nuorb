@@ -51,6 +51,9 @@ const ICONS = {
   gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
   log: '<path d="M4 6h16M4 10h16M4 14h10M4 18h7"/>',
   bulb: '<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-4 10.5c.8.8 1 1.5 1 2.5h6c0-1 .2-1.7 1-2.5A6 6 0 0 0 12 3z"/>',
+  chat: '<path d="M4 5h16v11H10l-5 4v-4H4z"/>',
+  task: '<path d="M10 6h11M10 12h11M10 18h11"/><circle cx="5" cy="6" r="1.5"/><circle cx="5" cy="12" r="1.5"/><circle cx="5" cy="18" r="1.5"/>',
+  folder: '<path d="M3 6h7l2 3h9v10H3z"/>',
   backup: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>',
 };
 const ico = (n) => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || (window.NUORB_EXTRA_ICONS || {})[n] || ""}</svg>`;
@@ -128,7 +131,9 @@ async function restartUnit(id, skipConfirm = false) {
 
 /* ------------------------------------------------------------ Bereiche */
 const VIEWS = [
-  { id: "uebersicht", group: "System", label: "Übersicht", icon: "home", title: "Übersicht", lead: "Zustand von Gehirn, Diensten und Smartphones auf einen Blick.", render: viewOverview },
+  { id: "uebersicht", group: "System", label: "Übersicht", icon: "home", title: "Übersicht", lead: "Zustand von Gehirn, Diensten und Smartphones auf einen Blick.", render: (v) => (mode === "expert" ? viewOverview(v) : viewHome(v)) },
+  { id: "gespraeche", group: "Assistent", label: "Gespräche", icon: "chat", title: "Gespräche", lead: "Mit NUORB schreiben. Das Gespräch bleibt beim Wechseln der Seiten erhalten.", render: viewChat },
+  { id: "einstellungen", group: "System", label: "Einstellungen", icon: "gear", title: "Einstellungen", lead: "Alle Einstellungen an einem Ort. Technische Details stehen unter „Weitere Bereiche“ und im Expertenmodus.", render: viewSettings },
   { id: "modell", group: "Gehirn", label: "Modell & Fallback", icon: "brain", title: "Modell & Fallback", lead: "Welches Sprachmodell NUORB nutzt und worauf es ausweicht, wenn der PC aus ist.", render: viewModel },
   { id: "anbieter", group: "Gehirn", label: "Anbieter & Routing", icon: "plug", title: "Anbieter & Routing", lead: "Cloud-Anbieter, eigene Endpunkte und welches Modell für welche Aufgabe.", render: viewProviders },
   { id: "persona", group: "Gehirn", label: "Persönlichkeit", icon: "soul", title: "Persönlichkeit", lead: "Wer NUORB ist und wie er spricht.", render: viewPersona },
@@ -161,21 +166,74 @@ function allViews() {
   }
   return out;
 }
-function buildNav() {
-  let html = "", g = "";
-  for (const v of allViews()) {
-    if (v.group !== g) { g = v.group; html += `<div class="nav-group">${esc(g)}</div>`; }
-    html += v.goto ? `<button type="button" class="nav-alias" data-goto="${esc(v.goto)}">${ico(v.icon)}<span>${esc(v.label)}</span></button>`
-                   : `<button type="button" data-view="${v.id}">${ico(v.icon)}<span>${esc(v.label)}</span></button>`;
+// Zwei Navigationen für dieselben Ansichten. Der Modus ist nur Darstellung: Er ändert weder Rechte noch Freigaben oder
+// Schutzregeln, und jede Ansicht bleibt in beiden Modi über ihre Adresse und die Einstellungen erreichbar.
+const NAV_STANDARD = ["uebersicht", "gespraeche", "coding", "projekte", "smarthome", "einstellungen"];
+const NAV_EXPERT = [
+  ["Assistent", ["uebersicht", "gespraeche", "coding", "projekte"]],
+  ["KI & Modelle", ["modell", "anbieter", "ki-zugaenge", "persona", "gedaechtnis"]],
+  ["Fähigkeiten", ["skills", "zeitplaene", "mcp", "smarthome", "wetter", "werkzeuge-verweis"]],
+  ["Sicherheit", ["regeln", "werkzeuge", "schluessel"]],
+  ["Geräte", ["sprache", "koppeln", "handy"]],
+  ["System", ["einstellungen", "einrichtung", "dienste", "protokolle", "sicherungen", "ueber"]],
+];
+const MODEL_TABS = ["modell", "anbieter", "ki-zugaenge"];
+const MODE_KEY = "nuorb-admin-mode";
+let mode = "standard";
+try { if (localStorage.getItem(MODE_KEY) === "expert") mode = "expert"; } catch (e) { /* privat */ }
+// [Gruppe, Ansichten]. Experte: Was in keiner Liste steht, kommt mit seiner eigenen Gruppe ans Ende, damit nichts fehlt.
+function navGroups() {
+  const all = allViews(), by = (ids) => ids.map((id) => all.find((v) => v.id === id)).filter(Boolean);
+  if (mode !== "expert") return [["", by(NAV_STANDARD)]];
+  const known = new Set(NAV_EXPERT.flatMap(([, ids]) => ids)), out = NAV_EXPERT.map(([g, ids]) => [g, by(ids)]);
+  for (const v of all.filter((x) => !known.has(x.id))) {
+    const g = out.find(([name]) => name === v.group);
+    if (g) g[1].push(v); else out.push([v.group, [v]]);
   }
-  setHTML($("#nav"), html);
-  $$("#nav button").forEach((b) => b.addEventListener("click", () => { location.hash = b.dataset.view || b.dataset.goto; }));
+  return out.filter(([, views]) => views.length);
 }
+const groupOf = (v) => (NAV_EXPERT.find(([, ids]) => ids.includes(v.id)) || [v.group])[0];
+function buildNav() {
+  setHTML($("#nav"), navGroups().map(([g, views]) => (g ? `<div class="nav-group">${esc(g)}</div>` : "") + views.map((v) =>
+    v.goto ? `<button type="button" class="nav-alias" data-goto="${esc(v.goto)}">${ico(v.icon)}<span>${esc(v.label)}</span></button>`
+           : `<button type="button" data-view="${v.id}">${ico(v.icon)}<span>${esc(v.label)}</span></button>`).join("")).join(""));
+  $$("#nav button").forEach((b) => b.addEventListener("click", () => {
+    const id = b.dataset.view || b.dataset.goto;
+    if (id === "gespraeche" && hashView() === id) openOrb(); else location.hash = id;   // schon dort: Gespräch wieder öffnen
+  }));
+  markNav();
+}
+// Im Standardmodus gehören die technischen Bereiche zu „Einstellungen“
+function markNav() {
+  const inNav = $$("#nav button").some((b) => b.dataset.view === current), id = inNav ? current : "einstellungen";
+  $$("#nav button").forEach((b) => { if (current && b.dataset.view === id) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
+}
+function showTabs(id) {
+  const all = allViews(), tabs = MODEL_TABS.includes(id) ? MODEL_TABS : [], el = $("#pageTabs");
+  const back = id !== "einstellungen" && (tabs.length || (mode !== "expert" && !NAV_STANDARD.includes(id)));
+  el.hidden = !back;
+  setHTML(el, !back ? "" : `<a href="#einstellungen"><span aria-hidden="true">‹ </span><span>${esc("Einstellungen")}</span></a>` + tabs.map((t) => all.find((v) => v.id === t)).filter(Boolean)
+    .map((v) => `<a href="#${v.id}" ${v.id === id ? 'aria-current="page"' : ""}>${esc(v.label)}</a>`).join(""));
+}
+function setMode(m) {
+  m = m === "expert" ? "expert" : "standard";
+  const changed = m !== mode;
+  mode = m; shell.dataset.mode = m;
+  $$("[data-modetoggle] button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.setmode === m)));
+  if (!changed) return;
+  try { localStorage.setItem(MODE_KEY, m); } catch (e) { /* privat: gilt bis zum Neuladen */ }
+  buildNav();
+  if (current) { showTabs(current); if (current === "uebersicht") show(current); }   // sonst bleibt die offene Ansicht stehen
+}
+document.addEventListener("click", (e) => { const b = e.target.closest && e.target.closest("[data-setmode]"); if (b) setMode(b.dataset.setmode); });
+$("#skip").addEventListener("click", () => $("#main").focus());
+// Orb-Gespräch (orb-panel.js, nur im Image). Öffnen nur nach einer Aktion des Benutzers, die Art bleibt seine Wahl.
+function openOrb(opt) { if (window.NuOrb) window.NuOrb.open(opt || {}); else toast("Der Orb ist noch nicht bereit. Bitte gleich noch einmal versuchen.", "err"); }
 // Nach dem Registrieren zusätzlicher Ansichten: Navigation neu, die offene Ansicht nur neu zeigen, wenn schon eine offen ist
-// (sonst startete hier die Übersicht und überschriebe später die Ansicht, die start() gerade lädt).
+// (die Adresse zählt: #projekte gibt es beim ersten Anzeigen vielleicht noch nicht; ohne offene Ansicht nichts tun, sonst startete hier die Übersicht und überschriebe später die Ansicht, die start() gerade lädt).
 // Hash „#ansicht/rest“: der Teil vor „/“ wählt die Ansicht, der Rest gehört ihr (z. B. #coding/<projekt-id>). Ohne „/“ wie bisher.
 const hashView = () => location.hash.slice(1).split("/")[0];
-window.NuAdmin = { rebuildNav: () => { if ($("#nav").children.length) { buildNav(); if (current) show(current); } }, current: () => current,
+window.NuAdmin = { mode: () => mode, rebuildNav: () => { if ($("#nav").children.length) { buildNav(); if (current) show(hashView() || current); } }, current: () => current,
                    sub: () => location.hash.slice(1).split("/").slice(1).join("/") };
 let rendering = false;
 // quiet = Hintergrund-Aktualisierung derselben Ansicht: kein „Lade …“, alte Ansicht bleibt bei Fehlern stehen.
@@ -189,9 +247,10 @@ async function show(id, quiet = false) {
     finally { rendering = false; }
     return;
   }
-  current = v.id; clearInterval(refreshTimer); closeModal();
-  $$("#nav button").forEach((b) => { if (b.dataset.view === v.id) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
-  $("#pageEyebrow").textContent = v.group; $("#pageTitle").textContent = v.title; $("#pageLead").textContent = v.lead;
+  if (current !== v.id) window.scrollTo(0, 0);       // neue Ansicht beginnt oben, dieselbe bleibt stehen
+  current = v.id; clearInterval(refreshTimer); closeModal(); placeOrb(false);   // Orb zuerst aus der alten Ansicht holen
+  shell.dataset.view = v.id; markNav(); showTabs(v.id);
+  $("#pageEyebrow").textContent = groupOf(v); $("#pageTitle").textContent = v.title; $("#pageLead").textContent = v.lead;
   $("#pageActions").innerHTML = "";
   const view = $("#view"); setHTML(view, `<div class="panel span-12 empty">Lade …</div>`);
   document.title = `${T(v.title)} · ${I18N.brand} ${T("Verwaltung")}`;
@@ -214,9 +273,153 @@ function applyStatus(s) {
 }
 async function pollStatus() { try { applyStatus(await api("/api/status")); } catch { /* Login o. Netz */ } }
 
-/* ------------------------------------------------------------ Uebersicht */
+// Es gibt nur einen Status-Orb (ein Canvas). Er sitzt in der Anmeldung, groß auf der Startseite oder klein in der Leiste.
+function placeOrb(toLogin, hero) {
+  const w = $(".orb-wrap"), to = toLogin ? $("#loginOrbSlot") : hero || $(".side-head");
+  if (w.parentElement !== to) to.prepend(w);
+}
+
+/* ------------------------------------------------------------ Startseite (Standard) */
+const TASK_DONE = ["completed", "failed", "cancelled", "timed_out"];
+const TASK_TONE = { completed: "ok", failed: "bad", timed_out: "bad", cancelled: "off", waiting_for_approval: "warn", interrupted: "warn", paused: "warn" };
+const soft = (p) => api(p).catch(() => null);   // Zusatzdaten: Fehlen sie, bleibt der Rest nutzbar
+function taskRow(t, labels, projects) {
+  const name = (projects.find((p) => p.id === t.project) || {}).name;
+  const label = t.cancelling ? "Wird abgebrochen" : labels[t.state] || t.state;
+  return `<a class="item" href="#coding/${esc(t.id)}">${ico(t.project ? "code" : "task")}<span class="grow"><b data-noi18n><bdi>${esc(t.title)}</bdi></b>
+    <span class="meta">${t.project ? `<span>${esc("Projektaufgabe")}</span> · <bdi data-noi18n>${esc(name || t.project)}</bdi>` : `<span>${esc("Ohne Projekt")}</span>`} · <span>${esc(fmtAgo(t.updated_at ? new Date(t.updated_at * 1000).toISOString() : ""))}</span></span></span>
+    <span class="pill" data-tone="${TASK_TONE[t.state] || "run"}">${esc(label)}</span></a>`;
+}
+function homeWarnings(s, tasks) {
+  const w = [], add = (tone, text, href, label) => w.push(`<div class="note ${tone}"><span>${esc(text)}</span>${href ? ` <a href="${href}">${esc(label)}</a>` : ""}</div>`);
+  if (!s.hermes.online) add("danger", "Hermes antwortet nicht. Gespräche und Aufgaben sind gerade nicht möglich.", "#dienste", "Dienste ansehen");
+  if (s.mode !== "remote" && !s.brain.online) add(s.fallback.length ? "warn" : "danger", s.fallback.length ? "Das lokale Sprachmodell antwortet nicht. NUORB kann auf das eingerichtete Ausweichmodell wechseln." : "Das lokale Sprachmodell antwortet nicht.", "#modell", "Modell prüfen");
+  if (s.approvals === "off") add("danger", "Bestätigungen sind ausgeschaltet. NUORB fragt vor gefährlichen Aktionen nicht nach.", "#regeln", "Bestätigungen ansehen");
+  if (!s.stt.online || !s.ui.online) add("warn", "Spracherkennung oder Sprachoberfläche antwortet nicht.", "#dienste", "Dienste ansehen");
+  if (s.units.some((u) => u.active === "failed")) add("danger", "Mindestens ein Dienst ist ausgefallen.", "#dienste", "Dienste ansehen");
+  if (s.system.disk_total && (s.system.disk_total - s.system.disk_free) / s.system.disk_total > .85) add("warn", "Der Speicherplatz wird knapp.", "#sicherungen", "Sicherungen ansehen");
+  const ask = tasks.filter((t) => t.waiting || t.input), locked = tasks.filter((t) => t.locked).length;
+  for (const t of ask) w.unshift(`<div class="note warn"><span>${esc("Diese Aufgabe wartet auf dich:")}</span> <bdi data-noi18n>${esc(t.title)}</bdi> <a href="#coding/${esc(t.id)}">${esc("Prüfen")}</a></div>`);
+  if (locked) add("danger", "Mindestens eine Aufgabe ist gesperrt, weil ihre Dateien nicht stimmen.", "#coding", "Aufgaben ansehen");
+  return w.join("");
+}
+// Das Gerüst bleibt stehen, danach ändern sich nur die Inhalte: nichts springt, und der Orb zeichnet weiter.
+async function viewHome(view) {
+  const [s, td, pd] = await Promise.all([api("/api/status"), soft("/api/tasks"), soft("/api/projects")]);
+  applyStatus(s);
+  if (current !== "uebersicht" || mode === "expert") return;
+  if (!$("#home", view)) {
+    setHTML(view, `<div id="home" class="home span-12">
+      <section class="hero"><div id="heroOrb"></div><h2>Willkommen bei <span class="accent" data-noi18n>${esc(I18N.brand)}</span></h2>
+        <p class="lead">Dein persönlicher KI-Assistent für Gespräche, Aufgaben und Projekte.</p></section>
+      <div id="homeWarn" class="notes" role="status"></div>
+      ${window.NUORB_EXTRA_VIEWS ? `<section class="kinds" aria-label="Was möchtest du tun?">
+        <button type="button" class="kind" data-kind="chat">${ico("chat")}<b>Gespräch</b><span>Fragen stellen und direkt Antworten erhalten. Es entsteht keine Aufgabe.</span></button>
+        <button type="button" class="kind" data-kind="general">${ico("task")}<b>Allgemeine Aufgabe</b><span>Ein Auftrag im Hintergrund, ohne Projekt und ohne Coding.</span></button>
+        <button type="button" class="kind" data-kind="coding">${ico("code")}<b>Projektaufgabe</b><span>Code im gewählten Projekt bearbeiten und testen, nur in der Coding-Sandbox.</span></button></section>` : ""}
+      <div class="home-grid">
+        <section class="panel"><div class="panel-head"><h3>Aktive Aufgaben</h3><a href="#coding">Alle Aufgaben</a></div><div id="homeActive" class="items"></div></section>
+        <section class="panel"><div class="panel-head"><h3>Letzte Ergebnisse</h3><a href="#coding">Alle Aufgaben</a></div><div id="homeDone" class="items"></div></section>
+        <section class="panel"><div class="panel-head"><h3>Verbindung</h3><a href="#einstellungen">Einstellungen</a></div><div id="homeConn" class="facts"></div></section>
+      </div></div>`);
+    $$("[data-kind]", view).forEach((b) => b.addEventListener("click", () => openOrb({ kind: b.dataset.kind })));
+  }
+  placeOrb(false, $("#heroOrb", view));
+  const tasks = (td && td.tasks) || [], projects = (pd && pd.projects) || [], labels = (td && td.labels) || {};
+  const list = tasks.filter((t) => !t.locked).sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+  const put = (id, html) => { const e = $(id, view); if (e.dataset.sig !== html) { e.dataset.sig = html; setHTML(e, html); } };
+  const rows = (x, none) => (td ? x.slice(0, 5).map((t) => taskRow(t, labels, projects)).join("") || `<p class="empty">${esc(none)}</p>` : `<p class="empty">${esc("Aufgaben lassen sich gerade nicht laden.")}</p>`);
+  put("#homeActive", rows(list.filter((t) => !TASK_DONE.includes(t.state)), "Gerade läuft keine Aufgabe."));
+  put("#homeDone", rows(list.filter((t) => TASK_DONE.includes(t.state)), "Noch keine Ergebnisse."));
+  put("#homeWarn", homeWarnings(s, tasks));
+  const remote = s.mode === "remote", on = remote ? s.hermes.online : s.hermes.online && s.brain.online, ph = s.phones || { paired: 0, online: 0 };
+  const fact = (k, v) => `<div><span>${esc(k)}</span><b>${v}</b></div>`;
+  put("#homeConn", fact("Erreichbarkeit", `${dot(on)} ${esc(on ? "Dienste antworten" : "Nicht vollständig erreichbar")}`)
+    + fact("Aktives Modell", `<span data-noi18n>${esc(s.model.default || "-")}</span>`)
+    + fact("Betriebsart", esc({ local: "Lokal", auto: "Automatisch", remote: "Remote" }[s.mode] || "-"))
+    + fact("Sprache", esc(s.stt.online && s.ui.online ? "Dienste antworten" : "Nicht vollständig erreichbar"))
+    + fact("Geräte", esc(T("{0} gekoppelt · {1} online", [ph.paired, ph.online]))));
+  clearInterval(refreshTimer);
+  refreshTimer = setInterval(() => { if (current === "uebersicht" && !document.hidden) show("uebersicht", true); }, 20000);
+}
+
+/* ------------------------------------------------------------ Gespräche */
+async function viewChat(view) {
+  setHTML(view, `<section class="panel span-12 chat-page"><h3>Dein Gespräch läuft im Orb</h3>
+    <p class="hint">Der Orb bleibt beim Wechseln der Seiten offen. Beim Verkleinern, Vergrößern und Schließen bleibt das Gespräch erhalten. Es wird im Panel nicht gespeichert und ist nach dem Neuladen oder Abmelden weg.</p>
+    <div class="inline"><button class="btn primary" type="button" id="chatDock">Gespräch öffnen</button><button class="btn" type="button" id="chatMax">Groß öffnen</button></div></section>`);
+  $("#chatDock").onclick = () => openOrb({ size: "docked" });
+  $("#chatMax").onclick = () => openOrb({ size: "max" });
+  if (window.NuOrb) openOrb();
+}
+
+/* ------------------------------------------------------------ Einstellungen */
+async function viewSettings(view) {
+  const [s, br, p, tg] = await Promise.all([api("/api/status"), soft("/api/brain"), soft("/api/providers"), soft("/api/llm-clients/targets")]);
+  if (current !== "einstellungen") return;
+  const all = allViews().filter((v) => !v.goto), used = new Set(["einstellungen", "uebersicht", "gespraeche", "coding", "projekte"]);
+  const link = (id) => { const v = all.find((x) => x.id === id); if (!v) return ""; used.add(id);
+    return `<a class="item" href="#${v.id}">${ico(v.icon)}<span class="grow"><b>${esc(v.label)}</b><span class="meta">${esc(v.lead)}</span></span><span aria-hidden="true">›</span></a>`; };
+  const fact = (k, v) => `<div><span>${esc(k)}</span><b>${v}</b></div>`, code = (x) => `<span data-noi18n>${esc(x)}</span>`;
+  const rule = p && (p.roles.find((r) => r.role === "coding") || {}).rule, fb = s.fallback.map((f) => f.model).filter(Boolean);
+  const aim = rule && p.targets.find((t) => t.id === rule.target), seen = rule && tg && (tg.targets || []).find((t) => t.id === rule.target);
+  const on = s.mode === "remote" ? s.hermes.online : s.brain.online;
+  setHTML(view, `
+    <section class="panel span-6"><h3>KI-Modelle</h3><div class="facts">
+      ${fact("Verbindung", `${dot(on)} ${esc(on ? "antwortet" : "antwortet nicht")}`)}
+      ${fact("Betriebsart", br ? esc(br.label) : "-")}${fact("Hauptmodell", code(s.model.default || "-"))}
+      ${fact("Coding-Modell", rule ? `${code(rule.model)} · ${aim ? code(aim.label) : esc("Ziel nicht gefunden")}` : esc("nicht zugewiesen"))}
+      ${fact("Ausweichmodell", fb.length ? code(fb.join(", ")) : esc("keines"))}</div>
+      ${seen && seen.state !== "ok" ? `<div class="note warn">${esc("Die Adresse für Coding ist noch nicht bestätigt.")} <a href="#ki-zugaenge">${esc("Unter KI-Zugänge bestätigen")}</a></div>` : ""}
+      <div class="items">${MODEL_TABS.map(link).join("")}</div></section>
+    ${p ? `<section class="panel span-6"><h3>Coding-Modell ändern</h3>
+      <p class="hint">Gilt für neue Projektaufgaben. Andere Rollen und das Ausweichmodell bleiben, wie sie sind. Cloud-Ziele bestätigst du unter „Anbieter & Routing“.</p>
+      ${p.problem ? `<div class="note danger">${esc(p.problem)}</div>` : ""}
+      <label class="field"><span>Ziel</span><select id="setTarget"><option value="">(bitte wählen)</option>${p.targets.filter((t) => !t.cloud || t.id === (rule || {}).target)
+        .map((t) => `<option value="${esc(t.id)}" ${t.id === (rule || {}).target ? "selected" : ""} ${t.cloud ? "disabled" : ""}>${esc(t.label)} · ${t.cloud ? "Cloud" : "lokal"}</option>`).join("")}</select></label>
+      <label class="field"><span>Modell</span><input id="setModel" class="mono" list="setModels" value="${esc((rule || {}).model || "")}" spellcheck="false" autocomplete="off"></label>
+      <datalist id="setModels"></datalist><p class="err" id="setMsg" role="alert"></p>
+      <div class="inline"><button class="btn ghost" type="button" id="setLoad">Modelle laden</button><button class="btn primary" type="button" id="setSave" ${p.problem ? "disabled" : ""}>Speichern …</button></div></section>` : ""}
+    <section class="panel span-6"><h3>Assistent</h3><div class="items">${["persona", "gedaechtnis", "sprache"].map(link).join("")}</div></section>
+    <section class="panel span-6"><h3>Geräte</h3><div class="facts">${fact("Smartphones", esc(T("{0} gekoppelt · {1} online", [(s.phones || {}).paired || 0, (s.phones || {}).online || 0])))}</div>
+      <div class="items">${["koppeln", "smarthome", "wetter"].map(link).join("")}</div></section>
+    <section class="panel span-6"><h3>Sicherheit</h3><div class="facts">${fact("Bestätigungen", esc({ manual: "immer fragen", smart: "smart", off: "AUS" }[s.approvals] || s.approvals || "-"))}</div>
+      ${s.approvals === "off" ? `<div class="note danger">${esc("Bestätigungen sind ausgeschaltet. NUORB fragt vor gefährlichen Aktionen nicht nach.")}</div>` : ""}
+      <div class="items">${["regeln", "werkzeuge", "sicherungen"].map(link).join("")}</div></section>
+    <section class="panel span-6"><h3>Ansicht</h3><p class="hint">Standard zeigt das Wichtigste, Experte alle technischen Bereiche. Das ändert nur die Darstellung, keine Rechte und keine Schutzregeln. Die Wahl gilt in diesem Browser. Umschalten kannst du oben rechts.</p>
+      <div class="items">${["einrichtung", "ueber"].map(link).join("")}</div></section>
+    <section class="panel span-12"><details id="setMore" ${mode === "expert" ? "open" : ""}><summary>Weitere Bereiche</summary>
+      <div class="items two">${all.filter((v) => !used.has(v.id)).map((v) => link(v.id)).join("")}</div></details></section>`);
+  if (!p) return;
+  const msg = $("#setMsg", view), target = $("#setTarget", view), model = $("#setModel", view);
+  $("#setLoad", view).onclick = (e) => busy(e.target, async () => {
+    msg.textContent = "";
+    if (!target.value) { msg.textContent = "Wähle zuerst ein Ziel."; return; }
+    const r = await api("/api/providers/models", { method: "POST", body: { target: target.value, refresh: true } });
+    if (!r.ok) { msg.textContent = r.error || "Fehler"; return; }
+    setHTML($("#setModels", view), r.models.map((m) => `<option value="${esc(m.id)}"></option>`).join(""));
+    toast(T("{0} Modelle", [r.models.length]));
+  });
+  $("#setSave", view).onclick = (e) => busy(e.target, async () => {
+    msg.textContent = "";
+    const t = target.value, m = model.value.trim();
+    if (!t || !m) { msg.textContent = "Wähle ein Ziel und trage ein Modell ein."; return; }
+    const now = await api("/api/providers");      // frisch laden: nur die Coding-Rolle ändert sich, alles andere bleibt
+    if (now.problem) { msg.textContent = now.problem; return; }
+    const roles = Object.fromEntries(now.roles.filter((r) => r.rule).map((r) => [r.role, r.rule]));
+    roles.coding = { target: t, model: m };
+    let r;
+    try { r = await api("/api/providers/routing", { method: "POST", body: { roles, fallback: now.fallback, confirm_cloud: false } }); }
+    catch (err) { msg.textContent = err.message; return; }
+    toast("Coding-Modell gespeichert.");
+    if (r.preview) change(async () => r, () => show("einstellungen")); else show("einstellungen");
+  });
+}
+
+/* ------------------------------------------------------------ Uebersicht (Experte) */
 async function viewOverview(view) {
   const s = await api("/api/status"); applyStatus(s);
+  if (current !== "uebersicht" || mode !== "expert") return;   // inzwischen andere Ansicht oder anderer Modus
   actions(`<button class="btn ghost" id="btnRefresh">Aktualisieren</button>`).querySelector("#btnRefresh").onclick = (e) => busy(e.target, () => show("uebersicht", true));
   const sys = s.system, memUsed = sys.mem_total - sys.mem_avail, diskUsed = sys.disk_total - sys.disk_free;
   const wantCtx = Math.max(+(s.model.num_ctx || 0), +(s.model.context || 0), 65536);
@@ -904,7 +1107,7 @@ async function viewBackups(view) {
 
 /* ------------------------------------------------------------ Login */
 let setupMode = false;
-function moveOrb(toLogin) { const w = $(".orb-wrap"); (toLogin ? $("#loginOrbSlot") : $(".side-head")).prepend(w); }
+function moveOrb(toLogin) { placeOrb(toLogin); }
 async function showLogin() {
   clearInterval(refreshTimer); shell.dataset.auth = "out"; $("#login").hidden = false; moveOrb(true); closeModal();
   let st = { configured: true }; try { st = await (await fetch("/api/auth/state")).json(); } catch { /* */ }
@@ -960,5 +1163,5 @@ async function start() {
   await show(hashView() || "uebersicht");
   pollStatus();
 }
-buildNav(); tick(); setInterval(tick, 10000); setInterval(() => { if (shell.dataset.auth === "in" && !document.hidden) pollStatus(); }, 15000);
+setMode(mode); buildNav(); tick(); setInterval(tick, 10000); setInterval(() => { if (shell.dataset.auth === "in" && !document.hidden) pollStatus(); }, 15000);
 start();

@@ -384,6 +384,63 @@ class Logik(unittest.TestCase):
           current = "projekte"; await poll(); assert(timers.every((t) => t === null));
         """)
 
+    def test_neue_aufgabe_nur_mit_projekt(self):
+        """T10: Ohne gültiges Projekt erklärt das Formular den Grund und sendet nichts. Mit Projekt sagt es kind: coding."""
+        self.js(self.SEITE + r"""
+          const alteAntwort = answer;
+          answer = async (p, b) => (p === "/api/projects" ? { projects: [{ id: PID, name: "Web", kind: "sandbox" }, { id: "p_" + "1".repeat(16), name: "Alt", archived: true }] }
+            : p === "/api/tasks" && b !== undefined ? { task: { id: T0 } } : alteAntwort(p, b));
+          const posts = () => calls.filter((c) => c[0] === "/api/tasks" && c[1] !== null).map((c) => c[1]);
+          const klick = async () => { $("cdNTitle").value = "T"; $("cdNPrompt").value = "Auftrag"; await $("cdCreate").fire("click"); await tick(); };
+          for (const [s, text] of [["", /Wähle zuerst oben ein Projekt/], ["kaputt", /Wähle zuerst oben ein Projekt/],
+                                   ["p_" + "1".repeat(16), /archiviert/], ["p_" + "f".repeat(16), /nicht gefunden/]]) {
+            sub = s; await laden();
+            assert.strictEqual($("cdCreate").disabled, true, s); assert.match($("cdNewFor").textContent, text);
+            await klick();      // auch wenn der Klick trotzdem ankommt
+            assert.match($("cdNMsg").textContent, text); assert.deepStrictEqual(posts(), [], s);
+          }
+          sub = PID; await laden();
+          assert.strictEqual($("cdCreate").disabled, false); assert.match($("cdNewFor").textContent, /„Web“/);
+          await klick();
+          assert.deepStrictEqual(posts().map((b) => [b.kind, b.project, b.title]), [["coding", PID, "T"]]);
+          assert.strictEqual($("cdCreate").disabled, false);
+        """)
+
+    def test_verlassene_seite_schreibt_nie_in_die_naechste(self):
+        """T9 und T11: Nach #coding → #coding/<projekt> darf der Takt der alten Seite die neue Liste nicht überschreiben."""
+        self.js(self.SEITE + r"""
+          const alle = [task(T0, { title: "Fremd" }), task(T1, { title: "Eigen" })], eigen = [alle[1]], alteAntwort = answer;
+          let halten = null;
+          answer = async (p, b) => {
+            if (p === "/api/tasks") { if (halten) await halten; return { tasks: alle }; }
+            return p === "/api/tasks?project=" + PID ? { tasks: eigen } : alteAntwort(p, b);
+          };
+          const titel = () => $("cdTasks").kids.map((r) => r.kids[0].kids[0].textContent);
+          sub = ""; await laden(); $("cdLive").checked = true; assert.strictEqual(titel().length, 2);
+          // Eine Antwort der alten Seite ist noch unterwegs, während die neue Seite schon steht
+          let frei; halten = new Promise((r) => { frei = r; }); await poll();
+          sub = PID; await laden(); $("cdLive").checked = true; assert.deepStrictEqual(titel(), ["Eigen"]);
+          frei(); halten = null; await tick(); await tick();
+          assert.deepStrictEqual(titel(), ["Eigen"], "verspätete Antwort der alten Seite");
+          const vorher = calls.filter((c) => c[0] === "/api/tasks").length, zeile = $("cdTasks").kids[0];
+          for (let i = 0; i < 6; i++) { await poll(); assert.deepStrictEqual(titel(), ["Eigen"], "Takt der alten Seite"); }
+          assert.strictEqual(calls.filter((c) => c[0] === "/api/tasks").length, vorher, "die alte Seite fragt nicht mehr ab");
+          assert.strictEqual(timers.filter(Boolean).length, 1, "nur der Takt der neuen Seite läuft");
+          assert.strictEqual($("cdTasks").kids[0], zeile, "unverändert wird die Liste nicht neu aufgebaut");
+        """)
+
+    def test_abfrage_nur_so_oft_wie_noetig(self):
+        """Läuft keine Aufgabe, fragt die Seite nur jedes fünfte Mal. Mit laufender Aufgabe jedes Mal."""
+        self.js(self.SEITE + r"""
+          let zustand = "completed"; const alteAntwort = answer;
+          answer = async (p, b) => (p === "/api/tasks" ? { tasks: [task(T0, { state: zustand })] } : alteAntwort(p, b));
+          const n = () => calls.filter((c) => c[0] === "/api/tasks").length;
+          sub = ""; await laden(); $("cdLive").checked = true;
+          let start = n(); for (let i = 0; i < 10; i++) await poll(); assert.strictEqual(n() - start, 2);
+          zustand = "running"; for (let i = 0; i < 5; i++) await poll();
+          start = n(); for (let i = 0; i < 4; i++) await poll(); assert.strictEqual(n() - start, 4);
+        """)
+
     def test_seite_fehler_beim_abruf(self):
         self.js(self.SEITE + r"""
           await laden();

@@ -56,6 +56,7 @@ USER = os.environ.get("NUORB_CODING_USER", "hermescode")
 PUB_ROOT = os.environ.get("NUORB_CODING_PUB", "/opt/coding-pub")
 PUB_NAME = "sandbox-ed25519.pub"
 PORT = 8643
+KEY_FILE = ROOT + "/gateway/api.key"   # legt prepare an, liest das Panel (tasks_api.load_config)
 SANDBOX_HOST, SANDBOX_USER, WORKSPACE = "nuorb-sandbox", "coder", "/workspace"
 POLICY_SOCKET = "/run/nuorb-policy-coding/policy.sock"
 READY_MARK = "coding-ready"          # /run/nuorb/coding-ready: der s6-Dienst startet nur damit

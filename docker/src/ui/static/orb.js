@@ -25,12 +25,13 @@
  * Nutzung ohne app.js: <canvas id="orb"> in .orb-wrap, Vorfahr mit data-orb="css" und data-state="…";
  * dann Orb.set({state: "idle"|"listening"|"thinking"|"speaking"|"offline"|"error", level: 0..1}), Orb.calm(true|false),
  * Orb.renderer ("webgl"|"2d"|"css"). data-state am Vorfahren steuert nur den CSS-Fallback – beides setzen.
- * Ausgelegt fuer Adreno 618: 2 Noise-Oktaven, adaptive Aufloesung, pausiert bei verdecktem Tab.
- * Fallback: Canvas 2D mit Verlaeufen. API: Orb.set({level, state}), Orb.calm(bool). */
+ * Ausgelegt fuer Adreno 618: 2 Noise-Oktaven, adaptive Aufloesung, pausiert bei verdecktem Tab
+ * und wenn der Orb nicht sichtbar ist. Fallback: Canvas 2D mit Verlaeufen. API: Orb.set({level, state}), Orb.calm(bool),
+ * Orb.run(bool): von aussen anhalten, z. B. wenn etwas darueber liegt. */
 (function () {
   "use strict";
   let canvas = document.getElementById("orb");
-  if (!canvas) { window.Orb = { set() {}, calm() {}, get webgl() { return false; }, get renderer() { return "none"; } }; return; }
+  if (!canvas) { window.Orb = { set() {}, calm() {}, run() {}, get webgl() { return false; }, get renderer() { return "none"; } }; return; }
   // Zustands-/Fallback-Attribute (data-orb, --lvl) landen am naechsten Vorfahren mit data-orb, sonst #app/body.
   // Damit ist orb.js auch ohne app.js nutzbar (z. B. nuorb-admin).
   const appEl = canvas.closest("[data-orb]") || document.getElementById("app") || document.body;
@@ -38,7 +39,7 @@
   const target = { level: 0, listen: 0, think: 0, speak: 0, off: 0, err: 0 };
   const cur = { level: 0, listen: 0, think: 0, speak: 0, off: 0, err: 0 };
   let calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  let running = true, t0 = performance.now(), last = 0, time = 0;
+  let raf = 0, held = false, seen = true, t0 = performance.now(), last = 0, time = 0;
   // Aufloesung: kleine Orbs (< 300x300 CSS-px, z. B. 70 px in der Verwaltung) IMMER mit vollem devicePixelRatio
   // (bis 3) – der Aufwand ist winzig, sonst wirkt der Orb auf HiDPI unscharf. Grosse Orbs hoechstens DPR 2 und adaptiv:
   // bei dauerhaft langsamen Frames runter, nach Erholung wieder hoch (frueher nur runter -> blieb nach Last verpixelt).
@@ -143,7 +144,7 @@ void main(){
     canvas.replaceWith(c2); canvas = c2; gl = null; frames = 0; checked = false;
     try { ctx2d = canvas.getContext("2d"); } catch (e) { ctx2d = null; }
     if (!ctx2d) return cssOnly("kein 2D-Kontext");
-    canvas.dataset.renderer = "2d"; ro.observe(canvas); resize();
+    canvas.dataset.renderer = "2d"; ro.observe(canvas); if (io) io.observe(canvas); resize();
   }
   // Selbsttest: in der Mitte muss nach dem Zeichnen deckende Farbe stehen
   function selfCheck() {
@@ -176,6 +177,17 @@ void main(){
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
   }
   const ro = new ResizeObserver(() => resize()); ro.observe(canvas);
+  // Genau eine Zeichenschleife: nur bei sichtbarem Tab, sichtbarem Canvas und wenn niemand sie anhaelt
+  function wake() {
+    const on = !document.hidden && seen && !held;
+    if (on && !raf) { last = 0; raf = requestAnimationFrame(frame); }
+    else if (!on && raf) { cancelAnimationFrame(raf); raf = 0; }
+  }
+  const io = "IntersectionObserver" in window ? new IntersectionObserver((list) => {
+    for (const e of list) if (e.target === canvas) seen = e.isIntersecting;
+    wake();
+  }) : null;
+  if (io) io.observe(canvas);
 
   function draw2d(w, h) {
     const c = ctx2d, cx = w / 2, cy = h / 2, s = Math.min(w, h) / 2;
@@ -195,8 +207,7 @@ void main(){
   }
 
   function frame(now) {
-    if (!running) return;
-    requestAnimationFrame(frame);
+    raf = requestAnimationFrame(frame);
     const minDt = calm ? 1000 / 20 : 0;
     if (now - last < minDt) return;
     const dt = Math.min(0.1, (now - (last || now)) / 1000);
@@ -228,11 +239,8 @@ void main(){
     } catch (e) { if (gl) fallback2d("Zeichenfehler: " + e.message); else cssOnly("Zeichenfehler: " + e.message); }
   }
 
-  document.addEventListener("visibilitychange", () => {
-    running = !document.hidden;
-    if (running) { last = 0; requestAnimationFrame(frame); }
-  });
-  resize(); requestAnimationFrame(frame);
+  document.addEventListener("visibilitychange", wake);
+  resize(); wake();
 
   window.Orb = {
     set(o) {
@@ -247,6 +255,8 @@ void main(){
       }
     },
     calm(v) { calm = !!v; },
+    run(v) { held = !v; wake(); },
+    get drawing() { return raf !== 0; },
     get webgl() { return !!gl; },
     get renderer() { return canvas.dataset.renderer; },
     _forceFallback(kind) { if (kind === "css") cssOnly("Test"); else fallback2d("Test"); },

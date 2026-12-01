@@ -84,12 +84,14 @@
     if (s.busy) return "thinking";
     return s.online === false ? "offline" : "idle";
   }
-  // Aufgabe aus dem Text im Eingabefeld (Budget: Vorgabe des Servers)
-  function taskBody(text, project, key) {
+  // Aufgabe aus dem Text im Eingabefeld (Budget: Vorgabe des Servers). Die Art kommt nur aus der Auswahl im Orb, nie aus
+  // der geöffneten Seite (T13). Eine Projektaufgabe ohne gültiges Projekt gibt es nicht, auch nicht als allgemeine.
+  function taskBody(text, kind, project, key) {
+    if (kind !== "general" && !(kind === "coding" && PID.test(project || ""))) return null;
     const prompt = String(text || "").trim();
     const title = prompt.split("\n")[0].trim();
     return { title: title.length > 80 ? title.slice(0, 79) + "…" : title, prompt, idempotency_key: key,
-             ...(PID.test(project || "") ? { project } : {}) };
+             ...(kind === "coding" ? { kind, project } : { kind }) };
   }
 
   // ---------------- Gespräch
@@ -365,19 +367,21 @@
   // ---------------- Texte
   const EN = {
     title: "Orb", open: "Open orb", close: "Close", needs: "Approval needed", new: "New conversation", new_t: "New conversation",
-    log: "Conversation", input: "Message to {brand}", send: "Send", stop: "Stop", mic: "Speak", mic_send: "Done, send", mic_cancel: "Discard",
-    read: "Read answers aloud", hint: "Enter sends, Shift+Enter starts a new line. The conversation is not saved here and is gone after reloading.",
+    log: "Conversation", max: "Large", dock: "Dock", kinds: "What would you like to do?",
+    kind_chat: "Conversation", kind_general: "General task", kind_coding: "Project task", project: "Project", stop: "Stop", mic: "Speak", mic_send: "Done, send", mic_cancel: "Discard",
+    read: "Read answers aloud", hint: "Enter does the same as the main button, Shift+Enter starts a new line. The conversation is not saved here and is gone after reloading.",
     appr_title: "Approval needed", appr_note: "Allow once runs exactly this one action. Check all details first.",
     appr_none: "This request has no clear ID and cannot be approved here. Use Stop to end the run.",
-    once: "Allow once", deny: "Deny", tasks: "Tasks", task_start: "Start as task", more: "Next up and notes", jobs: "Next up", notes: "Notes",
+    once: "Allow once", deny: "Deny", tasks: "Tasks", more: "Status, next up and notes", jobs: "Next up", notes: "Notes",
   };
   const DE = {
     title: "Orb", open: "Orb öffnen", close: "Schließen", needs: "Freigabe nötig", new: "Neues Gespräch", new_t: "Neues Gespräch",
-    log: "Gespräch", input: "Nachricht an {brand}", send: "Senden", stop: "Stopp", mic: "Sprechen", mic_send: "Fertig, senden", mic_cancel: "Verwerfen",
-    read: "Antworten vorlesen", hint: "Enter sendet, Umschalt+Enter beginnt eine neue Zeile. Das Gespräch wird hier nicht gespeichert und ist nach dem Neuladen weg.",
+    log: "Gespräch", max: "Groß", dock: "Andocken", kinds: "Was möchtest du tun?",
+    kind_chat: "Gespräch", kind_general: "Allgemeine Aufgabe", kind_coding: "Projektaufgabe", project: "Projekt", stop: "Stopp", mic: "Sprechen", mic_send: "Fertig, senden", mic_cancel: "Verwerfen",
+    read: "Antworten vorlesen", hint: "Enter löst den Hauptknopf aus, Umschalt+Enter beginnt eine neue Zeile. Das Gespräch wird hier nicht gespeichert und ist nach dem Neuladen weg.",
     appr_title: "Freigabe nötig", appr_note: "Einmal erlauben führt genau diese eine Aktion aus. Prüfe vorher alle Angaben.",
     appr_none: "Diese Anfrage hat keine eindeutige Kennung und lässt sich hier nicht freigeben. Mit Stopp beendest du den Lauf.",
-    once: "Einmal erlauben", deny: "Ablehnen", tasks: "Aufgaben", task_start: "Als Aufgabe starten", more: "Als Nächstes und Notizen", jobs: "Als Nächstes", notes: "Notizen",
+    once: "Einmal erlauben", deny: "Ablehnen", tasks: "Aufgaben", more: "Status, Nächstes und Notizen", jobs: "Als Nächstes", notes: "Notizen",
   };
   const M = {
     de: { who: { user: "Du", ai: "{brand}", tool: "Werkzeug", sys: "Hinweis", err: "Fehler" },
@@ -390,10 +394,16 @@
           micPolicy: "Sprechen ist hier aus: Das Panel sperrt das Mikrofon. Nutze dafür die Sprachoberfläche oder die App.",
           micBrowser: "Sprechen braucht HTTPS und einen Browser mit Aufnahmefunktion.", micDenied: "Kein Zugriff auf das Mikrofon.",
           parts: { brain_ok: "Sprachmodell", hermes: "Agent", stt: "Spracherkennung", tts: "Vorlesen" }, ok: "bereit", off: "aus", demo: "Demo-Modus",
-          noTasks: "Keine offenen Aufgaben.", locked: "gesperrt", cancel: "Abbrechen", toCoding: "Im Bereich Coding öffnen",
-          toApprove: "Freigabe im Bereich Coding prüfen", sureCancel: (x) => `Aufgabe „${x}“ abbrechen? Das lässt sich nicht fortsetzen.`,
-          sureTask: (x, p) => `Als Aufgabe starten?\n\n${x}\n\n${p ? "Projekt: " + p : "Ohne Projekt"}\nEs gilt das Standardbudget.`,
-          taskOk: (x) => `Aufgabe angelegt: ${x}`, taskText: "Schreibe den Auftrag zuerst in das Eingabefeld.", nothing: "Nichts vorhanden.", more: (n) => `${n} weitere im Bereich Coding.` },
+          noTasks: "Keine offenen Aufgaben.", locked: "gesperrt", cancel: "Abbrechen", toCoding: "Unter Aufgaben öffnen",
+          toApprove: "Freigabe unter Aufgaben prüfen", sureCancel: (x) => `Aufgabe „${x}“ abbrechen? Das lässt sich nicht fortsetzen.`,
+          sureTask: (x, p) => `Als Aufgabe starten?\n\n${x}\n\n${p ? "Projektaufgabe im Projekt: " + p : "Allgemeine Aufgabe, kein Coding. Für Coding wähle „Projektaufgabe“."}\nEs gilt das Standardbudget.`,
+          taskOk: (x) => `Aufgabe angelegt: ${x}`, taskText: "Schreibe den Auftrag zuerst in das Eingabefeld.",
+          taskNoProject: "Dieses Projekt ist nicht mehr verfügbar. Wähle ein anderes. Die Aufgabe wurde nicht gestartet.",
+          kind: { chat: "Direkte Antwort. Es entsteht keine Aufgabe.", general: "Läuft im Hintergrund, ohne Projekt und ohne Coding.", coding: "Läuft nur in der Coding-Sandbox des gewählten Projekts." },
+          input: { chat: "Nachricht an {brand}", general: "Auftrag für die allgemeine Aufgabe", coding: "Auftrag für die Projektaufgabe" },
+          go: { chat: "Senden", general: "Aufgabe starten", coding: "Projektaufgabe starten" },
+          pick: "Projekt wählen …", pickFirst: "Wähle zuerst ein Projekt. Ohne Projekt startet keine Projektaufgabe.",
+          noProjects: "Es gibt noch kein Sandbox-Projekt. Lege zuerst eines unter „Projekte“ an.", projectsFailed: "Die Projekte lassen sich nicht laden. Es startet keine Projektaufgabe.", nothing: "Nichts vorhanden.", more: (n) => `${n} weitere unter Aufgaben.` },
     en: { who: { user: "You", ai: "{brand}", tool: "Tool", sys: "Note", err: "Error" },
           phase: { idle: "Ready", listening: "Listening", thinking: "Thinking", speaking: "Speaking", error: "Error", offline: "Not reachable" },
           hearing: "Recognizing speech", waiting: "Waiting for your approval", stopping: "Will be stopped as soon as the start is confirmed.", stopped: "Stopped.",
@@ -404,10 +414,16 @@
           micPolicy: "Speaking is off here: the panel blocks the microphone. Use the voice interface or the app instead.",
           micBrowser: "Speaking needs HTTPS and a browser that can record.", micDenied: "No access to the microphone.",
           parts: { brain_ok: "Language model", hermes: "Agent", stt: "Speech recognition", tts: "Read aloud" }, ok: "ready", off: "off", demo: "Demo mode",
-          noTasks: "No open tasks.", locked: "locked", cancel: "Cancel", toCoding: "Open in Coding",
-          toApprove: "Review approval in Coding", sureCancel: (x) => `Cancel the task “${x}”? It cannot be resumed.`,
-          sureTask: (x, p) => `Start as task?\n\n${x}\n\n${p ? "Project: " + p : "Without project"}\nThe default budget applies.`,
-          taskOk: (x) => `Task created: ${x}`, taskText: "Write the instruction in the input field first.", nothing: "Nothing here.", more: (n) => `${n} more in Coding.` },
+          noTasks: "No open tasks.", locked: "locked", cancel: "Cancel", toCoding: "Open in Tasks",
+          toApprove: "Review approval in Tasks", sureCancel: (x) => `Cancel the task “${x}”? It cannot be resumed.`,
+          sureTask: (x, p) => `Start as task?\n\n${x}\n\n${p ? "Project task in project: " + p : "General task, not coding. For coding choose “Project task”."}\nThe default budget applies.`,
+          taskOk: (x) => `Task created: ${x}`, taskText: "Write the instruction in the input field first.",
+          taskNoProject: "This project is no longer available. Choose another one. The task was not started.",
+          kind: { chat: "Direct answer. No task is created.", general: "Runs in the background, without a project and without coding.", coding: "Runs only in the coding sandbox of the chosen project." },
+          input: { chat: "Message to {brand}", general: "Instruction for the general task", coding: "Instruction for the project task" },
+          go: { chat: "Send", general: "Start task", coding: "Start project task" },
+          pick: "Choose a project …", pickFirst: "Choose a project first. Without a project no project task starts.",
+          noProjects: "There is no sandbox project yet. Create one under “Projects” first.", projectsFailed: "The projects cannot be loaded. No project task starts.", nothing: "Nothing here.", more: (n) => `${n} more in Tasks.` },
   };
   const LBL_EN = { queued: "Waiting to start", planning: "Planning", running: "Running", waiting_for_approval: "Waiting for approval",
                    paused: "Paused", interrupted: "Interrupted" };
@@ -431,6 +447,8 @@
         const css = doc.createElement("link"); css.rel = "stylesheet"; css.href = "/static/docker/orb-panel.css";
         doc.head.append(css);
         doc.body.prepend(doc.adoptNode(part));             // vorn: siehe loadOrb()
+        const slot = doc.getElementById("orbSlot"), toggle = doc.getElementById("opToggle");
+        if (slot) slot.append(toggle);                     // der Einstieg sitzt fest in der Kopfzeile des Panels
         built = true;
         leave = page(win, doc, lang());
         if (!loggedIn()) leave();
@@ -441,18 +459,24 @@
   }
 
   function page(win, doc, lang) {
-    const $ = (id) => doc.getElementById(id);
+    const $ = (id) => doc.getElementById(id), shell = $("shell"), toggle = $("opToggle");
     const m = M[lang], rootEl = $("opRoot"), panel = $("opPanel"), log = $("opLog"), text = $("opText");
     const brand = (s) => String(s).split("{brand}").join((win.I18N && win.I18N.brand) || "NuOrb");
     const el = (tag, cls, s) => { const e = doc.createElement(tag); if (cls) e.className = cls; if (s != null) e.textContent = s; return e; };
     const dict = lang === "de" ? DE : EN;
     rootEl.lang = lang;
-    for (const e of rootEl.querySelectorAll("[data-t]")) e.textContent = brand(dict[e.dataset.t]);
-    for (const e of rootEl.querySelectorAll("[data-t-label]")) e.setAttribute("aria-label", brand(dict[e.dataset.tLabel]));
+    for (const part of [rootEl, toggle]) {                 // der Knopf steht in der Kopfzeile, nicht mehr in rootEl
+      for (const e of part.querySelectorAll("[data-t]")) e.textContent = brand(dict[e.dataset.t]);
+      for (const e of part.querySelectorAll("[data-t-label]")) e.setAttribute("aria-label", brand(dict[e.dataset.tLabel]));
+    }
+    toggle.lang = lang; toggle.setAttribute("data-noi18n", "");
 
     const on = { listening: false, speaking: false, online: true };
     let st = { busy: false, hearing: false, waiting: false, error: false }, shownCard = null, micPolicy = false, orb = null, labels = LBL_EN;
-    let projects = [], timer = null, lastPhase = "", raf = 0, polling = false;
+    let projects = null, timer = null, lastPhase = "", raf = 0, polling = false;
+    let kind = "chat", size = "compact", starting = false;                   // beides ändert nur der Benutzer, nie eine Seite
+    const KINDS = { chat: "opKindChat", general: "opKindGeneral", coding: "opKindCoding" };
+    const project = () => (projects || []).find((p) => p.id === $("opProject").value) || null;
 
     // ---- Aufrufe. Nur eigene Pfade, jeder mit Zeitgrenze.
     async function raw(path, body, opt) {
@@ -535,16 +559,19 @@
     // ---- Anzeige
     function render() {
       const p = phase({ ...st, ...on }), busy = st.busy || st.hearing || on.speaking || on.listening;
-      rootEl.dataset.state = p; rootEl.dataset.alert = String(st.waiting);
+      for (const e of [rootEl, toggle]) { e.dataset.state = p; e.dataset.alert = String(st.waiting); }
       const line = st.waiting ? m.waiting : st.hearing ? m.hearing : m.phase[p];
       if ($("opState").textContent !== line) $("opState").textContent = line;
       if (p !== lastPhase) { lastPhase = p; if (orb) orb.set({ state: p }); level(); }
-      $("opToggle").setAttribute("aria-label", st.waiting ? `${dict.open}. ${dict.needs}` : dict.open);
+      toggle.setAttribute("aria-label", st.waiting ? `${dict.open}. ${dict.needs}` : dict.open);
       $("opStop").disabled = !busy;
-      $("opSend").disabled = $("opTask").disabled = st.busy || st.hearing || on.listening;
+      $("opSend").disabled = starting || st.busy || st.hearing || on.listening || (kind === "coding" && !project());
+      if ($("opSend").textContent !== m.go[kind]) $("opSend").textContent = m.go[kind];
       $("opNew").disabled = st.busy || st.hearing || on.listening;
       const can = micPolicy && win.isSecureContext && win.navigator.mediaDevices && win.MediaRecorder;
-      $("opMic").disabled = !can || (!on.listening && (st.busy || st.hearing));
+      // Gesprochenes ist immer ein Gespräch: bei einer Aufgabe nicht aufnehmen, beim Aufnehmen die Art nicht wechseln
+      $("opMic").disabled = !can || (!on.listening && (st.busy || st.hearing || kind !== "chat"));
+      for (const id of Object.values(KINDS)) $(id).disabled = on.listening || st.hearing;
       $("opMic").textContent = on.listening ? dict.mic_send : dict.mic;
       $("opMic").setAttribute("aria-pressed", String(on.listening));
       $("opMicCancel").hidden = !on.listening;
@@ -627,6 +654,7 @@
     still.addEventListener("change", () => { if (orb) orb.calm(still.matches); });
     function level() {
       win.cancelAnimationFrame(raf); raf = 0;
+      if (orb && orb.run) orb.run(!panel.hidden);          // zugeklappt zeichnet der Orb nicht
       if (!orb || panel.hidden || (lastPhase !== "listening" && lastPhase !== "speaking")) return;
       let v = 0.3;
       if (lastPhase === "listening" && meter) {
@@ -668,7 +696,7 @@
       } catch (e) { fill($("opJobs"), [e.message]); fill($("opNotes"), []); }
     }
 
-    // ---- Aufgaben: nur die vorhandenen Routen. Freigaben und Rückfragen nur im Bereich Coding mit voller Anzeige.
+    // ---- Aufgaben: nur die vorhandenen Routen. Freigaben und Rückfragen nur unter „Aufgaben“ mit voller Anzeige.
     const tr = (s) => (lang === "en" && win.I18N && win.I18N.tr ? win.I18N.tr(String(s)) : String(s));
     async function tasks() {
       if (panel.hidden) return;
@@ -678,7 +706,7 @@
         if (lang === "de" && d.labels) labels = d.labels;
         const open = (Array.isArray(d.tasks) ? d.tasks : []).filter((x) => x.locked || !DONE.includes(x.state))
           .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
-        const sig = JSON.stringify(open.map((x) => [x.id, x.state, x.locked, x.title, !!x.waiting, !!x.input]));
+        const sig = JSON.stringify(open.map((x) => [x.id, x.state, !!x.cancelling, x.locked, x.title, !!x.waiting, !!x.input]));
         if (ul.dataset.sig === sig) return;                // unverändert: Fokus auf einem Knopf bleibt erhalten
         ul.dataset.sig = sig;
         ul.replaceChildren(...open.slice(0, 5).map(taskRow));
@@ -688,11 +716,12 @@
     }
     function taskRow(x) {
       const li = el("li"), title = x.locked ? x.id : x.title;
-      li.append(el("b", "", title), el("span", "muted", " " + (x.locked ? m.locked : labels[x.state] || x.state) + " "));
+      li.append(el("b", "", title), el("span", "muted", " " + (x.locked ? m.locked : x.cancelling ? (lang === "de" ? "Wird abgebrochen" : "Cancelling") : labels[x.state] || x.state) + " "));
       const a = el("a", "", x.state === "waiting_for_approval" ? m.toApprove : m.toCoding);
-      a.href = "#coding" + (PID.test(x.project || "") ? "/" + x.project : "");
+      a.href = "#coding/" + encodeURIComponent(x.id);      // öffnet genau diese Aufgabe
+      a.addEventListener("click", () => { if (shell.inert) setSize(narrow.matches ? "compact" : "docked"); });   // sonst läge sie darunter
       li.append(a);
-      if (!x.locked) {
+      if (!x.locked && !x.cancelling) {
         const b = el("button", "btn ghost small", m.cancel); b.type = "button";
         b.setAttribute("aria-label", `${m.cancel}: ${title}`);
         b.addEventListener("click", async () => {
@@ -710,21 +739,51 @@
     const key = () => (win.crypto && win.crypto.randomUUID ? win.crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
     let taskKey = key(), taskFor = "";                     // gleicher Schlüssel, solange Text und Projekt gleich bleiben
     async function startTask() {
-      const s = text.value.trim(), A = win.NuAdmin;
+      const s = text.value.trim(), want = kind, chosen = project();
       if (!s) { message("sys", m.taskText); text.focus(); return; }
-      const sub = A && A.current && A.current() === "coding" && A.sub ? A.sub() : "", project = PID.test(sub) ? sub : "";
-      $("opTask").disabled = true;
+      if (want === "coding" && !chosen) { showProjects(); return; }
+      if ($("opSend").disabled) return;
+      starting = true; render();                           // auch eine Statusabfrage gibt den Knopf nicht vorher frei
       try {
-        if (project && !projects.some((p) => p.id === project)) projects = (await raw("/api/projects", undefined, { ms: 15000 })).projects || [];
-        const name = project ? (projects.find((p) => p.id === project) || {}).name || project : "";
-        if (!win.confirm(m.sureTask(visible(s), visible(name)))) return;
-        if (taskFor !== project + "\n" + s) { taskFor = project + "\n" + s; taskKey = key(); }
-        const r = await raw("/api/tasks", taskBody(s, project, taskKey));
+        if (want === "coding") {                           // frisch prüfen, der Server prüft danach noch einmal selbst
+          const known = usable((await raw("/api/projects", undefined, { ms: 15000 })).projects);
+          if (!known.some((p) => p.id === chosen.id)) { message("err", m.taskNoProject); await loadProjects(); return; }
+        }
+        const pid = want === "coding" ? chosen.id : "";
+        if (!win.confirm(m.sureTask(visible(s), pid && visible(chosen.name || pid)))) return;
+        if (taskFor !== want + pid + "\n" + s) { taskFor = want + pid + "\n" + s; taskKey = key(); }
+        const body = taskBody(s, want, pid, taskKey);
+        if (!body) return;
+        const r = await raw("/api/tasks", body);
         if (text.value.trim() === s) text.value = "";
         taskFor = "";
         message("sys", m.taskOk(r.task.title));
         tasks();
-      } catch (e) { message("err", tr(e.message)); } finally { render(); }
+      } catch (e) { message("err", tr(e.message)); } finally { starting = false; render(); }
+    }
+
+    // ---- Art der Eingabe und Projekt
+    const usable = (list) => (Array.isArray(list) ? list : []).filter((p) => p && PID.test(p.id || "") && p.kind === "sandbox" && !p.archived);
+    function showProjects(wish) {
+      const box = $("opProject"), keep = wish || box.value, first = el("option", "", m.pick);
+      first.value = "";
+      box.replaceChildren(first, ...(projects || []).map((p) => { const o = el("option", "", visible(p.name || p.id)); o.value = p.id; return o; }));
+      box.value = (projects || []).some((p) => p.id === keep) ? keep : "";     // nie stillschweigend ein anderes Projekt
+      $("opProjectNote").textContent = kind !== "coding" || project() ? "" : projects === null ? m.projectsFailed : projects.length ? m.pickFirst : m.noProjects;
+      render();
+    }
+    async function loadProjects(wish) {
+      if (wish && projects) { showProjects(wish); if (project()) wish = ""; }   // gleich setzen, eine Wahl währenddessen gilt
+      try { projects = usable((await raw("/api/projects", undefined, { ms: 15000 })).projects); } catch (e) { projects = null; }
+      showProjects(wish);
+    }
+    function setKind(k, wish) {
+      kind = KINDS[k] ? k : "chat";
+      for (const [name, id] of Object.entries(KINDS)) $(id).checked = name === kind;
+      $("opKindNote").textContent = m.kind[kind]; $("opInput").textContent = brand(m.input[kind]);
+      $("opProjectRow").hidden = kind !== "coding";
+      render();
+      return kind === "coding" ? loadProjects(wish) : Promise.resolve();
     }
 
     // ---- Bedienung
@@ -733,16 +792,36 @@
       polling = true;
       try { await Promise.all([status(), tasks()]); } finally { polling = false; }
     }
-    function open(yes) {
-      panel.hidden = !yes;
-      $("opToggle").setAttribute("aria-expanded", String(yes));
-      clearInterval(timer); timer = null;
-      if (yes) {
-        loadOrb(); poll(); more(); timer = setInterval(poll, 15000);
-        if (shownCard) $("opCard").focus(); else text.focus();
-      } else { rec.cancel(); speech.stop(); $("opToggle").focus(); }   // ein laufender Auftrag läuft weiter
+    // ---- Drei Größen: compact (nur der Knopf oben), docked (eigene Spalte), max (ganzes Fenster). Es bleiben dieselben
+    // Elemente: Verlauf, Eingabe, Auswahl und laufender Auftrag überstehen jeden Wechsel. Schmal ist offen immer groß.
+    const narrow = win.matchMedia("(max-width: 1180px)");
+    function layout() {
+      const full = size === "max" || (size === "docked" && narrow.matches);
+      rootEl.dataset.size = size === "compact" ? size : full ? "max" : "docked";
+      shell.dataset.dock = rootEl.dataset.size;
+      shell.inert = full;                                  // darunter ist nichts bedienbar, der Fokus bleibt im Gespräch
+      if (win.Orb && win.Orb.run) win.Orb.run(!full);      // der verdeckte Status-Orb ruht
+      $("opSize").hidden = narrow.matches;
+      $("opSize").textContent = full ? dict.dock : dict.max;
       level();
     }
+    function setSize(next) {
+      const was = size;
+      size = next;
+      panel.hidden = size === "compact";
+      toggle.setAttribute("aria-expanded", String(!panel.hidden));
+      layout();
+      if (panel.hidden) {
+        clearInterval(timer); timer = null;
+        if (was !== "compact") { rec.cancel(); speech.stop(); toggle.focus(); }   // ein laufender Auftrag läuft weiter
+      } else if (was === "compact") {
+        loadOrb(); poll(); more(); timer = setInterval(poll, 15000);
+        if (kind === "coding") loadProjects();
+        if (shownCard) $("opCard").focus(); else text.focus();
+      }
+      log.scrollTop = log.scrollHeight;
+    }
+    narrow.addEventListener("change", layout);
     async function send() {
       if ($("opSend").disabled) return;
       const s = text.value;
@@ -751,15 +830,18 @@
       await chat.send(s);
     }
     const stopAll = () => { rec.cancel(); return chat.stop(); };
-    $("opToggle").addEventListener("click", () => open(panel.hidden));
-    $("opClose").addEventListener("click", () => open(false));
-    $("opForm").addEventListener("submit", (e) => { e.preventDefault(); send(); });
+    const submit = () => (kind === "chat" ? send() : startTask());
+    toggle.addEventListener("click", () => setSize(panel.hidden ? "docked" : "compact"));
+    $("opClose").addEventListener("click", () => setSize("compact"));
+    $("opSize").addEventListener("click", () => setSize(rootEl.dataset.size === "max" ? "docked" : "max"));
+    for (const [name, id] of Object.entries(KINDS)) $(id).addEventListener("change", () => setKind(name));
+    $("opProject").addEventListener("change", () => showProjects());
+    $("opForm").addEventListener("submit", (e) => { e.preventDefault(); submit(); });
     text.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
     });
     $("opStop").addEventListener("click", stopAll);
     $("opNew").addEventListener("click", () => { if (chat.reset()) { speech.stop(); log.replaceChildren(); text.focus(); } });
-    $("opTask").addEventListener("click", startTask);
     $("opMic").addEventListener("click", (e) => {
       if (!e.isTrusted) return;
       if (rec.active) rec.finish(); else { speech.stop(); rec.start(); }
@@ -769,23 +851,31 @@
     $("opMore").addEventListener("toggle", more);
     $("opOnce").addEventListener("click", (e) => chat.answer(shownCard, "once", e.isTrusted));
     $("opDeny").addEventListener("click", (e) => chat.answer(shownCard, "deny", e.isTrusted));
-    panel.addEventListener("keydown", (e) => {             // Escape: erst Aufnahme, dann Ton, sonst zuklappen
+    panel.addEventListener("keydown", (e) => {             // Escape: erst Aufnahme, dann Ton, dann eine Stufe kleiner
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
-      if (rec.active) rec.cancel(); else if (on.speaking) speech.stop(); else open(false);
+      if (rec.active) rec.cancel(); else if (on.speaking) speech.stop();
+      else setSize(size === "max" && !narrow.matches ? "docked" : "compact");
     });
     win.addEventListener("pagehide", () => { rec.cancel(); speech.stop(); });
     // Abmelden: den Lauf vorher stoppen, danach darf diese Anmeldung es nicht mehr (Capture: vor dem Handler des Panels)
     const out = $("btnLogout");
     if (out) out.addEventListener("click", stopAll, true);
-    render();
+    setKind("chat"); layout(); render();
+    // Einstieg für Knöpfe des Panels (Startseite, Projekte). Ohne „kind“ bleibt die gewählte Art stehen.
+    win.NuOrb = { open(o) {
+      o = o || {};
+      if (shell.dataset.auth !== "in") return;
+      if (KINDS[o.kind] && !on.listening && !st.hearing) setKind(o.kind, PID.test(o.project || "") ? o.project : "");
+      if (panel.hidden || o.size) setSize(o.size === "max" ? "max" : "docked"); else text.focus();
+    } };
 
     return () => {                                         // abgemeldet: alles vergessen
       rec.cancel(); chat.forget(); speech.stop();
       clearInterval(timer); timer = null;
-      panel.hidden = true; rootEl.hidden = true;
-      $("opToggle").setAttribute("aria-expanded", "false");
-      text.value = ""; projects = []; taskFor = ""; $("opRead").checked = false; $("opMore").open = false;
+      panel.hidden = true; rootEl.hidden = true; size = "compact"; layout();
+      toggle.setAttribute("aria-expanded", "false");
+      text.value = ""; projects = null; $("opProject").replaceChildren(); setKind("chat"); taskFor = ""; $("opRead").checked = false; $("opMore").open = false;
       for (const id of ["opLog", "opTasks", "opJobs", "opNotes", "opStatus"]) $(id).replaceChildren();
       delete $("opTasks").dataset.sig;
       level();

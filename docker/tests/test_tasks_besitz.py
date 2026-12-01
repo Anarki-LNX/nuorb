@@ -143,7 +143,7 @@ class Besitz(unittest.TestCase):
 
     def test_gesperrte_aufgabe_sicher_anderer_sitzung_stoert_nicht(self):
         tid = self.eigene()
-        fremd = self.svc.create("admin", {"title": GEHEIM, "prompt": "p"})["task"]["id"]
+        fremd = self.svc.create("admin", {"title": GEHEIM, "prompt": "p", "kind": "general"})["task"]["id"]
         self.lauf()
         p = self.store.root / fremd / "state.json"
         d = json.loads(p.read_text())
@@ -167,7 +167,7 @@ class Besitz(unittest.TestCase):
         self.assertEqual((a.status_code, b in a.text, self.anzahl()), (409, False, n), a.text)
 
     def test_gleicher_schluessel_beim_anlegen(self):
-        body = {"title": GEHEIM, "prompt": GEHEIM, "idempotency_key": "gleich"}
+        body = {"title": GEHEIM, "prompt": GEHEIM, "kind": "general", "idempotency_key": "gleich"}
         fremd = self.c.post("/api/tasks", json=body).json()["task"]["id"]
         kopf = {"x-nuorb-device": A}
         a = self.c.post("/internal/tasks", json=body, headers=kopf)
@@ -289,7 +289,7 @@ class Besitz(unittest.TestCase):
                     self.store.cancel(t["id"])
 
     def test_gesperrte_fremde_aufgabe_stoppt_neue_auftraege_nicht(self):
-        fremd = self.svc.create("admin", {"title": "x", "prompt": "p"})["task"]["id"]
+        fremd = self.svc.create("admin", {"title": "x", "prompt": "p", "kind": "general"})["task"]["id"]
         (self.store.root / fremd / "state.json").write_bytes(b"{")
         tid = self.eigene()
         self.assertEqual(self.store.get(tid)["state"], "completed")
@@ -303,6 +303,8 @@ class Besitz(unittest.TestCase):
         sid = self.store.get(tid)["session_id"]
         self.assertTrue(self.store.get(tid)["diff"]["pending"])
         self.store.cancel(tid)
+        self.assertEqual(self.admin(tid, "continue", prompt=GEHEIM, acknowledge_unknown=True).status_code, 409, "Run aktiv")
+        self.store.record(tid, [{"type": "run.ended", "data": {"status": "cancelled"}}])
         self.assertEqual(self.admin(tid, "continue", prompt=GEHEIM, acknowledge_unknown=True).status_code, 200)
         self.fake.sessions[sid] = [{"role": "tool", "tool_call_id": "call_1",
                                     "content": json.dumps({"success": True, "diff": f"+{GEHEIM}\n"})}]
@@ -312,7 +314,7 @@ class Besitz(unittest.TestCase):
         self.assertNotIn(GEHEIM, self.c.get(f"/internal/tasks/{tid}", headers={"x-nuorb-device": A}).text)
 
     def test_eigene_sitzungs_id_beim_anlegen_zaehlt_nicht(self):
-        ziel = self.svc.create("admin", {"title": "x", "prompt": "p"})["task"]["session_id"]
+        ziel = self.svc.create("admin", {"title": "x", "prompt": "p", "kind": "general"})["task"]["session_id"]
         for feld in ("session_id", "session", "guard", "also"):
             t = self.c.post("/internal/tasks", json={"title": "t", "prompt": "p", feld: ziel},
                             headers={"x-nuorb-device": B}).json()["task"]

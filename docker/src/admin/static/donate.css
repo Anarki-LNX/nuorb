@@ -1,5 +1,5 @@
 /* NuOrb: Spendenleiste (donate.js), fest am unteren Rand jeder Admin-Seite, so hoch wie der Knopf plus Rand.
-   Desktop: rechts neben der Seitenleiste (264 px), Titel, eine Zeile Text, Stern und Knopf. Schmal: Titel und Knopf.
+   Desktop: rechts neben der Seitenleiste, Titel, eine Zeile Text, Stern und Knopf. Schmal: Titel und Knopf.
    Farben aus tokens.css (NuOrb-Cyan), Akzent Gelb für den Knopf. */
 .donate { position: fixed; z-index: 30; left: 0; right: 0; bottom: 0; box-sizing: border-box; height: 58px;
   display: flex; align-items: center; gap: 18px; padding: 0 clamp(14px, 3vw, 36px);
@@ -7,7 +7,7 @@
   background: radial-gradient(60% 220% at 0% 100%, rgba(56, 217, 255, .10), transparent 60%),
               linear-gradient(180deg, rgba(14, 26, 34, .94), rgba(7, 12, 17, .97));
   backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
-#shell .donate { left: 264px; }
+#shell .donate { left: var(--side-w, 264px); right: var(--dock-w, 0px); }
 /* Platz für die Leiste, damit sie nichts verdeckt */
 main#main.main { padding-bottom: 96px; }
 .toasts { bottom: 76px; }

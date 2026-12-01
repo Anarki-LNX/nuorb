@@ -10,7 +10,7 @@ on:
       latest:
         description: "Also set :latest on Docker Hub"
         type: boolean
-        default: true
+        default: false
 permissions:
   contents: read
 jobs:

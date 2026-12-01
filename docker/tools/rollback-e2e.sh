@@ -84,7 +84,7 @@ release() {   # release TAG IMAGE-DIGEST
   local d="$SRV/download/$1"
   mkdir -p "$d"
   sed "s/^NUORB_RELEASE=\"\"$/NUORB_RELEASE=\"$1\"/" "$HERE/install.sh" > "$d/install.sh"
-  sed "s#image: ghcr.io/anarki-lnx/nuorb:#image: $IMG:#" "$HERE/compose.yaml" > "$d/compose.yaml"
+  sed "s#image: \${NUORB_REGISTRY:-ghcr.io/anarki-lnx}/nuorb:#image: $IMG:#" "$HERE/compose.yaml" > "$d/compose.yaml"
   if [ -f "$HERE/.env.example" ]; then cp "$HERE/.env.example" "$d/env.example"; else : > "$d/env.example"; fi
   cp "$HERE/README.md" "$d/README.md"; cp "$HERE/nuorb-update-run" "$d/"
   (cd "$d" && sha256sum install.sh compose.yaml env.example README.md nuorb-update-run > SHA256SUMS)

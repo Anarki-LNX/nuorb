@@ -1,12 +1,22 @@
 # Gehört ins öffentliche Repo nach .github/workflows/docker.yml (Build-Kontext: docker/).
-# Baut bei einem Tag v* das Image für amd64 und arm64 und veröffentlicht es als
-#   ghcr.io/<owner>/nuorb:<version>  und  :latest
-# und zusätzlich auf Docker Hub als docker.io/anarkilnx/nuorb (Secret DOCKERHUB_TOKEN).
+# Baut die drei Images einer Version für amd64 und arm64: nuorb, nuorb-sandbox und nuorb-egress (Coding, optional).
+# Alle drei haben immer dasselbe Tag, install.sh installiert sie zusammen. Ziele: ghcr.io/anarki-lnx und docker.io/anarkilnx.
+#   Git-Tag vX.Y.Z          Tag X.Y.Z und latest
+#   Git-Tag vX.Y.Z-irgendwas  nur das Tag X.Y.Z-irgendwas, nie latest
+#   von Hand (dev_version)  nur das Tag X.Y.Z-dev.N, nie latest (Testimages für install.sh --image-version)
+# Ein vorhandenes Versions-Tag wird nie überschrieben. Erst sind alle drei geprüft, dann wird veröffentlicht, nuorb zuletzt.
 name: docker
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      dev_version:
+        description: "Version of the test images, e.g. 0.7.8-dev.1 (a new number every time, never latest)"
+        required: true
+concurrency:
+  group: docker-images
+  cancel-in-progress: false
 permissions:
   contents: read
   packages: write
@@ -30,6 +40,33 @@ jobs:
           if grep -rnE '\b192\.168\.[0-9]+\.[0-9]+\b[^/0-9]|sk-ant-[A-Za-z0-9]|BEGIN [A-Z ]*PRIVATE KEY' docker/src docker/app | grep -vE '192\.168\.1\.50\b'; then
             echo "Private Werte gefunden – Abbruch"; exit 1
           fi
+      - id: v
+        name: Version and tags
+        env:
+          DEV: ${{ inputs.dev_version }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            [[ "$DEV" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]] || { echo "::error::dev_version must look like 0.7.8-dev.1"; exit 1; }
+            v="$DEV"; latest=false
+          else
+            [ "$REF_TYPE" = tag ] || { echo "::error::only tags and manual runs"; exit 1; }
+            v="${GITHUB_REF_NAME#v}"
+            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::invalid version $v"; exit 1; }
+            if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then latest=true; else latest=false; fi
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          for image in nuorb nuorb-sandbox nuorb-egress; do
+            {
+              echo "${image#nuorb-}<<EOF"
+              for r in ghcr.io/anarki-lnx docker.io/anarkilnx; do
+                echo "$r/$image:$v"
+                if [ "$latest" = true ]; then echo "$r/$image:latest"; fi
+              done
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          done
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130  # v3
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3
@@ -42,16 +79,25 @@ jobs:
           registry: docker.io
           username: anarkilnx
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051  # v5
-        with:
-          images: |
-            ghcr.io/${{ github.repository_owner }}/nuorb
-            docker.io/anarkilnx/nuorb
-          tags: |
-            type=semver,pattern={{version}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-      # Erst amd64 lokal bauen und prüfen, dann veröffentlichen: kritische Lücken mit verfügbarer Korrektur stoppen das Release
+      - name: Never overwrite an existing version tag
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          for r in ghcr.io/anarki-lnx docker.io/anarkilnx; do
+            for image in nuorb nuorb-sandbox nuorb-egress; do
+              ref="$r/$image:$VERSION"
+              if out=$(docker buildx imagetools inspect "$ref" 2>&1); then echo "::error::$ref already exists"; exit 1; fi
+              # only "not found" means free, a network or login error stops the run. Docker Hub and GHCR also answer
+              # "denied"/"unauthorized"/"insufficient_scope" for a repository that does not exist yet (first publication).
+              if ! grep -qiE 'not found|manifest unknown|name unknown|insufficient_scope|denied|unauthorized' <<< "$out"; then
+                echo "::error::cannot check $ref: $out"; exit 1
+              fi
+              if ! grep -qiE 'not found|manifest unknown|name unknown' <<< "$out" && [ "$image" = nuorb ]; then
+                echo "::error::no access to $ref: $out"; exit 1
+              fi
+            done
+          done
+      # Erst alle drei für amd64 lokal bauen und prüfen: kritische Lücken mit verfügbarer Korrektur stoppen das Release
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
         with:
           context: docker
@@ -59,9 +105,23 @@ jobs:
           load: true
           tags: nuorb:scan
           build-args: |
-            NUORB_BUILD=${{ steps.meta.outputs.version }}
+            NUORB_BUILD=${{ steps.v.outputs.version }}
           cache-from: type=gha
-      - name: Image scan (Grype)
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+        with:
+          context: docker/sandbox
+          platforms: linux/amd64
+          load: true
+          tags: nuorb-sandbox:scan
+          cache-from: type=gha,scope=sandbox
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+        with:
+          context: docker/sandbox/egress
+          platforms: linux/amd64
+          load: true
+          tags: nuorb-egress:scan
+          cache-from: type=gha,scope=egress
+      - name: Image scan (Grype, nuorb)
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
         with:
           image: nuorb:scan
@@ -69,34 +129,110 @@ jobs:
           only-fixed: true
           fail-build: true
           output-format: table
+      - name: Image scan (Grype, nuorb-sandbox)
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
+        with:
+          image: nuorb-sandbox:scan
+          severity-cutoff: critical
+          only-fixed: true
+          fail-build: true
+          output-format: table
+      - name: Image scan (Grype, nuorb-egress)
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439  # v7.4.2
+        with:
+          image: nuorb-egress:scan
+          severity-cutoff: critical
+          only-fixed: true
+          fail-build: true
+          output-format: table
       - name: License check (NuOrb venv, new copyleft or unknown licenses stop the release)
         run: |
           docker run --rm --entrypoint cat nuorb:scan /usr/share/doc/nuorb/python-packages.tsv | python3 docker/tools/license-check.py
-      - name: SBOM (SPDX)
+      - name: SBOM (SPDX, nuorb)
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c  # v0.24.3
         with:
           image: nuorb:scan
           format: spdx-json
           output-file: nuorb-sbom.spdx.json
+          artifact-name: nuorb-sbom.spdx.json
           upload-artifact: true
           upload-release-assets: false
-      - id: push
+      - name: SBOM (SPDX, nuorb-sandbox)
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c  # v0.24.3
+        with:
+          image: nuorb-sandbox:scan
+          format: spdx-json
+          output-file: nuorb-sandbox-sbom.spdx.json
+          artifact-name: nuorb-sandbox-sbom.spdx.json
+          upload-artifact: true
+          upload-release-assets: false
+      - name: SBOM (SPDX, nuorb-egress)
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c  # v0.24.3
+        with:
+          image: nuorb-egress:scan
+          format: spdx-json
+          output-file: nuorb-egress-sbom.spdx.json
+          artifact-name: nuorb-egress-sbom.spdx.json
+          upload-artifact: true
+          upload-release-assets: false
+      - id: push_sandbox
+        name: Publish nuorb-sandbox
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+        with:
+          context: docker/sandbox
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.v.outputs.sandbox }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=sandbox
+          cache-to: type=gha,mode=max,scope=sandbox
+      - name: Attest nuorb-sandbox (provenance in GHCR, check with gh attestation verify)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ghcr.io/anarki-lnx/nuorb-sandbox
+          subject-digest: ${{ steps.push_sandbox.outputs.digest }}
+          push-to-registry: true
+      - id: push_egress
+        name: Publish nuorb-egress
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+        with:
+          context: docker/sandbox/egress
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.v.outputs.egress }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=egress
+          cache-to: type=gha,mode=max,scope=egress
+      - name: Attest nuorb-egress (provenance in GHCR, check with gh attestation verify)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ghcr.io/anarki-lnx/nuorb-egress
+          subject-digest: ${{ steps.push_egress.outputs.digest }}
+          push-to-registry: true
+      - id: push_nuorb
+        name: Publish nuorb
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
         with:
           context: docker
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.v.outputs.nuorb }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
           build-args: |
-            NUORB_BUILD=${{ steps.meta.outputs.version }}
+            NUORB_BUILD=${{ steps.v.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Attest the image (provenance in GHCR, check with gh attestation verify)
+      - name: Attest nuorb (provenance in GHCR, check with gh attestation verify)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-name: ghcr.io/anarki-lnx/nuorb
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-digest: ${{ steps.push_nuorb.outputs.digest }}
           push-to-registry: true
       - name: Attach the SBOM to the release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -106,4 +242,4 @@ jobs:
         run: |
           # release-files.yml legt den Entwurf an; kurz warten, falls er noch fehlt
           for i in $(seq 1 30); do gh release view "$TAG" >/dev/null 2>&1 && break; sleep 10; done
-          gh release upload "$TAG" --clobber nuorb-sbom.spdx.json
+          gh release upload "$TAG" --clobber nuorb-sbom.spdx.json nuorb-sandbox-sbom.spdx.json nuorb-egress-sbom.spdx.json

@@ -23,7 +23,7 @@ wurden (QR-Code oder Code im Admin-Panel).
 | CPU | 4 Kerne | 6+ Kerne (Spracherkennung läuft auf der CPU, ~1,5 s pro Satz) |
 | RAM | 4 GB frei | 6 GB |
 | Platte | 8 GB | 15 GB |
-| Software | Docker Engine 24+ mit Compose v2 (`docker compose version`) | aktuelle Version |
+| Software | Docker Engine 24+ mit Compose v2 (`docker compose version`), für Coding **28+** mit Seccomp | aktuelle Version |
 | Netz | Server und Smartphone im selben Heimnetz **oder** per VPN verbunden | feste IP für den Server |
 | Gehirn | Ollama im Heimnetz **oder** ein Anthropic-API-Schlüssel | beides |
 
@@ -71,6 +71,9 @@ docker compose logs nuorb | grep -i "setup code"
    Claude-Schlüssel oder beides) und zeigt den Fortschritt der Modell-Downloads.
 
 `<server-ip>` ist die Adresse des Rechners bzw. der VM/des LXC, auf dem Docker läuft (`hostname -I`).
+
+So läuft NuOrb **ohne Coding**, und die Herkunft des Images wird nicht geprüft. Für Coding, Docker Hub oder einen eigenen
+Build nimmst du `install.sh` (`--coding`, `--registry dockerhub`, `--build`), siehe [INSTALL.de.md](../INSTALL.de.md).
 
 ### Smartphone koppeln
 
@@ -122,6 +125,18 @@ einmal neu koppeln.
 |---|---|
 | `data` → `/opt/data` | Hermes-Konfiguration, Schlüssel (`.env`, im Admin nur als „gesetzt …1234“ sichtbar), Gedächtnis, Sitzungen, Zeitpläne, Skills; unter `nuorb/`: Admin-Passwort-Hash, Sicherungen, Zertifikate, gekoppelte Geräte, Protokolle |
 | `models` → `/opt/models` | Stimmen (`voices/`) und Spracherkennung (`stt/`) |
+| `state` → `/opt/nuorb-state` | ab v0.7.8: NuOrbs Zustand (Admin-Zugang, Geräte, Zertifikate, Regeln, Aufgaben) |
+
+Nur mit Coding (`install.sh --coding`), der Name beginnt mit `NUORB_SANDBOX_PREFIX` (Vorgabe `nuorb`):
+
+| Volume | Inhalt |
+|---|---|
+| `nuorb_coding` | Coding-Gateway: Schlüssel, Sitzungen, Einstellungen. Die Sandbox sieht es nie |
+| `nuorb_sandbox_work` | deine Projekte (nicht in der Sicherung vor Updates) |
+| `nuorb_coding_pub`, `nuorb_sandbox_sock`, `nuorb_sandbox_sshconf` | öffentlicher Schlüssel, Verbindung und SSH-Einstellung, werden beim Start neu angelegt |
+
+`COMPOSE_FILE` in der `.env` nennt die verwendeten Compose-Dateien. Eigene Dateien darfst du dort ergänzen. Ein Update behält
+sie, NuOrbs eigene Dateien werden dabei ersetzt.
 
 ## Netz und Sicherheit
 

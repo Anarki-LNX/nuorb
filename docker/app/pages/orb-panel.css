@@ -1,30 +1,40 @@
 /* NuOrb (Docker): Orb im Admin-Panel (M21). Nur innerhalb von .op, damit die übrigen Ansichten unberührt bleiben.
    Farben aus /ui/tokens.css, Orb ohne WebGL aus /ui/orb.css, Knöpfe aus admin.css. */
-.op-toggle { position: fixed; right: 14px; bottom: 10px; z-index: 40; display: inline-flex; align-items: center; gap: 9px; height: 44px;
-  padding: 0 16px; border: 1px solid var(--line-strong); border-radius: 22px; background: var(--bg-2); color: var(--text); font-weight: 600; }
-.op-toggle:hover { border-color: var(--cyan); }
-.op-ball { width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--cyan);
-  background: radial-gradient(circle at 50% 35%, var(--cyan-soft), var(--bg-1) 70%); box-shadow: 0 0 10px var(--cyan-glow); }
-.op[data-state="error"] .op-ball, .op[data-alert="true"] .op-ball { border-color: var(--amber); }
-.op[data-state="offline"] .op-ball { border-color: var(--text-3); box-shadow: none; }
-.op-badge { display: none; width: 20px; height: 20px; border-radius: 50%; background: var(--amber); color: var(--bg-0); font-weight: 700; line-height: 20px; }
-.op[data-alert="true"] .op-badge { display: inline-block; }
-.op-toggle[aria-expanded="true"] { display: none; }
+.op-toggle { display: inline-flex; align-items: center; gap: 9px; min-height: 42px; padding: 0 14px; border: 1px solid var(--line-strong);
+  border-radius: 12px; background: var(--panel-hi); color: var(--text); font-weight: 600; }
+.op-toggle:hover, .op-toggle[aria-expanded="true"] { border-color: var(--cyan); }
+.op-ball { width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--cyan);
+  background: radial-gradient(circle at 50% 35%, var(--cyan-soft), var(--bg-1) 70%); }
+.op-toggle[data-state="error"] .op-ball, .op-toggle[data-alert="true"] .op-ball { border-color: var(--amber); }
+.op-toggle[data-state="offline"] .op-ball { border-color: var(--text-3); }
+.op-badge { display: none; width: 20px; height: 20px; border-radius: 50%; background: var(--amber); color: var(--bg-0); font-weight: 700; line-height: 20px; text-align: center; }
+.op-toggle[data-alert="true"] .op-badge { display: inline-block; }
 
-.op-panel { position: fixed; right: 14px; bottom: 14px; z-index: 40; display: flex; flex-direction: column; width: min(440px, calc(100vw - 28px));
-  height: min(760px, calc(100vh - 28px)); height: min(760px, calc(100dvh - 28px)); overflow: hidden; border: 1px solid var(--line-strong);
-  border-radius: var(--radius); background: var(--bg-1); box-shadow: 0 18px 60px rgba(0, 0, 0, .6); }
+/* Angedockt: Spalte rechts, der Inhalt des Panels macht dafür Platz (admin.css, --dock-w). Groß: ganzes Fenster. */
+.op-panel { position: fixed; right: 0; top: 0; bottom: 0; z-index: 40; display: flex; flex-direction: column; width: var(--dock-w, 420px);
+  overflow: hidden; border-left: 1px solid var(--line-strong); background: linear-gradient(180deg, var(--bg-2), var(--bg-1) 30%, var(--bg-0)); }
+.op[data-size="max"] .op-panel { left: 0; width: auto; border: 0; padding-bottom: env(safe-area-inset-bottom);
+  background: radial-gradient(55% 45% at 50% 18%, rgba(20, 150, 160, .2), transparent 75%), var(--bg-0); }
 .op-head { display: flex; align-items: center; gap: 8px; flex: none; padding: 10px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-.op-title { flex: 1 1 120px; min-width: 0; }
+.op-title { flex: 1 1 70px; min-width: 0; }
+.op-head .btn { padding-inline: 9px; }
+.op-title h2 { margin: 0; font-size: 17px; }
 .op-title p { margin: 0; color: var(--text-2); font-size: 13px; }
-.op-orb { position: relative; width: 84px; height: 84px; flex: none; }
-.op-orb canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.op-orb { --op-d: 124px; order: 5; position: relative; flex: 1 0 100%; width: 100%; height: var(--op-d); }
+.op-orb canvas, .op-orb .orb-css { position: absolute; inset: 0 auto 0 50%; width: var(--op-d); height: var(--op-d); transform: translateX(-50%); }
 .op[data-orb="css"] .op-orb canvas { visibility: hidden; }
+/* Wellen nur, solange der Orb zuhört oder spricht */
+.op-wave { order: 6; flex: 1 0 100%; display: none; align-items: center; justify-content: center; gap: 4px; height: 28px; }
+.op[data-state="listening"] .op-wave, .op[data-state="speaking"] .op-wave { display: flex; }
+.op-wave i { width: 3px; height: 100%; border-radius: 2px; background: var(--cyan); transform: scaleY(.3); animation: op-wave 1s ease-in-out infinite alternate; }
+.op-wave i:nth-child(2n) { animation-delay: -.35s; }
+.op-wave i:nth-child(3n) { animation-delay: -.7s; }
+@keyframes op-wave { to { transform: scaleY(1); } }
 
 .op-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 12px 14px; }
 .op-status { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .op-status .chip { white-space: normal; height: auto; min-height: 26px; }
-.op-log { flex: 1 0 180px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 2px; }
+.op-log { flex: 1 0 140px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 2px; }
 .op-msg { border: 1px solid var(--line); border-radius: 12px; padding: 8px 11px; background: var(--panel); }
 .op-user { margin-left: 28px; background: var(--panel-hi); }
 .op-tool { border-style: dashed; font-size: 12.5px; }
@@ -48,20 +58,41 @@
 .op-list li { padding: 5px 0; overflow-wrap: anywhere; }
 .op-list .warn { color: var(--amber); }
 
-.op-form { flex: none; padding: 10px 14px 12px; border-top: 1px solid var(--line); max-height: 50%; overflow-y: auto; }
-.op-label { display: block; margin-bottom: 4px; color: var(--text-2); font-size: 13px; }
+.op-form { flex: none; padding: 10px 14px 12px; border-top: 1px solid var(--line); max-height: 62%; overflow-y: auto; }
+.op-kinds { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.op-kind { position: relative; display: flex; align-items: center; justify-content: center; min-height: 46px; padding: 6px 8px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--panel); color: var(--text-2); text-align: center; font-size: 13.5px; line-height: 1.25; cursor: pointer; }
+.op-kind input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.op-kind:hover { border-color: var(--line-strong); }
+.op-kind:has(input:checked) { border-color: var(--cyan); background: var(--panel-hi); color: var(--text); font-weight: 600; }
+.op-kind:has(input:focus-visible) { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.op-form .op-note { margin: 6px 0 8px; color: var(--text-2); font-size: 13px; }
+.op-form .op-warn { color: var(--amber); font-size: 13px; }
+.op-form .op-warn:empty { display: none; }
+.op-form select { margin-bottom: 4px; }
+.op-label { display: block; margin: 6px 0 4px; color: var(--text-2); font-size: 13px; }
 .op-form textarea { display: block; width: 100%; min-height: 54px; resize: vertical; padding: 8px 10px; border: 1px solid var(--line-strong);
   border-radius: 10px; background: var(--bg-0); }
 .op-check { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; }
 .op-form p { margin: 4px 0 0; }
 .op :focus-visible, .op-toggle:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
 
-/* Kleine Bildschirme: ganzer Bildschirm, größere Tippflächen */
+/* Große Ansicht: Orb in der Mitte, darunter Gespräch und Eingabe in lesbarer Breite */
+.op[data-size="max"] .op-head { justify-content: flex-end; border: 0; padding: 14px 20px 0; }
+.op[data-size="max"] .op-orb { --op-d: min(34vh, 330px); }
+.op[data-size="max"] .op-body, .op[data-size="max"] .op-form { width: min(880px, 100%); margin-inline: auto; }
+.op[data-size="max"] .op-form { border: 0; }
+
+/* Schmal oder niedrig: größere Tippflächen, kleinerer Orb */
 @media (max-width: 560px) {
-  .op-panel { inset: 0; width: auto; height: auto; border: 0; border-radius: 0; padding-bottom: env(safe-area-inset-bottom); }
-  .op-orb { width: 54px; height: 54px; }
+  .op[data-size="max"] .op-head { padding: 8px 12px 0; }
+  .op[data-size="max"] .op-orb { --op-d: 120px; }
   .op-panel .btn { min-height: 44px; }
   .op-form textarea { font-size: 16px; }   /* sonst zoomt iOS beim Schreiben */
+  .op-form { max-height: 60%; }
 }
-@media (max-height: 560px) { .op-orb { width: 44px; height: 44px; } .op-log { flex-basis: 120px; } }
+@media (max-height: 620px) {
+  .op .op-orb, .op[data-size="max"] .op-orb { --op-d: 64px; }
+  .op-log { flex-basis: 110px; }
+}
 @media (prefers-reduced-motion: reduce) { .op * { animation: none !important; transition: none !important; scroll-behavior: auto; } }

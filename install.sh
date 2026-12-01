@@ -37,6 +37,15 @@ SOURCE=""                    # local docker/ folder instead of download (develop
 IMAGE=""                     # use this image instead of ghcr.io/anarki-lnx/nuorb (development)
 IP=""
 BIND=""                      # NUORB_BIND: Adresse, an die die Ports gebunden werden (leer = alle)
+CODING=""                    # 1 = --coding, 0 = --no-coding, leer = wie bisher (neu: aus)
+REGISTRY=""                  # --registry: ghcr (Vorgabe) oder dockerhub
+BUILD=0                      # --build: Images aus dem Quellcode bauen
+IMG_VERSION=""               # --image-version: Testversion der Images (nur mit --source)
+TO_RELEASE=0                 # --switch-to-release: eigenen Build durch ein Release ersetzen
+UPDATE=0                     # 1 = in DIR gab es schon eine Installation
+READY=0                      # 1 = nach dem Start gesund und stabil
+STAGE=""                     # Zwischenordner für geladene Dateien (nur während fetch_files)
+trap '[ -z "$STAGE" ] || rm -rf -- "$STAGE"' EXIT
 OLLAMA=""                    # URL des lokalen Gehirns (Ollama oder OpenAI-kompatibel), oder "none"
 LLM_KEY=""
 
@@ -86,13 +95,25 @@ NuOrb server installer (install, update, repair)
   --no-firewall     do not check or change the firewall
   --bind ADDRESS    publish the ports only on this address (default: all, needed for VPN access)
   --uninstall       remove NuOrb (asks; data only with an extra confirmation)
-  --delete-data     with --uninstall: also delete ALL data (volumes data and state, .env, control/, certs/), no question
+  --delete-data     with --uninstall: also delete ALL data (volumes data and state, coding with its projects,
+                    .env, control/, certs/), no question
   --delete-models   with --delete-data: also delete the downloaded models (volumes models and ollama)
   --delete-backups  with --delete-data: also delete the backups in DIR/backups
   --rollback        restore the backup made before the last update (settings, compose files, data)
   --no-panel-update do not set up the helper for "Update now" in the admin panel
   --name NAME       other project/container name, for a second instance (default: nuorb)
   --release TAG     install this release, e.g. v0.7.0 (default: the newest release)
+  --coding          also install coding: coding gateway, isolated sandbox and egress proxy
+                    (needs Docker Engine 28 or newer, about 1 GB more disk and up to 2 GB more memory)
+  --no-coding       switch coding off again (its data and projects stay). Without one of the
+                    two options an update keeps coding as it is
+  --registry NAME   where the images come from: ghcr (default) or dockerhub; updates keep it
+  --switch-to-release  replace images you built yourself by a release
+
+From the source code (run install.sh from a checkout):
+  --build           build all images from the source code instead of downloading them
+  --source DIR      take compose.yaml and the other files from this docker/ folder
+  --image-version V use the published test images of version V, e.g. 0.7.8-dev.1 (with --source)
   --help
 EOF
 }
@@ -120,6 +141,12 @@ while [ $# -gt 0 ]; do
     --source) SOURCE="$2"; shift ;;
     --release) RELEASE="$2"; shift ;;
     --image) IMAGE="$2"; shift ;;
+    --coding) CODING=1 ;;
+    --no-coding) CODING=0 ;;
+    --registry) REGISTRY="$2"; shift ;;
+    --build) BUILD=1 ;;
+    --image-version) IMG_VERSION="$2"; shift ;;
+    --switch-to-release) TO_RELEASE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) fail "$(t "Unknown option: $1" "Unbekannte Option: $1")" "$(usage)" ;;
   esac
@@ -129,6 +156,26 @@ case "$UI_PORT$ADMIN_PORT" in *[!0-9]*|"") fail "--ports UI,ADMIN" ;; esac
 case "$NAME" in *[!a-z0-9_-]*|"") fail "--name: a-z 0-9 _ -" ;; esac
 [ "$DEL_DATA$DEL_MODELS$DEL_BACKUPS" = 000 ] || [ "$UNINSTALL" = 1 ] || fail "--delete-data/--delete-models/--delete-backups: --uninstall"
 [ -n "$LANG_SEL" ] && case "$LANG_SEL" in de|en) ;; *) fail "--lang de|en" ;; esac
+case "$REGISTRY" in
+  "") ;;
+  ghcr) REGISTRY="ghcr.io/anarki-lnx" ;;
+  dockerhub) REGISTRY="docker.io/anarkilnx" ;;
+  *) fail "--registry ghcr|dockerhub" ;;
+esac
+if [ "$BUILD" = 1 ]; then
+  { [ -z "$IMAGE" ] && [ -z "$IMG_VERSION" ] && [ -z "$REGISTRY" ]; } || fail "--build: $(t "not together with" "nicht zusammen mit") --image, --image-version, --registry"
+  if [ -z "$SOURCE" ]; then   # aus einem Checkout gestartet: docker/ daneben
+    for d in "$(dirname -- "$0")/docker" "$(dirname -- "$0")"; do
+      if [ -f "$d/Dockerfile" ] && [ -f "$d/compose.yaml" ]; then SOURCE=$(cd -P -- "$d" && pwd -P); break; fi
+    done
+  fi
+  { [ -n "$SOURCE" ] && [ -f "$SOURCE/Dockerfile" ]; } || fail "--build: $(t "run install.sh from a checkout, or pass --source <docker folder>" "install.sh aus einem Checkout starten oder --source <docker-Ordner> angeben")"
+fi
+if [ -n "$IMG_VERSION" ]; then
+  { [ -n "$SOURCE" ] && [ -z "$IMAGE" ]; } || fail "--image-version: $(t "only with --source and without --image" "nur mit --source und ohne --image")"
+  [[ "$IMG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]] || fail "--image-version: X.Y.Z-dev.N"
+fi
+[ "$CODING" != 1 ] || [ -z "$IMAGE" ] || fail "--coding: $(t "not with --image (sandbox and proxy need the same version), use --build" "nicht mit --image (Sandbox und Proxy brauchen dieselbe Version), bitte --build nehmen")"
 DIR="${DIR/#\~/$HOME}"
 VOL_PREFIX="$NAME"   # Volumes <name>_data, <name>_models, <name>_state (ab v0.7.8)
 
@@ -179,6 +226,82 @@ pkg_hint() {   # pkg_hint <what>  -> install command for this distribution
 # ------------------------------------------------------------------ Docker
 DOCKER=(docker)
 dc() { (cd "$DIR" && "${DOCKER[@]}" compose "$@"); }
+
+# Image eines Dienstes. „config --images“ nennt die Images aller Dienste in wechselnder Reihenfolge: Mit Coding käme
+# dort die Sandbox oder der Proxy zuerst, und Sicherung, Rückkehr und Herkunftsprüfung träfen das falsche Image.
+svc_image() {   # svc_image DIENST
+  dc config 2>/dev/null | awk -v s="$1" '
+    /^[^ ]/ { top = ($1 == "services:"); cur = ""; next }
+    top && /^  [^ ]/ { cur = $1; gsub(/[":]/, "", cur); next }
+    top && cur == s && /^    image: / { v = $2; gsub(/"/, "", v); print v; exit }'
+}
+
+# ------------------------------------------------------------------ coding (optional)
+# Eingeschaltet heißt: sandbox/compose.sandbox.yaml steht in COMPOSE_FILE in der .env. Nur so gilt das Overlay auch für
+# „docker compose“ von Hand. Ein Update ändert daran nichts, abschalten geht nur mit --no-coding.
+CODING_FILE="sandbox/compose.sandbox.yaml"
+coding_installed() { case ":$(get_env COMPOSE_FILE):" in *":$CODING_FILE:"*|*":./$CODING_FILE:"*) return 0 ;; *) return 1 ;; esac; }
+coding_prefix() { local p; p=$(get_env NUORB_SANDBOX_PREFIX); printf '%s' "${p:-nuorb}"; }   # Vorgabe wie in compose.sandbox.yaml
+coding_services() { if coding_installed; then echo "nuorb sandbox egress"; else echo "nuorb"; fi; }
+extra_compose_files() {   # eigene Compose-Dateien aus COMPOSE_FILE (nicht die von NuOrb), eine je Zeile
+  local f
+  get_env COMPOSE_FILE | tr ':' '\n' | while IFS= read -r f; do
+    case "${f#./}" in ""|compose.yaml|compose.override.yaml|"$CODING_FILE") ;; *) printf '%s\n' "$f" ;; esac
+  done
+}
+preflight() {   # vor jeder Änderung (auch vor der Sicherung): passt der gewünschte Weg zu dieser Installation?
+  local v f
+  [ -f "$DIR/.env" ] && UPDATE=1
+  if [ -z "$CODING" ]; then
+    if coding_installed; then CODING=1
+    elif [ "$UPDATE" = 0 ] && [ -z "$IMAGE" ] && [ "$YES" = 0 ] && [ -n "$TTY" ] \
+         && confirm "$(t "Also install coding (isolated sandbox for programming tasks, needs about 1 GB more)?" \
+                         "Auch Coding installieren (abgeschottete Sandbox für Programmieraufgaben, braucht etwa 1 GB mehr)?")" n; then CODING=1
+    else CODING=0; fi
+  fi
+  if [ "$CODING" = 1 ] && [ -n "$IMAGE" ]; then
+    fail "$(t "Coding is switched on here. --image would start NuOrb with a sandbox of another version. Use --build (or --no-coding). Nothing was changed." \
+              "Hier ist Coding eingeschaltet. Mit --image liefe NuOrb mit einer Sandbox anderer Version. Bitte --build nehmen (oder --no-coding). Es wurde nichts geändert.")"
+  fi
+  v=$(get_env NUORB_VERSION)
+  case "$v" in dev-*|*-dev.*)
+    if [ -z "$SOURCE$IMAGE" ] && [ "$TO_RELEASE" = 0 ]; then
+      fail "$(t "This installation uses images you built yourself or test images ($v). A release could be older. Nothing was changed." \
+                "Diese Installation nutzt selbst gebaute Images oder Testimages ($v). Ein Release könnte älter sein. Es wurde nichts geändert.")" \
+           "$(t "Update it the same way as it was installed (--build or --image-version, from a checkout)." "Aktualisiere sie so, wie sie installiert wurde (--build oder --image-version, aus einem Checkout).")" \
+           "$(t "Switch to a release on purpose: --switch-to-release" "Bewusst auf ein Release wechseln: --switch-to-release")"
+    fi ;;
+  esac
+  while IFS= read -r f; do
+    [ -z "$f" ] || ( cd "$DIR" && [ -f "$f" ] ) || fail "$(t "COMPOSE_FILE in $DIR/.env names $f, but the file is missing. Nothing was changed." \
+                                                             "COMPOSE_FILE in $DIR/.env nennt $f, aber die Datei fehlt. Es wurde nichts geändert.")"
+  done < <(extra_compose_files)
+  if needs_override && [ -f "$DIR/compose.override.yaml" ] && ! own_override; then
+    fail "$(t "$DIR/compose.override.yaml is your own file, the installer needs that name here. Nothing was changed." \
+              "$DIR/compose.override.yaml ist deine eigene Datei, der Installer braucht diesen Namen hier selbst. Es wurde nichts geändert.")" \
+         "$(t "Rename it, e.g. to compose.user.yaml, and add it to COMPOSE_FILE in .env (compose.yaml:compose.user.yaml)." \
+              "Benenne sie um, z. B. in compose.user.yaml, und trage sie in COMPOSE_FILE in der .env ein (compose.yaml:compose.user.yaml).")"
+  fi
+  [ "$CODING" = 0 ] || check_coding_host
+}
+check_coding_host() {   # ohne diese Voraussetzungen wäre die Sandbox nicht abgeschottet: dann kein Coding
+  local v sec
+  v=$("${DOCKER[@]}" info --format '{{.ServerVersion}}' 2>/dev/null || true)
+  case "${v%%.*}" in ""|*[!0-9]*) v="0 ($v)" ;; esac
+  if [ "${v%%[. ]*}" -lt 28 ]; then
+    fail "$(t "Coding needs Docker Engine 28 or newer, found $v. Older versions ignore the setting that keeps the sandbox away from this server. Nothing was changed." \
+              "Coding braucht Docker Engine 28 oder neuer, gefunden: $v. Ältere Versionen ignorieren die Einstellung, die die Sandbox von diesem Server fernhält. Es wurde nichts geändert.")" \
+         "$(t "Update Docker, or install without coding (--no-coding)." "Docker aktualisieren oder ohne Coding installieren (--no-coding).")"
+  fi
+  sec=$("${DOCKER[@]}" info --format '{{json .SecurityOptions}}' 2>/dev/null || true)
+  case "$sec" in *name=seccomp*) ;; *)
+    fail "$(t "Coding needs Docker with seccomp, this Docker runs without it. Nothing was changed (--no-coding installs without coding)." \
+              "Coding braucht Docker mit Seccomp, dieses Docker läuft ohne. Es wurde nichts geändert (--no-coding installiert ohne Coding).")" ;;
+  esac
+  ok "$(t "Coding: Docker $v, seccomp" "Coding: Docker $v, Seccomp")"
+}
+needs_override() { [ "$NAME" != nuorb ] || [ -n "$IMAGE" ] || [ "$VOL_PREFIX" != nuorb ]; }
+own_override() { head -1 "$DIR/compose.override.yaml" 2>/dev/null | grep -q '^# Written by install.sh'; }
 
 check_docker() {
   step "$(t "Checking requirements" "Voraussetzungen prüfen")"
@@ -241,7 +364,8 @@ uninstall() {
   step "$(t "Uninstall NuOrb" "NuOrb entfernen")"
   [ -f "$DIR/compose.yaml" ] || fail "$(t "No installation in $DIR (use --dir)." "Keine Installation in $DIR (--dir angeben).")"
   { [ "$DEL_MODELS" = 1 ] || [ "$DEL_BACKUPS" = 1 ]; } && [ "$DEL_DATA" != 1 ] && fail "--delete-models / --delete-backups: --delete-data"
-  local inter=0 del=0 a v left="" nb=0
+  local inter=0 del=0 a v left="" nb=0 cp; cp=$(coding_prefix)   # vor dem Löschen der .env lesen
+  [ -n "$(get_env NUORB_SANDBOX_PREFIX)" ] || coding_installed || cp=""   # hier gab es nie Coding
   [ -n "$TTY" ] && [ "$YES" = 0 ] && inter=1
   if [ "$DEL_DATA" != 1 ]; then
     confirm "$(t "Stop and remove the NuOrb container in $DIR?" "NuOrb-Container in $DIR stoppen und entfernen?")" n || exit 0
@@ -255,8 +379,8 @@ uninstall() {
   fi
   if [ "$DEL_DATA" = 1 ]; then del=1
   elif [ "$inter" = 1 ]; then
-    printf '  %s!%s %s ' "$Y" "$N" "$(t "Also delete ALL data (password, keys, memory, paired phones, settings)? Type DELETE to confirm, Enter keeps the data:" \
-                                         "Auch ALLE Daten löschen (Passwort, Schlüssel, Gedächtnis, gekoppelte Smartphones, Einstellungen)? Zum Bestätigen LÖSCHEN eintippen, Enter behält sie:")" > "$TTY"
+    printf '  %s!%s %s ' "$Y" "$N" "$(t "Also delete ALL data (password, keys, memory, paired phones, settings, coding projects)? Type DELETE to confirm, Enter keeps the data:" \
+                                         "Auch ALLE Daten löschen (Passwort, Schlüssel, Gedächtnis, gekoppelte Smartphones, Einstellungen, Coding-Projekte)? Zum Bestätigen LÖSCHEN eintippen, Enter behält sie:")" > "$TTY"
     IFS= read -r a < "$TTY" || true
     { [ "$a" = DELETE ] || [ "$a" = "LÖSCHEN" ]; } && del=1
   fi
@@ -265,6 +389,12 @@ uninstall() {
       "${DOCKER[@]}" volume rm "${VOL_PREFIX}_$v" >/dev/null 2>&1 || true
       "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_$v" >/dev/null 2>&1 && left="$left ${VOL_PREFIX}_$v"
     done
+    if [ -n "$cp" ]; then
+      for v in coding coding_pub sandbox_work sandbox_sock sandbox_sshconf; do
+        "${DOCKER[@]}" volume rm "${cp}_$v" >/dev/null 2>&1 || true
+        "${DOCKER[@]}" volume inspect "${cp}_$v" >/dev/null 2>&1 && left="$left ${cp}_$v"
+      done
+    fi
     rm -rf -- "${DIR:?}/.env" "${DIR:?}/control" "${DIR:?}/.update-helper" "${DIR:?}/certs" 2>/dev/null \
       || warn "$(t "Some files in $DIR could not be deleted (owned by root?):" "Einige Dateien in $DIR ließen sich nicht löschen (gehören root?):") sudo rm -rf $DIR/control $DIR/certs"
     if { [ "$DEL_MODELS" = 1 ] || { [ "$inter" = 1 ] && confirm "$(t "Also delete the downloaded models (${VOL_PREFIX}_models, ${VOL_PREFIX}_ollama; downloaded again when needed)?" \
@@ -421,7 +551,9 @@ verify_sums() {   # verify_sums FILE
 IMG_REPO="ghcr.io/anarki-lnx/nuorb"
 ATT_IMG_WORKFLOW="$REPO/.github/workflows/docker.yml"
 check_image_attestation() {   # check_image_attestation DIGEST TAG TMPDIR [REPO]: 0 ok, 1 keine gültige, 2 nicht möglich, 3 ohne gh
-  local dig="$1" tag="$2" d="$3" repo="${4:-$IMG_REPO}" code gh="${NUORB_GH:-gh}" api="${NUORB_API_BASE:-https://api.github.com}"
+  # Leeres TAG nur bei Testversionen (--image-version): die baut docker.yml von Hand ohne Git-Tag
+  local dig="$1" tag="$2" d="$3" repo="${4:-$IMG_REPO}" code gh="${NUORB_GH:-gh}" api="${NUORB_API_BASE:-https://api.github.com}" ref=()
+  [ -z "$tag" ] || ref=(--source-ref "refs/tags/$tag")
   case "$dig" in sha256:*) ;; *) return 1 ;; esac
   code=$(curl -sS --retry 2 --max-time 60 -o "$d/img.json" -w '%{http_code}' -H 'Accept: application/vnd.github+json' \
            -H 'User-Agent: NuOrb-Server' "$api/repos/$REPO/attestations/$dig" 2>/dev/null) || return 2
@@ -431,34 +563,44 @@ check_image_attestation() {   # check_image_attestation DIGEST TAG TMPDIR [REPO]
   [ -s "$d/img.jsonl" ] || return 1
   gh_usable "$gh" || return 3
   "$gh" attestation verify "oci://$repo@$dig" --bundle "$d/img.jsonl" --repo "$REPO" --signer-workflow "$ATT_IMG_WORKFLOW" \
-    --source-ref "refs/tags/$tag" --deny-self-hosted-runners >/dev/null 2>&1 || return 1
+    "${ref[@]}" --deny-self-hosted-runners >/dev/null 2>&1 || return 1
   return 0
 }
-pin_image() {   # pin_image: Digest des eben geladenen Release-Images prüfen und festlegen
+pin_image() {   # pin_image [DIENST] [VARIABLE]: Digest des eben geladenen Images prüfen und in der .env festlegen
   # Das Repository des Images kommt aus der compose.yaml des Releases (über SHA256SUMS und deren Attestierung geprüft,
   # im Release ghcr.io/anarki-lnx/nuorb; im lokalen Rückweg-Test eine Registry auf 127.0.0.1). Die Prüfung bindet den
   # Digest kryptografisch an docker.yml und das Tag, der Name allein gibt nichts frei.
-  local ref repo dig d rc
-  ref=$(dc config --images 2>/dev/null | head -1 || true)
+  local svc="${1:-nuorb}" var="${2:-NUORB_IMAGE_DIGEST}" ref repo local_repo dig d rc tag="$RELEASE"
+  [ -z "$IMG_VERSION" ] || tag=""
+  ref=$(svc_image "$svc" || true)
   repo="${ref%@*}"; repo="${repo%:*}"
+  local_repo="${repo#docker.io/}"   # Docker nennt Images von Docker Hub ohne den Rechnernamen
   dig=$("${DOCKER[@]}" image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" 2>/dev/null \
-          | awk -v p="$repo@" 'index($0, p) == 1 { d = substr($0, length(p) + 1); if (d ~ /^sha256:[a-f0-9]+$/ && length(d) == 71) { print d; exit } }' || true)
+          | awk -v p="$local_repo@" 'index($0, p) == 1 { d = substr($0, length(p) + 1); if (d ~ /^sha256:[a-f0-9]+$/ && length(d) == 71) { print d; exit } }' || true)
   [ -n "$dig" ] || fail "$(t "The image $ref has no digest from $repo. Nothing was started." \
                              "Das Image $ref hat keinen Digest von $repo. Es wurde nichts gestartet.")"
+  if [ -n "$IMG_VERSION" ]; then
+    # Ohne Git-Tag bindet die Attestierung keine Version: Ein älteres echtes Image bestünde sie auch. Das Label schreibt
+    # docker.yml, und es gehört zum geprüften Digest.
+    local lv
+    lv=$("${DOCKER[@]}" image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$ref" 2>/dev/null || true)
+    [ "$lv" = "$IMG_VERSION" ] || fail "$(t "The image $ref is version $lv, not $IMG_VERSION. Nothing was started." \
+                                           "Das Image $ref hat die Version $lv, nicht $IMG_VERSION. Es wurde nichts gestartet.")"
+  fi
   d=$(mktemp -d "${TMPDIR:-/tmp}/nuorb-img.XXXXXX")
-  rc=0; check_image_attestation "$dig" "$RELEASE" "$d" "$repo" || rc=$?
+  rc=0; check_image_attestation "$dig" "$tag" "$d" "$repo" || rc=$?
   rm -rf "$d"
   case "$rc" in
-    0) ok "$(t "Image $dig is attested by the NuOrb image workflow for $RELEASE (verified)" \
-                 "Image $dig ist vom NuOrb-Image-Workflow für $RELEASE attestiert (geprüft)")" ;;
-    1) fail "$(t "The image of $RELEASE ($dig) has no valid attestation from $REPO. It was not started, please report this. Going back: install.sh --rollback" \
-                 "Das Image von $RELEASE ($dig) hat keine gültige Attestierung von $REPO. Es wurde nicht gestartet, bitte melden. Zurück: install.sh --rollback")" ;;
-    *) warn "$(t "WARNING: the image of $RELEASE ($dig) could not be verified (no current GitHub CLI gh or GitHub API not reachable). It is pinned to this digest, its origin is NOT verified." \
-                   "WARNUNG: Das Image von $RELEASE ($dig) ließ sich nicht prüfen (keine aktuelle GitHub-CLI gh oder GitHub-API nicht erreichbar). Es ist auf diesen Digest festgelegt, seine Herkunft ist NICHT geprüft.")"
+    0) ok "$(t "Image $dig is attested by the NuOrb image workflow for ${tag:-$IMG_VERSION} ($svc) (verified)" \
+                 "Image $dig ist vom NuOrb-Image-Workflow für ${tag:-$IMG_VERSION} ($svc) attestiert (geprüft)")" ;;
+    1) fail "$(t "The image of ${tag:-$IMG_VERSION} ($svc, $dig) has no valid attestation from $REPO. It was not started, please report this. Going back: install.sh --rollback" \
+                 "Das Image von ${tag:-$IMG_VERSION} ($svc, $dig) hat keine gültige Attestierung von $REPO. Es wurde nicht gestartet, bitte melden. Zurück: install.sh --rollback")" ;;
+    *) warn "$(t "WARNING: the image of ${tag:-$IMG_VERSION} ($svc, $dig) could not be verified (no current GitHub CLI gh or GitHub API not reachable). It is pinned to this digest, its origin is NOT verified." \
+                   "WARNUNG: Das Image von ${tag:-$IMG_VERSION} ($svc, $dig) ließ sich nicht prüfen (keine aktuelle GitHub-CLI gh oder GitHub-API nicht erreichbar). Es ist auf diesen Digest festgelegt, seine Herkunft ist NICHT geprüft.")"
        # dieselbe Regel wie bei SHA256SUMS: Opt-out, Ja im Terminal, oder schon bestätigt (SHA256SUMS dieses Laufs)
        [ -n "${NUORB_LISTED_CONFIRMED:-}" ] || unverified_gate /dev/null ;;
   esac
-  set_env NUORB_IMAGE_DIGEST "@$dig"
+  set_env "$var" "@$dig"
 }
 SUMS=""
 release_file() {   # release_file NAME DEST: aus dem Release laden und gegen SHA256SUMS prüfen
@@ -535,12 +677,17 @@ ulog() { mkdir -p "$DIR" && printf '%s %s\n' "$(date '+%F %T')" "$1" >> "$DIR/up
 # Ab v0.7.8 (Review A4): Daten- und Zustands-Volume gehören zusammen (gleicher Zeitpunkt, Container gestoppt). Lässt sich
 # eines davon nicht sichern, bricht das Update ab, bevor etwas geändert wird: Eine halbe Sicherung würde die Rückkehr
 # (von Hand oder automatisch durch die Update-Hilfe) mit nicht zusammenpassenden Ständen enden lassen.
-backup_volume() {   # backup_volume data|state BACKUP IMAGE: <name>_<vol> als BACKUP/<vol>.tar.gz
+backup_volume() {   # backup_volume data|state|coding BACKUP IMAGE: <name>_<vol> als BACKUP/<vol>.tar.gz
   local v="$1" b="$2" img="$3"
   if [ "$v" = data ]; then
     # Ohne cache/ und installs/: Zwischenspeicher und Laufzeiten von Hermes, die Hermes selbst wieder anlegt (sonst GB je Sicherung)
     "${DOCKER[@]}" run --rm --network none --user 0 --entrypoint sh -v "${VOL_PREFIX}_data:/d:ro" -v "$b:/b" "$img" \
       -c "tar czf /b/data.tar.gz --exclude=./cache --exclude=./installs -C /d . && chown $(id -u):$(id -g) /b/data.tar.gz && chmod 600 /b/data.tar.gz" >/dev/null 2>&1
+  elif [ "$v" = coding ]; then
+    # Coding-Gateway: Schlüssel, Sitzungen und Einstellungen. Ohne Projekte (Volume <name>_sandbox_work): Ein Update
+    # ändert sie nicht, und eine Rückkehr dürfte deine Arbeit seitdem nicht zurückdrehen.
+    "${DOCKER[@]}" run --rm --network none --user 0 --entrypoint sh -v "$(coding_prefix)_coding:/c:ro" -v "$b:/b" "$img" \
+      -c "tar czf /b/coding.tar.gz --numeric-owner --exclude=./home/cache --exclude=./home/logs -C /c . && chown $(id -u):$(id -g) /b/coding.tar.gz && chmod 600 /b/coding.tar.gz" >/dev/null 2>&1
   else
     # NuOrbs Zustand (Admin-Zugang, Geräte, Zertifikate, Regeln) ohne Protokolle und Zwischenspeicher, Besitzer als Zahl
     # (die Benutzer heißen nicht in jeder Version gleich).
@@ -568,12 +715,19 @@ backup_before_update() {   # Einstellungen, Compose-Dateien, Daten- und Zustands
   mkdir -p "$b" && chmod 700 "$DIR/backups" "$b"
   cp -p "$DIR/.env" "$DIR/compose.yaml" "$b/"
   [ -f "$DIR/compose.override.yaml" ] && cp -p "$DIR/compose.override.yaml" "$b/"
+  [ -d "$DIR/sandbox" ] && cp -a "$DIR/sandbox" "$b/"
+  # eigene Compose-Dateien im Ordner (andere Pfade verwaltet der Benutzer selbst)
+  local f
+  while IFS= read -r f; do
+    case "$f" in ""|/*|*..*) ;; *) mkdir -p "$b/extra/$(dirname -- "$f")" && cp -p "$DIR/$f" "$b/extra/$f" ;; esac
+  done < <(extra_compose_files)
   for v in data state; do   # state erst ab v0.7.8; fehlt es, ist die Sicherung eine von vor v0.7.8 (siehe restore_state)
     "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_$v" >/dev/null 2>&1 && vols="$vols $v"
   done
+  if coding_installed && "${DOCKER[@]}" volume inspect "$(coding_prefix)_coding" >/dev/null 2>&1; then vols="$vols coding"; fi
   if [ -n "$vols" ]; then
     # mit dem vorhandenen NuOrb-Image (kein zusätzlicher Download, außer es wurde entfernt), danach gehört die Datei dem Nutzer
-    img=$(dc config --images 2>/dev/null | head -1 || true)
+    img=$(svc_image nuorb || true)
     if [ -z "$img" ] || ! "${DOCKER[@]}" image inspect "$img" >/dev/null 2>&1; then dc pull --quiet nuorb >/dev/null 2>&1 || true; fi
     if [ -z "$img" ] || ! "${DOCKER[@]}" image inspect "$img" >/dev/null 2>&1; then
       backup_abort "$b" "" "$(t "the image of the installed version (${img:-?}) is not available" "das Image der installierten Version (${img:-?}) ist nicht verfügbar")"
@@ -581,8 +735,8 @@ backup_before_update() {   # Einstellungen, Compose-Dateien, Daten- und Zustands
     was_running=$(dc ps -q nuorb 2>/dev/null | head -1 || true)
     [ -z "$was_running" ] || dc stop nuorb >/dev/null 2>&1 || true
     for v in $vols; do
-      backup_volume "$v" "$b" "$img" || backup_abort "$b" "$was_running" "${VOL_PREFIX}_$v"
-      ok "$(t "Volume saved:" "Volume gesichert:") ${VOL_PREFIX}_$v ($(du -h "$b/$v.tar.gz" | cut -f1))"
+      backup_volume "$v" "$b" "$img" || backup_abort "$b" "$was_running" "$v (volume)"
+      ok "$(t "Volume saved:" "Volume gesichert:") $v ($(du -h "$b/$v.tar.gz" | cut -f1))"
     done
     [ -z "$was_running" ] || dc start nuorb >/dev/null 2>&1 || true
   fi
@@ -662,7 +816,7 @@ check_locks() {   # vor jeder Änderung der Rückkehr: Würde sie eine gesetzte 
   # zurückkehrt, ohne die Sperren zu klären, lässt sie wieder zu. Scheitert die Prüfung selbst: wie gesperrt.
   "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_state" >/dev/null 2>&1 || return 0   # vor v0.7.8: keine Sperren
   local img out gate="unclear" dev="unclear" bad=""
-  img=$(dc config --images 2>/dev/null | head -1 || true)
+  img=$(svc_image nuorb || true)
   if [ -n "$img" ] && "${DOCKER[@]}" image inspect "$img" >/dev/null 2>&1; then
     out=$(lock_state "$img" | grep -E '^NUORB-LOCKS gate=[a-z]+ dev=[a-z]+$' | head -1 || true)
     if [ -n "$out" ]; then gate=${out#*gate=}; gate=${gate%% *}; dev=${out#*dev=}; fi
@@ -697,7 +851,7 @@ rollback() {   # die Sicherung vor dem letzten Update wiederherstellen
   # Erst prüfen, dann ändern: Daten und Zustand werden nur zusammen zurückgeschrieben (Review A4)
   local f
   for f in .env compose.yaml; do [ -f "$b/$f" ] || fail "$(t "The backup $b is incomplete ($f missing). Nothing was changed." "Die Sicherung $b ist unvollständig ($f fehlt). Es wurde nichts geändert.")"; done
-  for f in data.tar.gz state.tar.gz; do
+  for f in data.tar.gz state.tar.gz coding.tar.gz; do
     [ ! -e "$b/$f" ] || gzip -t "$b/$f" 2>/dev/null \
       || fail "$(t "The backup $b is damaged ($f). Nothing was changed." "Die Sicherung $b ist beschädigt ($f). Es wurde nichts geändert.")"
   done
@@ -706,10 +860,14 @@ rollback() {   # die Sicherung vor dem letzten Update wiederherstellen
   fi
   check_locks   # vor der ersten Änderung (Review C1)
   cp -p "$b/.env" "$b/compose.yaml" "$DIR/"
-  if [ -f "$b/compose.override.yaml" ]; then cp -p "$b/compose.override.yaml" "$DIR/"; else rm -f "$DIR/compose.override.yaml"; fi
+  if [ -f "$b/compose.override.yaml" ]; then cp -p "$b/compose.override.yaml" "$DIR/"; 
+  elif own_override; then rm -f "$DIR/compose.override.yaml"; fi
+  # Das Overlay gehört zu genau dieser Version. War Coding damals aus, bleibt der Ordner liegen und wirkt nicht (COMPOSE_FILE).
+  if [ -d "$b/sandbox" ]; then rm -rf -- "${DIR:?}/sandbox"; cp -a "$b/sandbox" "$DIR/"; fi
+  [ ! -d "$b/extra" ] || cp -a "$b/extra/." "$DIR/"
   if [ -f "$b/data.tar.gz" ]; then
     dc stop nuorb >/dev/null 2>&1 || true
-    img=$(dc config --images 2>/dev/null | head -1 || true)
+    img=$(svc_image nuorb || true)
     "${DOCKER[@]}" image inspect "$img" >/dev/null 2>&1 || dc pull --quiet nuorb \
       || fail "$(t "The image of the old version is not available." "Das Image der alten Version ist nicht verfügbar.")"
     "${DOCKER[@]}" run --rm --network none --user 0 --entrypoint sh -v "${VOL_PREFIX}_data:/d" -v "$b:/b:ro" "$img" \
@@ -717,6 +875,12 @@ rollback() {   # die Sicherung vor dem letzten Update wiederherstellen
       || fail "$(t "Restoring the data failed. The backup is still in $b." "Wiederherstellen der Daten fehlgeschlagen. Die Sicherung liegt weiter in $b.")"
     ok "$(t "Data restored" "Daten wiederhergestellt")"
     restore_state "$b" "$img"
+    if [ -f "$b/coding.tar.gz" ]; then
+      "${DOCKER[@]}" run --rm --network none --user 0 --entrypoint sh -v "$(coding_prefix)_coding:/c" -v "$b:/b:ro" "$img" \
+        -c 'find /c -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar xzf /b/coding.tar.gz --numeric-owner -C /c' \
+        || fail "$(t "Restoring the coding data failed. The backup is still in $b." "Wiederherstellen der Coding-Daten fehlgeschlagen. Die Sicherung liegt weiter in $b.")"
+      ok "$(t "Coding data restored (projects unchanged)" "Coding-Daten wiederhergestellt (Projekte unverändert)")"
+    fi
   fi
   dc up -d --remove-orphans 2>&1 | sed 's/^/    /' || true
   ulog "rollback to $b"
@@ -878,22 +1042,49 @@ setup_update_helper() {
 }
 
 # ------------------------------------------------------------------ files
+# Erst alles in einen Zwischenordner laden und prüfen, dann übernehmen: Fehlt eine Datei im Release oder passt sie nicht,
+# bleibt die alte Installation vollständig.
 fetch_files() {
   step "$(t "Preparing $DIR" "$DIR vorbereiten")"
   mkdir -p "$DIR" "$DIR/control"   # Bind-Quelle anlegen, sonst legt Docker sie als root an (Löschen ginge dann nicht)
-  local f
+  local f src
+  STAGE=$(mktemp -d "$DIR/.stage.XXXXXX")
   if [ -n "$SOURCE" ]; then
-    for f in compose.yaml .env.example README.md; do cp "$SOURCE/$f" "$DIR/$f"; done
-    ok "compose.yaml, .env.example, README.md ($SOURCE)"
+    for f in compose.yaml .env.example README.md; do cp "$SOURCE/$f" "$STAGE/$f"; done
   else
     resolve_release
-    release_file compose.yaml "$DIR/compose.yaml"
-    release_file env.example "$DIR/.env.example"
-    release_file README.md "$DIR/README.md"
-    ok "compose.yaml, .env.example, README.md ($RELEASE, $(t "checksums ok" "Prüfsummen ok"))"
+    release_file compose.yaml "$STAGE/compose.yaml"
+    release_file env.example "$STAGE/.env.example"
+    release_file README.md "$STAGE/README.md"
   fi
-  # zweite Instanz bzw. Entwicklungs-Image: eigene Namen über compose.override.yaml (wird von Compose automatisch gelesen)
-  if [ "$NAME" != nuorb ] || [ -n "$IMAGE" ] || [ "$VOL_PREFIX" != nuorb ]; then
+  if [ "$CODING" = 1 ]; then
+    mkdir -p "$STAGE/sandbox/egress"
+    for f in compose.sandbox.yaml uds-relay.py ssh_config.nuorb-sandbox.conf egress/allowlist.txt; do
+      if [ -n "$SOURCE" ]; then cp "$SOURCE/sandbox/$f" "$STAGE/sandbox/$f"; else release_file "${f##*/}" "$STAGE/sandbox/$f"; fi
+    done
+  fi
+  for f in compose.yaml .env.example README.md; do mv -f -- "$STAGE/$f" "$DIR/$f"; done
+  if [ -n "$SOURCE" ]; then src="$SOURCE"; else src="$RELEASE, $(t "checksums ok" "Prüfsummen ok")"; fi
+  ok "compose.yaml, .env.example, README.md ($src)"
+  if [ "$CODING" = 1 ]; then
+    mkdir -p "$DIR/sandbox/egress"
+    for f in compose.sandbox.yaml uds-relay.py ssh_config.nuorb-sandbox.conf; do mv -f -- "$STAGE/sandbox/$f" "$DIR/sandbox/$f"; done
+    # Die Liste der erlaubten Ziele darf man anpassen: eine geänderte bleibt, die neue liegt daneben
+    f="$DIR/sandbox/egress/allowlist.txt"
+    if [ ! -f "$f" ] || cmp -s "$STAGE/sandbox/egress/allowlist.txt" "$f"; then mv -f -- "$STAGE/sandbox/egress/allowlist.txt" "$f"
+    else
+      mv -f -- "$STAGE/sandbox/egress/allowlist.txt" "$f.new"
+      warn "$(t "Keeping your list of allowed targets: $f (the new default is in allowlist.txt.new)" \
+                "Deine Liste der erlaubten Ziele bleibt: $f (die neue Vorgabe liegt in allowlist.txt.new)")"
+    fi
+    # Fest, egal welche umask hier gilt: Diese Dateien lesen andere Benutzer in den Containern, schreiben darf sie nur der Besitzer
+    chmod 755 "$DIR/sandbox" "$DIR/sandbox/egress"
+    chmod 644 "$DIR"/sandbox/{compose.sandbox.yaml,uds-relay.py,ssh_config.nuorb-sandbox.conf} "$f"
+    ok "Coding: $DIR/sandbox/"
+  fi
+  rm -rf -- "$STAGE"; STAGE=""
+  # zweite Instanz bzw. Entwicklungs-Image: eigene Namen über compose.override.yaml
+  if needs_override; then
     {
       echo "# Written by install.sh ($(date +%F)). Do not edit, run the installer again instead."
       [ "$NAME" != nuorb ] && echo "name: $NAME"
@@ -907,7 +1098,22 @@ fetch_files() {
       fi
     } > "$DIR/compose.override.yaml"
     ok "compose.override.yaml ($NAME)"
-  else rm -f "$DIR/compose.override.yaml"; fi
+  elif [ -f "$DIR/compose.override.yaml" ] && own_override; then rm -f "$DIR/compose.override.yaml"; fi   # nie eine eigene Datei
+}
+
+write_compose_files() {   # COMPOSE_FILE in der .env: NuOrb, eigene Namen, Coding, dann eigene Dateien des Benutzers
+  local list="compose.yaml" f extra
+  [ -f "$DIR/compose.override.yaml" ] && list="$list:compose.override.yaml"
+  if [ "$CODING" = 1 ]; then
+    list="$list:$CODING_FILE"
+    # Den Namen bei einer vorhandenen Installation nie ändern: Daran hängen die Coding-Daten und die Projekte
+    if ! coding_installed && [ -z "$(get_env NUORB_SANDBOX_PREFIX)" ]; then set_env NUORB_SANDBOX_PREFIX "$NAME"; fi
+  fi
+  extra=$(extra_compose_files)
+  while IFS= read -r f; do [ -z "$f" ] || list="$list:$f"; done <<< "$extra"
+  # Ohne Coding und ohne eigene Dateien findet Compose die Dateien selbst, außer die Zeile gibt es schon
+  if [ "$CODING" = 1 ] || [ -n "$(get_env COMPOSE_FILE)" ]; then set_env COMPOSE_FILE "$list"; fi
+  if [ "$CODING" = 1 ]; then ok "$(t "Coding: on" "Coding: an")"; fi
 }
 
 # ------------------------------------------------------------------ settings (.env)
@@ -939,7 +1145,7 @@ set_env() {   # set_env KEY VALUE  (in $DIR/.env)
   rm -f -- "$tmp"
   fail "$(t "Cannot update $f (disk full, owner or permissions?), nothing was changed." "$f lässt sich nicht ändern (Speicher voll, Besitzer oder Rechte?), es wurde nichts geändert.")"
 }
-get_env() { sed -n "s/^$1=//p" "$DIR/.env" 2>/dev/null | tail -1; }
+get_env() { sed -n "s/^$1=//p" "$DIR/.env" 2>/dev/null | tail -1 || true; }   # ohne .env leer (set -e, pipefail)
 
 # ------------------------------------------------------------------ lokales Gehirn: Ollama oder OpenAI-kompatibler Server
 bind_of() {   # bind_of PORT -> "all" | "loopback"
@@ -1136,15 +1342,58 @@ firewall() {
 }
 
 # ------------------------------------------------------------------ start
+source_version() {   # Version aus dem Inhalt: gleicher Quellcode ergibt dieselbe Version (Rechte und Zeiten zählen nicht)
+  ( cd "$SOURCE" && LC_ALL=C && export LC_ALL && find Dockerfile requirements.txt compose.yaml src app rootfs licenses patches \
+      sandbox/Dockerfile sandbox/entrypoint.sh sandbox/gitconfig sandbox/sshd_config sandbox/compose.sandbox.yaml sandbox/uds-relay.py \
+      sandbox/ssh_config.nuorb-sandbox.conf sandbox/egress/Dockerfile sandbox/egress/squid.conf \
+      -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12 )
+}
+build_images() {   # alle Images mit derselben Version bauen. localhost/… kann nie von Docker Hub kommen.
+  local v rev args=()
+  v=$(source_version) && [ "${#v}" = 12 ] || fail "$(t "Could not read the source code in $SOURCE." "Der Quellcode in $SOURCE lässt sich nicht lesen.")"
+  v="dev-$v"
+  # Nur wenn diese Dateien wirklich zu einem Git-Checkout gehören (ein entpacktes Archiv kann in einem fremden liegen)
+  rev=""
+  if git -C "$SOURCE" ls-files --error-unmatch Dockerfile >/dev/null 2>&1; then rev=$(git -C "$SOURCE" rev-parse HEAD 2>/dev/null || true); fi
+  if [ -n "$rev" ] && [ -n "$(git -C "$SOURCE" status --porcelain -- . 2>/dev/null)" ]; then rev="$rev-modified"; fi
+  args=(--label "org.opencontainers.image.version=$v" --label "org.opencontainers.image.revision=${rev:-unknown}")
+  [ -z "${NUORB_BUILD_NETWORK:-}" ] || args+=(--network "$NUORB_BUILD_NETWORK")
+  ok "$(t "Building version $v from $SOURCE (this takes several minutes)" "Version $v aus $SOURCE bauen (dauert einige Minuten)")"
+  "${DOCKER[@]}" build -q "${args[@]}" --build-arg "NUORB_BUILD=$v" -t "localhost/nuorb:$v" "$SOURCE" >/dev/null \
+    || fail "$(t "Building NuOrb failed, nothing was changed." "Der Build von NuOrb ist fehlgeschlagen, es wurde nichts geändert.")"
+  if [ "$CODING" = 1 ]; then
+    "${DOCKER[@]}" build -q "${args[@]}" -t "localhost/nuorb-sandbox:$v" "$SOURCE/sandbox" >/dev/null \
+      && "${DOCKER[@]}" build -q "${args[@]}" -t "localhost/nuorb-egress:$v" "$SOURCE/sandbox/egress" >/dev/null \
+      || fail "$(t "Building the sandbox or the proxy failed, nothing was changed." \
+                   "Der Build der Sandbox oder des Proxys ist fehlgeschlagen, es wurde nichts geändert.")"
+  fi
+  BUILT="$v"
+}
+BUILT=""
+
 start() {
   step "$(t "Downloading and starting NuOrb" "NuOrb laden und starten")"
-  # Image auf die Version des Releases festlegen statt latest (Update: neues Release, neue Version)
-  local pin=0
-  set_env NUORB_IMAGE_DIGEST ""   # erst per Tag laden, dann den geprüften Digest festlegen (pin_image)
-  if [ -z "$SOURCE" ] && [ -z "$IMAGE" ] && [ -n "$RELEASE" ]; then set_env NUORB_VERSION "${RELEASE#v}"; pin=1; fi
-  if [ -z "$IMAGE" ]; then dc pull --quiet nuorb || fail "$(t "Image download failed (internet? Docker Hub/GHCR reachable?)." "Download des Images fehlgeschlagen (Internet? GHCR erreichbar?).")"; fi
+  # Alle Images haben dieselbe Version, festgelegt statt latest (Update: neues Release, neue Version)
+  local pin=0 svcs=()
+  # Digests nur zurücksetzen, wenn gleich neue kommen: erst per Tag laden, dann den geprüften festlegen (pin_image)
+  set_env NUORB_IMAGE_DIGEST ""
+  if [ "$CODING" = 1 ] || [ -n "$(get_env NUORB_SANDBOX_DIGEST)" ]; then set_env NUORB_SANDBOX_DIGEST ""; set_env NUORB_EGRESS_DIGEST ""; fi
+  if [ -n "$BUILT" ]; then
+    set_env NUORB_REGISTRY localhost; set_env NUORB_VERSION "$BUILT"; set_env NUORB_PULL_POLICY never
+  else
+    if [ -n "$REGISTRY" ]; then set_env NUORB_REGISTRY "$REGISTRY"
+    elif [ "$(get_env NUORB_REGISTRY)" = localhost ]; then set_env NUORB_REGISTRY ""; fi
+    [ -z "$(get_env NUORB_PULL_POLICY)" ] || set_env NUORB_PULL_POLICY missing
+    if [ -n "$IMG_VERSION" ]; then set_env NUORB_VERSION "$IMG_VERSION"; pin=1
+    elif [ -z "$SOURCE" ] && [ -z "$IMAGE" ] && [ -n "$RELEASE" ]; then set_env NUORB_VERSION "${RELEASE#v}"; pin=1
+    elif [ -n "$SOURCE" ]; then case "$(get_env NUORB_VERSION)" in dev-*|*-dev.*) set_env NUORB_VERSION "" ;; esac; fi
+  fi
+  write_compose_files
+  read -r -a svcs <<< "$(coding_services)"
+  if [ -z "$IMAGE$BUILT" ]; then dc pull --quiet "${svcs[@]}" || fail "$(t "Image download failed (internet? Docker Hub/GHCR reachable?)." "Download des Images fehlgeschlagen (Internet? Docker Hub/GHCR erreichbar?).")"; fi
   [ "$pin" = 1 ] && pin_image
-  local img; img=$(dc config --images 2>/dev/null | head -1 || true)
+  if [ "$pin" = 1 ] && [ "$CODING" = 1 ]; then pin_image sandbox NUORB_SANDBOX_DIGEST; pin_image egress NUORB_EGRESS_DIGEST; fi
+  local img; img=$(svc_image nuorb || true)
   # Hat ein Container Internet? (ufw-Forwarding, daemon.json) – kurz mit dem NuOrb-Image testen
   if ! "${DOCKER[@]}" run --rm --entrypoint curl "$img" -fsS -m 10 -o /dev/null https://huggingface.co 2>/dev/null; then
     warn "$(t "Containers have no internet access. The speech models (~530 MB) cannot be downloaded." \
@@ -1156,6 +1405,8 @@ start() {
   dc up -d --remove-orphans 2>&1 | grep -v -i "already exists but was" | sed 's/^/    /' || true
   local cname; cname=$(dc ps -q nuorb 2>/dev/null | head -1 || true)
   [ -n "$cname" ] || fail "$(t "The container did not start:" "Der Container ist nicht gestartet:")" "cd $DIR && docker compose logs --tail 50"
+  CNAME_NOW="$cname"
+  local run0; run0=$(run_state "$cname")
   printf '  %s' "$(t "Waiting until NuOrb is ready " "Warte, bis NuOrb bereit ist ")"
   local i st prog
   for i in $(seq 1 150); do
@@ -1169,7 +1420,8 @@ start() {
     printf '.'; sleep 2
   done
   echo
-  [ "$st" = healthy ] && ok "$(t "NuOrb is running." "NuOrb läuft.")" || warn "$(t "Still starting. Check with: docker compose ps" "Startet noch. Prüfen mit: docker compose ps")"
+  if [ "$st" = healthy ] && stable "$cname" "$run0"; then READY=1; ok "$(t "NuOrb is running." "NuOrb läuft.")"; else not_ready "$cname"; fi
+  if [ "$CODING" = 1 ]; then coding_check; fi
   # Ollama vom Container aus erreichbar?
   local ou; ou=$(get_env NUORB_INIT_OLLAMA_URL)
   local ok_code; ok_code=$("${DOCKER[@]}" exec "$cname" curl -s -m 6 -o /dev/null -w '%{http_code}' "$ou/v1/models" 2>/dev/null || true)
@@ -1185,6 +1437,69 @@ start() {
   if [ "$(id -u)" = 0 ] && [ -x /usr/local/bin/update ] && [ ! -e /usr/bin/update ]; then ln -s /usr/local/bin/update /usr/bin/update 2>/dev/null || true; fi
 }
 
+run_state() { "${DOCKER[@]}" inspect "$1" --format '{{.RestartCount}} {{.State.StartedAt}}' 2>/dev/null || true; }
+stable() {   # stable CONTAINER STAND: seit „up“ kein Neustart und nach der Wartezeit noch gesund (T5: einmal „healthy“
+  # sagt noch nichts). Verglichen wird mit dem Stand direkt nach „up“: Frühere Neustarts zählen nicht.
+  sleep "${NUORB_STABLE_WAIT:-20}"
+  [ -n "$2" ] && [ "$(run_state "$1")" = "$2" ] || return 1
+  [ "$("${DOCKER[@]}" inspect "$1" --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' 2>/dev/null || true)" = healthy ]
+}
+not_ready() {   # not_ready CONTAINER: sagt, woran es liegt, statt „bereit“
+  local why
+  why=$("${DOCKER[@]}" inspect "$1" --format '{{range .State.Health.Log}}{{println .Output}}{{end}}' 2>/dev/null | grep -v '^[[:space:]]*$' | tail -1 | cut -c1-300 || true)
+  # Nach einem Neustart ist das Protokoll des Healthchecks leer: dann die letzte Fehlerzeile von NuOrb selbst
+  [ -n "$why" ] || why=$("${DOCKER[@]}" logs --tail 400 "$1" 2>&1 | grep -E '\[nuorb[a-z-]*\].*ERROR|ERROR:' | tail -1 | tr -d '\000-\010\013-\037' | cut -c1-300 || true)
+  warn "$(t "NuOrb is NOT ready: it does not become healthy or keeps restarting." "NuOrb ist NICHT bereit: Es wird nicht gesund oder startet ständig neu.")"
+  [ -z "$why" ] || printf '      %s\n' "$why"
+  cmdline "cd $DIR && docker compose ps && docker compose logs --tail 80 nuorb"
+}
+coding_check() {   # Ist die Sandbox wirklich abgeschottet? Sonst bleibt sie aus. Andere Wege für Coding gibt es nicht.
+  local pre sb eg i st="" bad="" nets want why=""
+  pre=$(coding_prefix); want="${pre}_sandbox_internal"
+  sb=$(dc ps -q sandbox 2>/dev/null | head -1 || true); eg=$(dc ps -q egress 2>/dev/null | head -1 || true)
+  if [ -z "$sb" ] || [ -z "$eg" ]; then bad="$(t "sandbox or proxy did not start" "Sandbox oder Proxy sind nicht gestartet")"
+  else
+    for i in $(seq 1 "${NUORB_CODING_WAIT:-45}"); do
+      st=$("${DOCKER[@]}" inspect "$sb" "$eg" --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' 2>/dev/null | tr '\n' ' ' || true)
+      [ "$st" = "healthy healthy " ] && break
+      sleep 2
+    done
+    nets=$("${DOCKER[@]}" inspect "$sb" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' 2>/dev/null || true)
+    if [ "$st" != "healthy healthy " ]; then bad="$(t "sandbox or proxy not healthy" "Sandbox oder Proxy sind nicht gesund") ($st)"
+    elif [ "$nets" != "$want " ]; then bad="$(t "the sandbox is in other networks" "Die Sandbox hängt in anderen Netzen"): $nets"
+    elif [ "$("${DOCKER[@]}" network inspect "$want" --format '{{.Internal}} {{.EnableIPv6}} {{index .Options "com.docker.network.bridge.inhibit_ipv4"}}' 2>/dev/null || true)" != "true false true" ]; then
+      bad="$(t "the network $want is not isolated" "Das Netz $want ist nicht abgeschottet")"
+    elif [ "$("${DOCKER[@]}" inspect "$sb" --format '{{.HostConfig.Privileged}} {{.HostConfig.ReadonlyRootfs}} {{.Config.User}} {{.HostConfig.CapDrop}} {{.HostConfig.CapAdd}}' 2>/dev/null || true)" != "false true 10100:10100 [ALL] []" ]; then
+      bad="$(t "the sandbox runs with other rights than intended" "Die Sandbox läuft mit anderen Rechten als vorgesehen")"
+    elif ! "${DOCKER[@]}" exec "$sb" sh -c '[ -r /proc/net/route ] && ! awk "NR > 1 && \$2 == \"00000000\" { f = 1 } END { exit !f }" /proc/net/route' 2>/dev/null; then
+      bad="$(t "the sandbox has a default route" "Die Sandbox hat eine Standardroute")"
+    fi
+  fi
+  if [ -n "$bad" ]; then
+    dc stop sandbox egress >/dev/null 2>&1 || true
+    ulog "coding off: $bad"
+    warn "$(t "Coding stays OFF, sandbox and proxy were stopped: $bad" "Coding bleibt AUS, Sandbox und Proxy wurden gestoppt: $bad")"
+    cmdline "cd $DIR && docker compose logs --tail 50 sandbox egress"
+    CODING_READY=0
+    return 0
+  fi
+  ok "$(t "Coding sandbox: healthy and isolated (no default route, only the internal network)" \
+          "Coding-Sandbox: gesund und abgeschottet (keine Standardroute, nur das interne Netz)")"
+  # Das Coding-Gateway prüft sich vor dem Start selbst. Es braucht nach dem Start noch etwas.
+  for i in $(seq 1 20); do
+    why=$("${DOCKER[@]}" exec "$CNAME_NOW" sh -c 'if [ -s /run/nuorb/coding-blocked ]; then head -c 300 /run/nuorb/coding-blocked; elif [ -f /run/nuorb/coding-ready ]; then echo READY; fi' 2>/dev/null || true)
+    [ "$why" = READY ] && break
+    sleep 2
+  done
+  CODING_READY=1
+  if [ "$why" != READY ]; then
+    CODING_READY=0
+    warn "$(t "The coding gateway is not ready, coding tasks wait: ${why:-no status}" "Das Coding-Gateway ist nicht bereit, Coding-Aufgaben warten: ${why:-kein Zustand}")"
+  fi
+}
+CODING_READY=0
+CNAME_NOW=""
+
 finish() {
   local code host="$IP" bind again
   # Nur an eine Adresse gebunden (--bind): dann gilt diese, unter der Heimnetz-Adresse antwortet nichts
@@ -1193,7 +1508,7 @@ finish() {
   code=$("${DOCKER[@]}" exec "$CNAME" sh -c 'cat /opt/nuorb-state/nuorb/admin/setup-code.txt 2>/dev/null || cat /opt/data/nuorb/admin/setup-code.txt 2>/dev/null' || true)
   printf '\n%s' "$B$G"
   printf '  ══════════════════════════════════════════════════════════════\n'
-  printf '   NuOrb %s\n' "$(t "is ready" "ist bereit")"
+  printf '   NuOrb %s\n' "$(if [ "$READY" = 1 ]; then t "is ready" "ist bereit"; else t "is NOT ready (see above)" "ist NICHT bereit (siehe oben)"; fi)"
   printf '  ══════════════════════════════════════════════════════════════%s\n' "$N"
   printf '   %s  %shttps://%s:%s%s\n' "$(t "Admin panel:" "Verwaltung: ")" "$B" "$host" "$ADMIN_PORT" "$N"
   if [ -n "$code" ]; then
@@ -1212,12 +1527,16 @@ finish() {
     printf '\n   %s\n' "$(t "Speech models (~530 MB) are still downloading. The setup page shows the progress; voice works afterwards." \
                              "Die Sprachmodelle (~530 MB) laden noch. Die Einrichtung zeigt den Fortschritt; Sprache geht danach.")" ;;
   esac
+  if [ "$CODING" = 1 ] && [ "$CODING_READY" = 1 ]; then
+    printf '\n   %s\n' "$(t "Coding is on. Before the first task: confirm the model address under AI access, choose the coding model under Settings, create a project." \
+                             "Coding ist an. Vor der ersten Aufgabe: unter KI-Zugänge die Modelladresse bestätigen, unter Einstellungen das Coding-Modell wählen, ein Projekt anlegen.")"
+  elif [ "$CODING" = 1 ]; then printf '\n   %s\n' "$(t "Coding is NOT available (see above)." "Coding ist NICHT verfügbar (siehe oben).")"; fi
   printf '\n   %s %s\n' "$(t "Folder:" "Ordner:")" "$DIR"
   # Der Befehl muss genau diese Installation treffen, nie die Standardinstallation auf demselben Rechner
   if [ -n "$SOURCE$IMAGE" ]; then
     printf '   %s %s\n' "$(t "Update/repair:" "Update/Reparatur:")" \
-      "$(t "run the same install.sh command again with all its options (--source, --image, --name, --dir)." \
-           "denselben install.sh-Befehl mit allen Optionen noch einmal ausführen (--source, --image, --name, --dir).")"
+      "$(t "run the same install.sh command again with all its options (--build, --source, --image, --name, --dir)." \
+           "denselben install.sh-Befehl mit allen Optionen noch einmal ausführen (--build, --source, --image, --name, --dir).")"
   else
     again=""
     [ "$NAME" = nuorb ] || again=" --name $NAME"
@@ -1237,7 +1556,12 @@ check_docker
 old_install_check
 [ "$UNINSTALL" = 1 ] && uninstall
 [ "$ROLLBACK" = 1 ] && rollback
+preflight
 leftover_volumes
+if [ "$BUILD" = 1 ]; then   # vor jeder Änderung: Scheitert der Build, bleibt alles, wie es ist
+  step "$(t "Building the images" "Images bauen")"
+  build_images
+fi
 backup_before_update
 fetch_files
 configure
@@ -1246,3 +1570,5 @@ firewall
 start
 setup_update_helper
 finish
+# Neuinstallation: klarer Fehler. Beim Update Ende mit 0: Die Update-Hilfe prüft selbst und kehrt bei Bedarf zurück.
+[ "$READY" = 1 ] || [ "$UPDATE" = 1 ] || exit 1

@@ -230,6 +230,9 @@ class Unbestaetigt(unittest.TestCase):
         self.assertEqual(lauf.store.record_loop(lauf.tid, n - 1, hit, confirmed=True)[1], None)
         self.assertEqual(lauf.store.record_loop(lauf.tid, n, hit, confirmed=False)[1], None)
         lauf.store.cancel(lauf.tid)
+        t, stop = lauf.store.record_loop(lauf.tid, n, hit, confirmed=True)
+        self.assertEqual((t["state"], t["reason"], stop), ("paused", "cancel_requested", None))
+        lauf.store.record(lauf.tid, [{"type": "run.ended", "data": {"status": "cancelled"}}])
         self.assertEqual(lauf.store.record_loop(lauf.tid, n, hit, confirmed=True)[0]["state"], "cancelled")
 
     def test_wartet_auf_freigabe_wird_nicht_angehalten(self):
@@ -358,7 +361,7 @@ class AlteDatei(unittest.TestCase):
             (d / name).write_bytes(data)
             os.chmod(d / name, 0o600)
 
-    def test_bleibt_lesbar_und_fortsetzbar(self):
+    def test_bleibt_lesbar_startet_ohne_projekt_aber_nicht(self):
         _n[0] += 1
         root = T / f"alt{_n[0]}" / "tasks"
         root.parent.mkdir()
@@ -371,13 +374,15 @@ class AlteDatei(unittest.TestCase):
         self.assertIsNone(st.list()[0]["loop"])
         self.assertEqual(st.recover(), {})
         st.resume(self.TID)
-        ad = nt.HermesRunsAdapter(st, nt.FakeTransport([[
-            {"event": "tool.started", "tool": "terminal", "tool_call_id": "c9", "preview": "ls"},
-            {"event": "tool.completed", "tool": "terminal", "tool_call_id": "c9", "error": False, "preview": ""},
-            {"event": "run.completed"}]]))
-        ad.start(self.TID)
-        self.assertEqual(ad.pump(self.TID)["state"], "completed")
-        self.assertEqual(nt.TaskStore(root).get(self.TID)["loop"]["n"], 1, "ab hier mit den neuen Ereignissen")
+        # T10 (Auftrag 004): „coding“ ohne Projekt läuft nie mehr, auch nicht über das Sprach-Gateway wie früher
+        stimme, coding = nt.FakeTransport(), nt.FakeTransport()
+        ad = nt.HermesRunsAdapter(st, stimme, transports={"coding": coding})
+        with self.assertRaises(nt.TaskError):
+            ad.start(self.TID)
+        self.assertEqual((stimme.calls, coding.calls, st.get(self.TID)["state"]), ([], [], "queued"))
+        self.assertTrue(st.verify_chain(self.TID)["ok"])
+        st.cancel(self.TID)
+        self.assertEqual(nt.TaskStore(root).get(self.TID)["state"], "cancelled", "abbrechen geht weiter")
 
     def test_echte_datei_aus_a68dd06_mit_segmenten(self):
         """alte_aufgabe/ stammt unverändert aus dem Code von a68dd06 (git archive), mit zwei rotierten Segmenten."""

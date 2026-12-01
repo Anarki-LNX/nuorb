@@ -67,6 +67,7 @@ Elazar Gershuni, MIT; `piper/tashkeel/model.onnx`, libtashkeel, MIT). NuOrb does
   - `agent/tool_executor.py`, function `_pre_tool_block`: an error in the `pre_tool_call` hook dispatch blocks the tool call instead of letting it run. Patch with explanation: `/usr/share/doc/nuorb/patches/hermes_hook_fail_closed.py`, in the repository `docker/patches/`.
   - `agent/context_references.py`, function `preprocess_context_references_async` (since NuOrb 0.7.8): @-references in user text (`@file:`, `@folder:`, `@git:`, `@diff`, `@staged`, `@url:` and plugin references) are never expanded, the text stays unchanged. Patch with explanation: `/usr/share/doc/nuorb/patches/hermes_no_context_references.py`, in the repository `docker/patches/`.
   - `gateway/session_pending_controls.py`, method `PendingControls.register` (since NuOrb 0.7.8): an approval prompt also carries its `pattern_key`, but only if it is the key of a NuOrb card (exact format). All other prompts are unchanged, and Hermes never decides by this field. Patch with explanation: `/usr/share/doc/nuorb/patches/hermes_approval_pattern_key.py`, in the repository `docker/patches/`.
+  - `tools/delegate_tool_dispatch.py`, function `_run_batch` (since NuOrb 0.7.8): subagents always run inside the current run and never detach from it. `gateway/run_turn_runner.py`, method `TurnRunner.run_sync`: a stopped run ends only after its tool calls, subagents and processes have ended. `tools/environments/ssh.py`, `tools/environments/local.py` and `tools/process_registry.py`: terminal commands carry a random ID of their run, so a stop can find their processes. Patch with explanation: `/usr/share/doc/nuorb/patches/hermes_run_stop.py`. The added module is `/opt/hermes/tools/nuorb_run_stop.py`. In the repository both are in `docker/patches/`.
   - Added `/opt/hermes/plugins/nuorb_guard` (NuOrb, MIT): blocks tool calls while NuOrb's policy hook is not registered.
   - `/etc/cont-init.d/015-supervise-perms` (since NuOrb 0.7.8): replaced by NuOrb's version of the Hermes script (MIT). It skips the `nuorb-*` services, so the group `hermes` never gets control of them.
   Everything else in `/opt/hermes` is unchanged. The image label `org.nuorb.hermes.modified` says the same.
@@ -134,6 +135,18 @@ NuOrb 0.7.x on 2026-11-28. This is a best-effort summary, not legal advice.
 | [Bright Sky](https://brightsky.dev) (`api.brightsky.dev`) | Access to the DWD data as JSON, no key | Code MIT. The data stays DWD data under the DWD terms. The public instance is "free-to-use for all purposes" and run by a volunteer. | Cache and a clear `User-Agent`. You can enter your own Bright Sky instance in the admin panel. |
 | [Open-Meteo](https://open-meteo.com) | Places outside Germany: current weather and forecast | Data [CC BY 4.0](https://open-meteo.com/en/licence) ("Weather data by Open-Meteo.com"). The free API is for **non-commercial use only** (personal home automation counts as non-commercial), fewer than 10 000 calls per day per IP. | Spoken answers name "Open-Meteo", link in the admin panel. For commercial use enter your own Open-Meteo API key in the admin panel. NuOrb then uses the customer API. |
 | [Open-Meteo Geocoding](https://open-meteo.com/en/docs/geocoding-api) with [GeoNames](https://www.geonames.org) | Finding a place by its name, once at setup (no postcode search) | GeoNames data CC BY 4.0 ("Location data based on GeoNames") | Notice in the admin panel next to the search. |
+
+## 9. Images for coding (optional, since 0.7.8)
+
+| Image | Main parts | License |
+|---|---|---|
+| `nuorb-sandbox` | Debian 13 (trixie) with OpenSSH, socat, Git, Python, curl and procps | mostly GPL/LGPL, plus BSD, MIT, PSF and others. License of each package: `/usr/share/doc/<package>/copyright` in the image |
+| `nuorb-egress` | Alpine Linux 3.22 with Squid | Squid: GPL-2.0-or-later. Other packages: `apk info -L` and `apk info --license <package>` in the image |
+
+**Source code:** Debian packages at exactly these versions are available at [snapshot.debian.org](https://snapshot.debian.org/).
+Alpine packages are built from [aports](https://gitlab.alpinelinux.org/alpine/aports) (branch `3.22-stable`), Squid comes from
+[squid-cache.org](https://www.squid-cache.org/). Every release has a package list (SBOM) for each image. If you cannot get
+a source package this way, open an issue and we will provide it.
 
 ## Trademarks
 
