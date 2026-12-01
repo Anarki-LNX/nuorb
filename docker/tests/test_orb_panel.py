@@ -95,13 +95,13 @@ function browser(lang, policy) {
   w.antwort = { "/api/orb/status": { hermes: true, brain_ok: true, stt: true, tts: false, mode: "demo" }, "/api/projects": { projects: [] },
     "/api/tasks": { tasks: [] }, "/api/orb/ask": { run_id: "r1", ticket: "T1", session_id: "s", session_ticket: "S" },
     "/api/orb/runs/r1/approval": { ok: true }, "/api/orb/runs/r1/stop": { ok: true }, "/api/orb/cards": { jobs: [], notes: ["<b>Notiz</b>"] } };
-  w.status = {};
+  w.status = {}; w.schmal = { matches: false, addEventListener(n, f) { w.umbruch = f; } };
   const win = { document: doc, I18N: { lang, brand: "NuOrb" }, Orb: { wem: "Statusanzeige" }, isSecureContext: true,
     navigator: { mediaDevices: { getUserMedia: async () => { w.medien++; throw new Error("x"); } } }, MediaRecorder: class {},
     MutationObserver: class { constructor(f) { w.beob.push(f); } observe() {} }, AbortController, URL: { createObjectURL: () => "u", revokeObjectURL() {} },
     DOMParser: class { parseFromString(t) { const r = parse(t); return { getElementById: (id) => finde(r, id) }; } },
     Audio: class { pause() { w.pause = (w.pause || 0) + 1; } async play() { this.onended(); } }, crypto: { randomUUID: () => "uuid" },
-    matchMedia: () => ({ matches: true, addEventListener() {} }), cancelAnimationFrame() {}, requestAnimationFrame: () => 1,
+    matchMedia: (q) => (q.includes("max-width") ? w.schmal : { matches: true, addEventListener() {} }), cancelAnimationFrame() {}, requestAnimationFrame: () => 1,
     performance, confirm: (t) => { w.frage.push(t); return w.ja; }, addEventListener() {},
     fetch: async (pfad, init) => {
       w.rufe.push([pfad, init]);
@@ -214,8 +214,6 @@ assert.deepEqual([$("opRoot").hidden, w.rufe.length], [false, n]);          // w
     def test_aufgaben_nur_ueber_die_vorhandenen_routen(self):
         self.node(r"""
 const w = browser("en", "microphone=(self)"), $ = w.$, P = "p_0123456789abcdef";
-w.win.NuAdmin = { current: () => "coding", sub: () => P };
-w.antwort["/api/projects"] = { projects: [{ id: P, name: "Web" }] };
 w.antwort["/api/tasks"] = { labels: { running: "Läuft" }, task: { title: "Neu" }, tasks: [
   { id: "t_1", title: "Eins", state: "running", project: P, updated_at: 2 }, { id: "t_2", title: "Fertig", state: "completed" },
   { id: "t_3", title: "Zwei <i>", state: "waiting_for_approval", project: "../x", updated_at: 1 }, { id: "t_4", locked: "kaputt" }] };
@@ -227,25 +225,129 @@ await $("opMic").feuer("click"); await ruhe(); assert.equal(w.medien, 1);
 assert.ok($("opLog").textContent.includes("No access to the microphone."));
 const li = $("opTasks").children;
 assert.deepEqual(li.map((x) => x.children[0].textContent), ["Eins", "Zwei <i>", "t_4"]);
-assert.deepEqual(li.map((x) => x.children[2].href), ["#coding/" + P, "#coding", "#coding"]);
-assert.ok(li[0].textContent.includes("Running") && li[1].textContent.includes("Review approval in Coding"));
+assert.deepEqual(li.map((x) => x.children[2].href), ["#coding/t_1", "#coding/t_3", "#coding/t_4"]);
+assert.ok(li[0].textContent.includes("Running") && li[1].textContent.includes("Review approval in Tasks"));
 assert.ok(!w.body.alle().some((e) => e.tag === "i" && e.textContent));
 const knoepfe = $("opTasks").alle().filter((e) => e.tag === "button");
 assert.deepEqual(knoepfe.map((b) => b.textContent), ["Cancel", "Cancel"]);       // keine Freigabe, keine gesperrte Aufgabe
 const posts = () => w.rufe.filter((r) => r[1].method === "POST").map((r) => [r[0], JSON.parse(r[1].body)]);
-w.ja = false; await knoepfe[0].feuer("click");
-$("opText").value = "Prüfe den Code\nZeile 2"; await $("opTask").feuer("click"); await ruhe();
-assert.deepEqual([posts(), w.frage.length, $("opText").value], [[], 2, "Prüfe den Code\nZeile 2"]);   // ohne Ja nichts
-assert.ok(w.frage[1].includes("Prüfe den Code\nZeile 2") && w.frage[1].includes("Project: Web"));
+w.ja = false; await knoepfe[0].feuer("click"); assert.deepEqual(posts(), []);     // ohne Ja nichts
 w.ja = true; w.antwort["/api/tasks/t_1/cancel"] = {}; await knoepfe[0].feuer("click");
-await $("opTask").feuer("click"); await ruhe();
-assert.deepEqual(posts(), [["/api/tasks/t_1/cancel", { idempotency_key: "uuid" }],
-  ["/api/tasks", { title: "Prüfe den Code", prompt: "Prüfe den Code\nZeile 2", idempotency_key: "uuid", project: P }]]);
-assert.equal($("opText").value, "");
+assert.deepEqual(posts(), [["/api/tasks/t_1/cancel", { idempotency_key: "uuid" }]]);
 w.status["/api/orb/ask"] = 503; w.antwort["/api/orb/ask"] = { detail: "No brain", code: "no_brain" };
 $("opText").value = "Hi"; await $("opForm").feuer("submit"); await ruhe();
 assert.ok($("opLog").textContent.endsWith("ErrorNo brain"));
 assert.deepEqual([$("opSend").disabled, $("opState").textContent], [false, "Error"]);
+""")
+
+    def test_art_waehlt_nur_der_mensch(self):
+        """T13: Gespräch, allgemeine Aufgabe und Projektaufgabe sind ausdrücklich gewählt. Die offene Seite zählt nie."""
+        self.node(r"""
+const w = browser("de", "microphone=(self)"), $ = w.$, P = "p_0123456789abcdef", Q = "p_00000000000000aa";
+const sand = (id, name, extra) => ({ id, name, kind: "sandbox", ...extra });
+w.win.NuAdmin = { current: () => { throw new Error("die Seite darf nicht zählen"); }, sub: () => { throw new Error("die Seite darf nicht zählen"); } };
+w.antwort["/api/projects"] = { projects: [sand(P, "Web"), sand(Q, "Zweites"), sand("p_00000000000000bb", "Alt", { archived: true }),
+  { id: "p_00000000000000cc", name: "Lokal", kind: "local" }, { id: "p_00000000000000dd", name: "Fern", kind: "remote" }, sand("../x", "Böse")] };
+w.antwort["/api/tasks"] = { tasks: [], task: { title: "Neu" } };
+const posts = (pfad) => w.rufe.filter((r) => r[1].method === "POST" && r[0] === pfad).map((r) => JSON.parse(r[1].body));
+const gewaehlt = () => ["opKindChat", "opKindGeneral", "opKindCoding"].filter((id) => $(id).checked);
+const waehle = async (id) => { await $(id).feuer("change"); await ruhe(); };
+const enter = async (t) => { $("opText").value = t; await $("opText").feuer("keydown", { key: "Enter" }); await ruhe(); };
+O.mount(w.win); await w.auth("in"); await $("opToggle").feuer("click"); await ruhe();
+assert.ok(!$("opTask"), "es gibt nur einen Hauptknopf");
+// Vorgabe ist das Gespräch, es entsteht keine Aufgabe
+assert.deepEqual([gewaehlt(), $("opSend").textContent, $("opProjectRow").hidden, $("opMic").disabled], [["opKindChat"], "Senden", true, false]);
+await enter("Hallo");
+assert.deepEqual([posts("/api/orb/ask").length, posts("/api/tasks").length], [1, 0]);
+await $("opStop").feuer("click"); await ruhe();
+// Allgemeine Aufgabe: ausdrücklich general und nie mit Projekt. Aufnehmen geht dann nicht (Sprache ist immer ein Gespräch).
+await waehle("opKindGeneral");
+assert.deepEqual([gewaehlt(), $("opSend").textContent, $("opProjectRow").hidden, $("opMic").disabled], [["opKindGeneral"], "Aufgabe starten", true, true]);
+w.ja = false; await enter("Räum auf");
+assert.deepEqual([posts("/api/tasks"), $("opText").value], [[], "Räum auf"]);     // ohne Ja nichts
+assert.ok(w.frage.at(-1).includes("kein Coding")); w.ja = true;
+await enter("Räum auf");
+assert.deepEqual(posts("/api/tasks"), [{ title: "Räum auf", prompt: "Räum auf", idempotency_key: "uuid", kind: "general" }]);
+assert.deepEqual([posts("/api/orb/ask").length, gewaehlt()], [1, ["opKindGeneral"]]);   // kein Gespräch, die Wahl bleibt
+// Projektaufgabe: ohne Auswahl gesperrt, nur passende Projekte, nichts vorausgewählt
+await waehle("opKindCoding");
+assert.deepEqual([$("opProjectRow").hidden, $("opProject").children.map((o) => [o.value, o.textContent])],
+  [false, [["", "Projekt wählen …"], [P, "Web"], [Q, "Zweites"]]]);
+assert.deepEqual([$("opProject").value, $("opSend").disabled, $("opSend").textContent], ["", true, "Projektaufgabe starten"]);
+assert.ok($("opProjectNote").textContent.includes("Wähle zuerst ein Projekt"));
+const fragen = w.frage.length;
+await enter("Bau es"); await $("opForm").feuer("submit"); await ruhe();
+assert.deepEqual([posts("/api/tasks").length, posts("/api/orb/ask").length, w.frage.length, $("opText").value], [1, 1, fragen, "Bau es"]);
+$("opProject").value = Q; await $("opProject").feuer("change");
+assert.deepEqual([$("opSend").disabled, $("opProjectNote").textContent], [false, ""]);
+await enter("Bau es");
+assert.ok(w.frage.at(-1).includes("Projektaufgabe im Projekt: Zweites"));
+assert.deepEqual(posts("/api/tasks")[1], { title: "Bau es", prompt: "Bau es", idempotency_key: "uuid", kind: "coding", project: Q });
+// Das gewählte Projekt gibt es nicht mehr: kein Start, kein anderes Projekt, kein anderer Weg
+w.antwort["/api/projects"] = { projects: [sand(P, "Web")] };
+await enter("Noch eins");
+assert.deepEqual([posts("/api/tasks").length, posts("/api/orb/ask").length, $("opProject").value, $("opSend").disabled, $("opText").value], [2, 1, "", true, "Noch eins"]);
+assert.ok($("opLog").textContent.includes("nicht mehr verfügbar"));
+// Keine Projekte und eine nicht ladbare Liste: gesperrt und erklärt
+w.antwort["/api/projects"] = { projects: [] }; await waehle("opKindCoding");
+assert.ok($("opProjectNote").textContent.includes("noch kein Sandbox-Projekt") && $("opSend").disabled);
+w.status["/api/projects"] = 503; await waehle("opKindCoding");
+assert.ok($("opProjectNote").textContent.includes("nicht laden") && $("opSend").disabled);
+delete w.status["/api/projects"]; w.antwort["/api/projects"] = { projects: [sand(P, "Web"), sand(Q, "Zweites")] };
+// Knöpfe des Panels wählen Art und Projekt sichtbar. Ohne Angabe oder mit unbekannter Art bleibt die Wahl.
+w.win.NuOrb.open({ kind: "coding", project: P }); await ruhe();
+assert.deepEqual([gewaehlt(), $("opProject").value, $("opSend").disabled], [["opKindCoding"], P, false]);
+w.win.NuOrb.open(); w.win.NuOrb.open({ kind: "shell" }); await ruhe();
+assert.deepEqual([gewaehlt(), $("opProject").value], [["opKindCoding"], P]);
+w.win.NuOrb.open({ kind: "coding", project: "p_ffffffffffffffff" }); await ruhe();
+assert.deepEqual([$("opProject").value, $("opSend").disabled], ["", true], "unbekanntes Projekt wird nie ersetzt");
+// Doppelt ausgelöst: nur ein Start, auch wenn eine Abfrage dazwischen neu zeichnet
+await waehle("opKindGeneral"); $("opText").value = "Einmal";
+const n = posts("/api/tasks").length, doppelt = [$("opForm").feuer("submit"), $("opForm").feuer("submit")];
+w.beob.forEach((f) => f()); await Promise.all(doppelt); await ruhe();
+assert.equal(posts("/api/tasks").length, n + 1);
+// Nach dem Abmelden beginnt alles wieder mit dem Gespräch, und öffnen geht nicht
+await w.auth("out"); w.win.NuOrb.open({ kind: "coding", project: P, size: "max" }); await ruhe();
+assert.deepEqual([gewaehlt(), $("opPanel").hidden, $("opProject").children.length], [["opKindChat"], true, 0]);
+""")
+
+    def test_drei_groessen_und_der_verlauf_bleibt(self):
+        self.node(r"""
+const w = browser("de", "microphone=()"), $ = w.$, lauf = [];
+const slot = new El("div"); slot.id = "orbSlot"; w.shell.append(slot);
+w.win.Orb = { run: (x) => lauf.push(x) };
+O.mount(w.win); await w.auth("in");
+assert.equal($("opToggle").parent, slot, "der Einstieg sitzt in der Kopfzeile");
+const lage = () => [$("opPanel").hidden, $("opRoot").dataset.size, w.shell.dataset.dock, !!w.shell.inert, lauf.at(-1)];
+assert.deepEqual(lage(), [true, "compact", "compact", false, true]);
+await $("opToggle").feuer("click"); await ruhe();
+assert.deepEqual([...lage(), $("opSize").textContent], [false, "docked", "docked", false, true, "Groß"]);
+// Eigener Orb: er zeichnet nur, solange das Panel offen ist
+const status = w.win.Orb, eigen = [], sc = w.head.children.find((e) => e.src === "/ui/orb.js");
+w.win.Orb = { calm() {}, set() {}, run: (x) => eigen.push(x) }; await sc.feuer("load"); assert.equal(w.win.Orb, status);
+$("opText").value = "Frage"; await $("opForm").feuer("submit"); await ruhe();
+await w.sag({ event: "message.delta", delta: "Ant" });
+$("opText").value = "Entwurf"; await $("opKindGeneral").feuer("change");
+const knoten = $("opLog").children[0];
+const bleibt = () => assert.deepEqual([$("opLog").children[0] === knoten, $("opLog").textContent.includes("Frage"), $("opText").value, $("opKindGeneral").checked], [true, true, "Entwurf", true]);
+await $("opSize").feuer("click");
+assert.deepEqual([...lage(), $("opSize").textContent], [false, "max", "max", true, false, "Andocken"]); bleibt();
+await w.sag({ event: "message.delta", delta: "wort" }); assert.ok($("opLog").textContent.includes("Antwort"), "der Lauf geht weiter");
+await $("opPanel").feuer("keydown", { key: "Escape" });                      // eine Stufe kleiner
+assert.deepEqual(lage(), [false, "docked", "docked", false, true]); bleibt(); assert.equal(eigen.at(-1), true);
+await $("opPanel").feuer("keydown", { key: "Escape" });
+assert.deepEqual([...lage(), eigen.at(-1), aktiv.id], [true, "compact", "compact", false, true, false, "opToggle"]); bleibt();
+assert.equal(w.rufe.filter((r) => r[0].endsWith("/stop")).length, 0);
+w.win.NuOrb.open({ size: "max" }); await ruhe(); assert.equal($("opRoot").dataset.size, "max"); bleibt();
+await $("opClose").feuer("click"); assert.deepEqual(lage(), [true, "compact", "compact", false, true]);
+// Fenster wird schmal, während angedockt ist: ganzes Fenster statt verdecktem Inhalt, danach wieder angedockt
+await $("opToggle").feuer("click"); w.schmal.matches = true; w.umbruch();
+assert.deepEqual([...lage(), $("opSize").hidden], [false, "max", "max", true, false, true]); bleibt();
+w.schmal.matches = false; w.umbruch();
+assert.deepEqual([...lage(), $("opSize").hidden], [false, "docked", "docked", false, true, false]); bleibt();
+// Abmelden in der großen Ansicht: die Anmeldung muss wieder bedienbar sein
+await $("opSize").feuer("click"); await w.auth("out");
+assert.deepEqual([...lage(), $("opLog").textContent, $("opText").value], [true, "compact", "compact", false, true, "", ""]);
 """)
 
 
@@ -298,9 +400,11 @@ assert.deepEqual(ev, [{ event: "a", x: "Grüße" }, { event: "b" }]);
     def test_aufgabe_aus_dem_text(self):
         self.node(r"""
 const p = "p_0123456789abcdef";
-assert.deepEqual(O.taskBody(" Prüfe den Code\nund mehr ", p, "k"), { title: "Prüfe den Code", prompt: "Prüfe den Code\nund mehr", idempotency_key: "k", project: p });
-for (const x of ["", null, "x", "../p", p + "/x"]) assert.ok(!("project" in O.taskBody("a", x, "k")), String(x));
-assert.equal(O.taskBody("x".repeat(300), "", "k").title.length, 80);
+assert.deepEqual(O.taskBody(" Prüfe den Code\nund mehr ", "coding", p, "k"), { title: "Prüfe den Code", prompt: "Prüfe den Code\nund mehr", idempotency_key: "k", kind: "coding", project: p });
+for (const x of ["", null, undefined, "x", "../p", p + "/x"]) assert.equal(O.taskBody("a", "coding", x, "k"), null, "nie stillschweigend allgemein: " + x);
+assert.deepEqual(O.taskBody("a", "general", p, "k"), { title: "a", prompt: "a", idempotency_key: "k", kind: "general" });   // nie mit Projekt
+for (const x of ["", null, undefined, "chat", "shell"]) assert.equal(O.taskBody("a", x, p, "k"), null, String(x));
+assert.equal(O.taskBody("x".repeat(300), "general", "", "k").title.length, 80);
 """)
 
     def test_frage_antwort_und_fortsetzung(self):

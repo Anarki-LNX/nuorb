@@ -57,7 +57,8 @@ case "$1" in
       "getent hosts"*) exit 0 ;;
       "ip -4 -o addr"*) echo "2: eth0    inet ${MOCK_CT_IP:-192.168.1.50}/24 brd 192.168.1.255 scope global dynamic eth0" ;;
       "test -x /usr/local/bin/update") [ -n "${MOCK_HAS_UPDATE:-}" ]; exit ;;
-      "docker exec nuorb cat"*) echo "${MOCK_CODE-K7QP-3XMD}" ;;
+      "grep -q nuorb-state /usr/local/bin/nuorb-reset-password") [ -z "${MOCK_OLD_TOOLS:-}" ]; exit ;;
+      "/usr/local/bin/nuorb-setup-code") echo "${MOCK_CODE-K7QP-3XMD}" ;;
       sed*) : ;;
       *ct-setup.sh*) echo ":: ct-setup (mock)"; [ "${MOCK_FAIL:-}" = ct-setup ] && { echo "E: Unable to locate package docker-ce"; exit 100; }; exit 0 ;;
       *nuorb-install.sh*) echo "install.sh (mock): $*"; [ "${MOCK_FAIL:-}" = install ] && exit 1; exit 0 ;;
@@ -136,6 +137,15 @@ check "static IP, language, brain URL and ports reach install.sh" called 'instal
 check "German texts" said 'läuft in Container 120'
 check "no DHCP tip with a static IP" bash -c "! grep -q 'DHCP-Reservierung' '$OUT'"
 
+# ------------------------------------------------------------------ coding and registry
+check "coding is off unless asked for" not_called '--coding'
+runit -- --yes --coding --registry dockerhub
+check "install: --coding and --registry reach install.sh" called 'nuorb-install\.sh --yes .* --ports 8443,8444 --coding --registry dockerhub'
+check "coding changes nothing about the container rights" called 'pct create 105 .* --unprivileged 1 --features nesting=1,keyctl=1 --cores'
+runit -- --yes --registry example.org
+check "unknown registry refused" bash -c "[ $RC = 1 ] && grep -q 'ghcr|dockerhub' '$OUT'"
+check "unknown registry: nothing created" not_called 'pct create'
+
 # ------------------------------------------------------------------ refusals
 runit MOCK_ARCH=arm64 -- --yes
 check "arm64 host refused with clear message" bash -c "[ $RC = 1 ] && grep -q 'amd64 (x86_64) only' '$OUT'"
@@ -176,6 +186,12 @@ runit MOCK_CTS="110,running,nuorb 111,running,web" MOCK_NUORB_IDS=110 MOCK_HAS_U
 check "re-run with one NuOrb container updates it" bash -c "[ $RC = 0 ]"
 check "update runs /usr/local/bin/update in 110" called 'pct exec 110 -- env NUORB_RELEASE= /usr/local/bin/update'
 check "update creates nothing" not_called 'pct create'
+check "current tools: no new setup" not_called 'ct-setup\.sh'
+check "update without --coding passes nothing about coding" not_called '--(no-)?coding'
+runit MOCK_CTS="110,running,nuorb" MOCK_NUORB_IDS=110 MOCK_HAS_UPDATE=1 -- update 110 --coding
+check "update --coding reaches the container" called 'usr/local/bin/update --coding'
+runit MOCK_CTS="110,running,nuorb" MOCK_NUORB_IDS=110 MOCK_HAS_UPDATE=1 MOCK_OLD_TOOLS=1 -- update 110
+check "update refreshes tools from before v0.7.8 first" called 'pct push 110 .*ct-setup\.sh'
 runit MOCK_CTS="110,running,nuorb" MOCK_NUORB_IDS=110 -- update
 check "update without update command installs it first" called 'pct push 110 .*ct-setup\.sh'
 check "then runs it" called '/usr/local/bin/update'
@@ -229,6 +245,32 @@ if command -v script >/dev/null; then
 else
   echo "  (script(1) missing, dialog tests skipped)"
 fi
+
+# ------------------------------------------------------------------ tools written by ct-setup.sh, against a fake docker
+# "docker exec ... sh -c SCRIPT" runs SCRIPT on real files: new state folder, old folder, both.
+T="$BASE/tools"; rm -rf "$T"; mkdir -p "$T/bin"
+awk '/^cat > \/usr\/local\/bin\/nuorb-setup-code/{f=1;next} f&&/^EOF$/{exit} f' "$HERE/../ct-setup.sh" > "$T/bin/nuorb-setup-code"
+awk '/^cat > \/usr\/local\/bin\/nuorb-reset-password/{f=1;next} f&&/^EOF$/{exit} f' "$HERE/../ct-setup.sh" > "$T/bin/nuorb-reset-password"
+cat > "$T/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  exec) s="${*: -1}"; s="${s//\/opt\//$T_ROOT/opt/}"; exec sh -c "$s" ;;
+  restart) for d in "$T_ROOT"/opt/nuorb-state/nuorb/admin "$T_ROOT"/opt/data/nuorb/admin; do [ -d "$d" ] && { echo NEW1-CODE > "$d/setup-code.txt"; break; }; done ;;
+esac
+exit 0
+EOF
+chmod +x "$T"/bin/*
+tool() { env PATH="$T/bin:$BIN:$PATH" T_ROOT="$T/root" "$@" > "$OUT" 2>&1; }
+fresh() { rm -rf "$T/root"; mkdir -p "$T/root/opt/data/nuorb/admin" "$T/root/opt/nuorb-state"; }
+fresh; mkdir -p "$T/root/opt/nuorb-state/nuorb/admin"
+echo OLD0-CODE > "$T/root/opt/data/nuorb/admin/setup-code.txt"; echo GOOD-CODE > "$T/root/opt/nuorb-state/nuorb/admin/setup-code.txt"
+tool nuorb-setup-code; check "nuorb-setup-code reads the state volume, not the old copy" bash -c "grep -qx GOOD-CODE '$OUT'"
+rm "$T/root/opt/nuorb-state/nuorb/admin/setup-code.txt"
+tool nuorb-setup-code || true; check "nuorb-setup-code never shows the old code" bash -c "! grep -q OLD0 '$OUT'"
+echo '{}' > "$T/root/opt/nuorb-state/nuorb/admin/auth.json"; echo '{"old":1}' > "$T/root/opt/data/nuorb/admin/auth.json"
+tool nuorb-reset-password --yes; check "nuorb-reset-password resets the password in the state volume" bash -c "[ ! -e '$T/root/opt/nuorb-state/nuorb/admin/auth.json' ] && [ -e '$T/root/opt/data/nuorb/admin/auth.json' ] && grep -q 'New setup code: NEW1-CODE' '$OUT'"
+fresh; echo OLD7-CODE > "$T/root/opt/data/nuorb/admin/setup-code.txt"
+tool nuorb-setup-code; check "nuorb-setup-code still works before v0.7.8" bash -c "grep -qx OLD7-CODE '$OUT'"
 
 # ------------------------------------------------------------------ texts
 check "no download from a branch in the Proxmox scripts" bash -c "! grep -nE 'raw\.githubusercontent|/main/' '$HERE/../nuorb-lxc.sh' '$HERE/../ct-setup.sh' '$HERE/../build-template.sh'"

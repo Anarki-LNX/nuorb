@@ -66,21 +66,24 @@ def check_dir_stat(st: os.stat_result, trusted: set[int] | None, what: str) -> N
         raise UnsafePath(errno.EPERM, f"für Fremde beschreibbar ({stat.S_IMODE(st.st_mode):o})", what)
 
 
-def open_dir(path: str, *, dir_fd: int | None = None, trusted: set[int] | None = None) -> int:
+def open_dir(path: str, *, dir_fd: int | None = None, trusted: set[int] | None = None, search: bool = False) -> int:
     """Ordner öffnen, ohne irgendeinem Symlink zu folgen: jede Komponente einzeln mit O_NOFOLLOW|O_DIRECTORY.
     Absolute Pfade beginnen bei /, relative bei dir_fd. Mit trusted wird jeder Ordner der Kette geprüft
-    (check_dir_stat), auch / bzw. dir_fd selbst. Gibt einen Deskriptor zurück (der Aufrufer schließt ihn)."""
+    (check_dir_stat), auch / bzw. dir_fd selbst. Gibt einen Deskriptor zurück (der Aufrufer schließt ihn).
+    search=True: nur durchgehen (O_PATH). Dafür reicht das x-Recht wie beim normalen Öffnen eines Pfads (Ordner 0711).
+    Der Deskriptor taugt dann nur als dir_fd, nicht zum Auflisten oder Ändern. Symlinks bleiben gesperrt."""
+    flags = O_DIR | os.O_PATH if search else O_DIR
     if path.startswith("/"):
-        fd = os.open("/", O_DIR)
+        fd = os.open("/", flags)
     elif dir_fd is not None:
-        fd = os.open(".", O_DIR, dir_fd=dir_fd)
+        fd = os.open(".", flags, dir_fd=dir_fd)
     else:
         raise UnsafePath(errno.EINVAL, "relativer Pfad ohne dir_fd", path)
     try:
         check_dir_stat(os.fstat(fd), trusted, "/" if path.startswith("/") else ".")
         done = ""
         for p in _parts(path):
-            nfd = os.open(p, O_DIR, dir_fd=fd)
+            nfd = os.open(p, flags, dir_fd=fd)
             os.close(fd)
             fd = nfd
             done += "/" + p

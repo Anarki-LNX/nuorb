@@ -624,7 +624,8 @@ class Adapter(unittest.TestCase):
         ad = tk.HermesRunsAdapter(store, fake)
         tid = store.create("t", "p").task["id"]
         ad.start(tid)
-        self.assertEqual(ad.cancel(tid).task["state"], "cancelled")
+        self.assertEqual((t := ad.cancel(tid).task)["state"], "paused", "solange der Run läuft, ist nichts abgebrochen")
+        self.assertTrue(tk.cancelling(t))
         self.assertEqual(ad.pump(tid)["state"], "cancelled")
         self.assertIn(("stop", "run_1"), fake.calls)
 
@@ -636,7 +637,7 @@ class Adapter(unittest.TestCase):
         tid = store.create("t", "p").task["id"]
         ad.start(tid)
         t = ad.cancel(tid).task
-        self.assertEqual(t["state"], "cancelled")
+        self.assertEqual((t["state"], t["run_active"], tk.cancelling(t)), ("paused", True, True))
         self.assertIn("stop fehlgeschlagen", json.dumps(ereignisse(root, tid)))
 
     def test_start_abgelehnt_und_unklar(self):

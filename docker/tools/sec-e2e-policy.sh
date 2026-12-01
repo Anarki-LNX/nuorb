@@ -667,8 +667,12 @@ except OSError as e: print("ZU", e.__class__.__name__)' 2>&1)
   for f in /opt/coding/home/.env /opt/coding/home/config.yaml /opt/coding/gateway/api.key /opt/coding/ssh/sandbox-ed25519; do
     denied "hermes liest $f nicht" hermes read "$f"
   done
-  docker exec -u nuorb "$C" sh -c 'grep -q "^API_SERVER_KEY=" /opt/coding/gateway/api.key' && ok "nuorb liest den Gateway-Schlüssel (tasks_api coding_key_file)" \
-    || fail "nuorb liest /opt/coding/gateway/api.key nicht"
+  # Derselbe Code wie im Panel (Auftrag 003): grep allein übersah, dass read_key_file an /opt/coding (0711) scheiterte
+  docker exec -u nuorb "$C" $PY -I -c 'import sys
+sys.path.insert(0, "/opt/nuorb/app")
+import nuorb_coding as nc, tasks_api as ta
+sys.exit(0 if len(ta.read_key_file(nc.KEY_FILE)) >= 32 else 1)' >/dev/null 2>&1 \
+    && ok "nuorb liest den Gateway-Schlüssel (tasks_api.read_key_file)" || fail "tasks_api.read_key_file liest den Gateway-Schlüssel nicht"
   [ "$(as_root stat -c %U:%a /opt/coding/home/skills)" = root:755 ] && [ -z "$(as_root ls -A /opt/coding/home/skills)" ] \
     && ok "Skills-Ordner root 0755 und leer (kein sync_back-Rückweg)" || fail "Skills-Ordner: $(as_root ls -ld /opt/coding/home/skills)"
   denied "hermescode schreibt nicht in skills/" hermescode create /opt/coding/home/skills

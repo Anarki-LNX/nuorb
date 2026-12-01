@@ -55,7 +55,7 @@ class NurEigene(unittest.TestCase):
         c = self.c
         self.ta = c.post("/internal/tasks", json={"title": "von A", "prompt": "p"}, headers=dev(A)).json()["task"]["id"]
         self.tb = c.post("/internal/tasks", json={"title": "von B", "prompt": "p"}, headers=dev(B)).json()["task"]["id"]
-        self.tadm = c.post("/api/tasks", json={"title": "Admin", "prompt": "p"}).json()["task"]["id"]
+        self.tadm = c.post("/api/tasks", json={"title": "Admin", "prompt": "p", "kind": "general"}).json()["task"]["id"]
 
     def test_liste(self):
         ids = lambda r: sorted(t["id"] for t in r.json()["tasks"])
@@ -101,7 +101,7 @@ class RechtCoding(unittest.TestCase):
         for d, erwartet in ((A, 403), (C, 200)):
             store, fake, r, svc, c = neu([[{"event": "approval.request", "prompt_id": "q1", "execution_generation": 1,
                                             "command": "rm x"}]])
-            tid = c.post("/internal/tasks", json={"title": "a", "prompt": "p"}, headers=dev(d)).json()["task"]["id"]
+            tid = c.post("/internal/tasks", json={"title": "a", "prompt": "p", "kind": "general"}, headers=dev(d)).json()["task"]["id"]
             r.step()
             r.join_pumps()
             self.assertEqual(store.get(tid)["state"], "waiting_for_approval")
@@ -164,8 +164,8 @@ class Grenzen(unittest.TestCase):
         self.assertEqual(c.post("/internal/tasks", json={"title": "wieder", "prompt": "p"}, headers=dev(A)).status_code, 200,
                          "beendete zählen nicht")
         for i in range(3):
-            c.post("/api/tasks", json={"title": f"a{i}", "prompt": "p"})
-        self.assertEqual(c.post("/api/tasks", json={"title": "a", "prompt": "p"}).status_code, 429)
+            c.post("/api/tasks", json={"title": f"a{i}", "prompt": "p", "kind": "general"})
+        self.assertEqual(c.post("/api/tasks", json={"title": "a", "prompt": "p", "kind": "general"}).status_code, 429)
 
     def test_rate_limit_pro_stunde(self):
         uhr = [10_000.0]

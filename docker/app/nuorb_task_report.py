@@ -54,6 +54,8 @@ _OPEN = {
 }
 _NEXT = {
     "wait": ("Startet von selbst, sobald möglich", "Starts by itself as soon as possible"),
+    "cancelling": ("Wird abgebrochen: NuOrb wartet, bis nichts mehr läuft",
+                   "Cancelling: NuOrb waits until nothing is running anymore"),
     "steer": ("Läuft: Zusatzanweisung in derselben Sitzung möglich", "Running: more instructions possible in this session"),
     "approval": ("Freigabe beantworten, dann läuft dieselbe Sitzung weiter", "Answer the approval to go on in this session"),
     "answer": ("Rückfrage beantworten, dann läuft dieselbe Sitzung weiter", "Answer the question to go on in this session"),
@@ -142,7 +144,9 @@ def _tests(task: dict, flt: rd.Filter) -> dict:
 def next_step(task: dict) -> dict:
     """Wie es in derselben Hermes-Sitzung weitergeht (Panel und App benutzen dieselbe Aufgabe und Sitzung)."""
     st = task["state"]
-    if st == nt.QUEUED:
+    if nt.cancelling(task):
+        how = "cancelling"
+    elif st == nt.QUEUED:
         how = "wait"
     elif st == nt.WAITING:
         how = "answer" if task.get("pending_input") and not task.get("pending_approval") else "approval"
@@ -176,7 +180,7 @@ def build(task: dict, ended_at: float | None, flt: rd.Filter | None = None) -> d
         ("usage_incomplete", int(not complete)), ("not_verified", 1)]
     return {
         "task": task["id"], "title": task["title"], "project": task.get("project"), "state": task["state"],
-        "label": nt.LABELS_DE[task["state"]], "reason": task["reason"], "final": final,
+        "label": nt.label_de(task), "reason": task["reason"], "final": final,
         "verification": {"status": "not_verified", "label": NOT_VERIFIED,
                          "agent_finished": task["state"] == nt.COMPLETED},
         "time": {"created_at": task["created_at"], "ended_at": ended_at if final else None,

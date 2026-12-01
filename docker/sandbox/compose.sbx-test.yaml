@@ -25,7 +25,16 @@ services:
       NUORB_INIT_OLLAMA_MODEL: ${NUORB_SBX_LLM_MODEL:-mock-nuorb}
     volumes:
       - models:/opt/models:ro
+  # Lokale Image-Namen nur im Testaufbau, hier wird bei Bedarf gebaut
+  sshconf-init:
+    image: nuorb-sandbox:${NUORB_SANDBOX_VERSION:-dev}
+    pull_policy: never
+  sandbox:
+    image: nuorb-sandbox:${NUORB_SANDBOX_VERSION:-dev}
+    pull_policy: build
   egress:
+    image: nuorb-egress:${NUORB_SANDBOX_VERSION:-dev}
+    pull_policy: build
     # Nachweis der Sperre nach der Auflösung (Review S1): Namen in der Test-Allowlist, die auf interne Ziele zeigen.
     # host-gateway = Adresse des Docker-Rechners auf der Standard-Bridge. sandbox-e2e.sh: NUORB_REBIND_NAMES.
     extra_hosts:

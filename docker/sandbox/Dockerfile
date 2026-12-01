@@ -1,7 +1,7 @@
-# NuOrb Coding-Sandbox (Entwurf v0.7.8, PoC). Nebencontainer für die Coding-Werkzeuge von Hermes
+# NuOrb Coding-Sandbox. Nebencontainer für die Coding-Werkzeuge von Hermes
 # (terminal.backend: ssh). Läuft komplett als unprivilegierter Benutzer coder, ohne Capabilities, ohne Passwort.
 # Erreichbar ist nur sshd, und nur über einen Unix-Socket im Volume nuorb_sandbox_sock (kein TCP-Port nach außen).
-# Bauen (nur Lead, nicht automatisch):  docker compose ... -f sandbox/compose.sandbox.yaml build sandbox
+# Gebaut wird es zusammen mit NuOrb in derselben Version: install.sh --build --coding oder der Release-Workflow.
 #
 # Basis: dieselbe Debian-Version wie das Hermes-Image (glibc, manylinux-Wheels laufen). Digest wie in Hermes v0.23.4.
 ARG BASE_IMAGE=debian:trixie-20261020@sha256:4c25275446ca371766b8b093c696782eabce06263fccacb8d5d813b3dc44b308
@@ -37,6 +37,8 @@ COPY gitconfig /etc/gitconfig
 COPY entrypoint.sh /usr/local/bin/nuorb-sandbox-entrypoint
 RUN chmod 0644 /etc/ssh/sshd_config.nuorb /etc/gitconfig && chmod 0755 /usr/local/bin/nuorb-sandbox-entrypoint
 
+LABEL org.opencontainers.image.title="NuOrb coding sandbox" \
+      org.opencontainers.image.source="https://github.com/Anarki-LNX/nuorb"
 USER ${SANDBOX_UID}:${SANDBOX_GID}
 WORKDIR /workspace
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

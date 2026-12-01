@@ -72,7 +72,7 @@ class Auslieferung(unittest.TestCase):
             *werkzeug(6, "terminal", "pytest --token argumentgeheim", "password=ausgabegeheim", True),
             {"event": "message.delta", "delta": "fertig: sk-abc"}, {"event": "message.delta", "delta": "defgeteiltgeheim\n"},
             {"event": "message.delta", "delta": "api_key: ausgabegeheim\nnormaler Text\n" + PEM + "\n"}])
-        r = self.c.post("/internal/tasks", json={"title": "Titel token=titelgeheim", "prompt": "secret=promptgeheim"},
+        r = self.c.post("/internal/tasks", json={"title": "Titel token=titelgeheim", "prompt": "secret=promptgeheim", "kind": "general"},
                         headers={"x-nuorb-device": A})
         self.tid = r.json()["task"]["id"]
         self.antworten = [r.text]

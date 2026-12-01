@@ -20,6 +20,13 @@ RUN mkdir -p /f/opt/nuorb/home/.config /f/opt/models /f/opt/nuorb-state /f/opt/c
       /f/opt/nuorb-sbx/work \
  && mkdir -p /f/opt/nuorb/ui-home/.hermes/cache && ln -s /opt/models/voices /f/opt/nuorb/ui-home/.hermes/cache/piper-voices \
  && ln -s /opt/nuorb-state/policy /f/opt/nuorb-policy
+# T4: Rechte nie aus dem Quellordner übernehmen. Ein als root entpacktes GitHub-Archiv bringt Ordner mit 775 mit (der
+# Guard startet Hermes dann zu Recht nicht), umask 077 bringt 700/600 (die Dienste könnten nichts lesen). Fest: Ordner
+# und Programme 755, sonst 644. Gilt auch für /opt und /etc, deren Rechte COPY sonst auf das fertige Image überträgt.
+# Programm = für den Besitzer ausführbar. Nicht „chmod u=rwX“: BusyBox macht damit aus 700 (umask 077) 644.
+RUN find /f -type d -exec chmod 0755 {} + \
+ && find /f -type f -perm -0100 -exec chmod 0755 {} + \
+ && find /f -type f ! -perm -0100 -exec chmod 0644 {} +
 
 FROM ${HERMES_IMAGE}
 
@@ -46,6 +53,17 @@ COPY patches/hermes_approval_pattern_key.py /tmp/hermes_approval_pattern_key.py
 RUN /opt/hermes/.venv/bin/python /tmp/hermes_approval_pattern_key.py /opt/hermes/gateway/session_pending_controls.py \
  && /opt/hermes/.venv/bin/python -m py_compile /opt/hermes/gateway/session_pending_controls.py \
  && rm -f /tmp/hermes_approval_pattern_key.py /opt/hermes/gateway/__pycache__/session_pending_controls.*.pyc
+# Vierter schmaler Patch: Unteragenten laufen nur im Lauf des Elternagenten, und ein gestoppter Lauf endet erst, wenn seine
+# Werkzeuge, Unteragenten und Prozesse beendet sind, auch in der Coding-Sandbox (Befund B2). Gleicher Abbruch beim Bauen.
+COPY patches/nuorb_run_stop.py /opt/hermes/tools/nuorb_run_stop.py
+COPY patches/hermes_run_stop.py /tmp/hermes_run_stop.py
+RUN chmod 644 /opt/hermes/tools/nuorb_run_stop.py \
+ && /opt/hermes/.venv/bin/python /tmp/hermes_run_stop.py /opt/hermes \
+ && cd /opt/hermes && .venv/bin/python -m py_compile tools/nuorb_run_stop.py tools/delegate_tool_dispatch.py \
+    tools/environments/ssh.py tools/environments/local.py tools/process_registry.py gateway/run_turn_runner.py \
+ && rm -f /tmp/hermes_run_stop.py tools/__pycache__/delegate_tool_dispatch.*.pyc tools/__pycache__/nuorb_run_stop.*.pyc \
+    tools/__pycache__/process_registry.*.pyc tools/environments/__pycache__/ssh.*.pyc \
+    tools/environments/__pycache__/local.*.pyc gateway/__pycache__/run_turn_runner.*.pyc
 COPY requirements.txt /opt/nuorb/requirements.txt
 # Eigenes venv mit Debians Python 3.13 (Hermes nutzt sein eigenes 3.14-venv, das bleibt unberührt).
 # requirements.txt ist aus requirements.in erzeugt und enthält jedes Paket mit Hash: pip bricht ab, wenn eine Datei abweicht.
@@ -75,14 +93,27 @@ RUN ln -sfn /opt/data /opt/nuorb/home/.hermes \
  && ln -sfn /opt/nuorb-state/nuorb/config /opt/nuorb/home/.config/nuorb \
  && chown hermes:hermes /opt/models \
  && chown root:nuorb /opt/nuorb-sbx && chmod 0750 /opt/nuorb-sbx \
+ && chmod 0644 /opt/nuorb/requirements.txt \
  && /opt/nuorb/venv/bin/python -m compileall -q /opt/nuorb/app /opt/nuorb/ui /opt/nuorb/admin /opt/nuorb/stt /opt/nuorb/smarthome \
  && /opt/nuorb/venv/bin/python -I /opt/nuorb/app/license_inventory.py /usr/share/doc/nuorb
+# T4: der Build prüft das Ergebnis selbst und bricht sonst ab: nichts von NuOrb und keiner der Ordner darüber ist für
+# Gruppe oder andere beschreibbar, alles gehört root (Ausnahme: /opt/models gehört hermes). Die Dienste können alles lesen,
+# und jedes Startskript ist ausführbar.
+RUN bad=$(find /opt/nuorb /etc/s6-overlay /etc/cont-init.d /usr/share/doc/nuorb /opt/hermes/tools/nuorb_run_stop.py -xdev \
+      ! -type l \( -perm /022 -o ! -user root \) -print; \
+    find / /opt /opt/hermes /opt/hermes/plugins /opt/hermes/plugins/nuorb_guard /opt/coding /opt/coding-pub /opt/nuorb-state \
+      /etc /usr /usr/share /usr/share/doc -maxdepth 0 \( -perm /022 -o ! -user root \) -print; \
+    find /opt/nuorb/app /opt/nuorb/ui /opt/nuorb/admin /opt/nuorb/stt /opt/nuorb/smarthome /opt/nuorb/bin -xdev \
+      ! -type l ! -perm -004 -print; \
+    find /opt/nuorb/bin /opt/nuorb/guard /opt/nuorb/gateway-slot /etc/cont-init.d /etc/s6-overlay/s6-rc.d -xdev -type f \
+      ! -perm -001 -exec sh -c 'for f; do [ "$(head -c 2 "$f")" != "#!" ] || echo "$f"; done' _ {} +); \
+    if [ -n "$bad" ]; then echo "wrong owner or permissions in the image:"; echo "$bad" | head -20; exit 1; fi
 # Lizenzen: /usr/share/doc/nuorb/ (THIRD_PARTY_LICENSES.md, LICENSE-NuOrb.txt, Python-Paketliste + Lizenzdateien);
 # Debian-Pakete: /usr/share/doc/<paket>/copyright, Lizenztexte: /usr/share/common-licenses/
 LABEL org.opencontainers.image.licenses="MIT AND GPL-3.0-or-later AND LGPL-2.1-or-later AND LGPL-3.0-only" \
       org.opencontainers.image.source="https://github.com/Anarki-LNX/nuorb" \
       org.opencontainers.image.title="NuOrb" \
-      org.nuorb.hermes.modified="agent/tool_executor.py _pre_tool_block: an error in the pre_tool_call hook dispatch blocks the tool call (patch /usr/share/doc/nuorb/patches/hermes_hook_fail_closed.py); agent/context_references.py preprocess_context_references_async: @-references in user text are never expanded, the text stays unchanged (patch /usr/share/doc/nuorb/patches/hermes_no_context_references.py); gateway/session_pending_controls.py PendingControls.register: an approval prompt also carries its pattern_key if it is the key of a NuOrb card (patch /usr/share/doc/nuorb/patches/hermes_approval_pattern_key.py); added plugin /opt/hermes/plugins/nuorb_guard; replaced /etc/cont-init.d/015-supervise-perms (skips the nuorb-* services)"
+      org.nuorb.hermes.modified="agent/tool_executor.py _pre_tool_block: an error in the pre_tool_call hook dispatch blocks the tool call (patch /usr/share/doc/nuorb/patches/hermes_hook_fail_closed.py); agent/context_references.py preprocess_context_references_async: @-references in user text are never expanded, the text stays unchanged (patch /usr/share/doc/nuorb/patches/hermes_no_context_references.py); gateway/session_pending_controls.py PendingControls.register: an approval prompt also carries its pattern_key if it is the key of a NuOrb card (patch /usr/share/doc/nuorb/patches/hermes_approval_pattern_key.py); tools/delegate_tool_dispatch.py _run_batch: subagents always run inside the current run, and gateway/run_turn_runner.py TurnRunner.run_sync: a stopped run ends only after its tool calls, subagents and processes have ended, and tools/environments/ssh.py, tools/environments/local.py and tools/process_registry.py: commands carry the ID of their run (patch /usr/share/doc/nuorb/patches/hermes_run_stop.py); added /opt/hermes/tools/nuorb_run_stop.py; added plugin /opt/hermes/plugins/nuorb_guard; replaced /etc/cont-init.d/015-supervise-perms (skips the nuorb-* services)"
 
 EXPOSE 8443 8444
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 CMD ["/opt/nuorb/bin/healthcheck"]

@@ -12,7 +12,8 @@ your PC. Your phone (NuOrb app) or any browser in your home network talks to it.
 | Way | For whom | How |
 |---|---|---|
 | **Installer** (Docker) | most people: any Linux machine, home server, VM or PC, amd64 or arm64 | one command, see below |
-| **Docker Compose** (manual) | people who manage their containers with Compose themselves | `compose.yaml` + `.env`, see section 6 |
+| **Build from source** (Docker) | people who want to build it themselves or test a development version | `install.sh --build`, see section 6 |
+| **Docker Compose** (manual, without coding) | people who manage their containers with Compose themselves | `compose.yaml` + `.env`, see section 6 |
 | **Proxmox LXC** | Proxmox VE users (amd64) who want NuOrb as its own container with `vzdump` backups | one command in the host shell or a ready-made template: **[docs/proxmox.md](docs/proxmox.md)** |
 
 ### Proxmox LXC
@@ -36,6 +37,7 @@ uninstall, troubleshooting): **[docs/proxmox.md](docs/proxmox.md)**. Sections 3 
 | Software | Docker with Compose v2 (the installer tells you the exact command if it is missing) |
 | Internet | once, for the image (~1.2 GB) and the speech models (~530 MB) |
 | Brain | an [Ollama](https://ollama.com) server or any OpenAI-compatible server (llama.cpp, vLLM, LM Studio) **or** an [Anthropic API key](https://console.anthropic.com) (Claude), or both |
+| Coding (optional) | also Docker Engine **28 or newer** with seccomp, about 1 GB disk and up to 2 GB RAM |
 | Network | phone and server in the same home network, or connected by VPN (WireGuard, Tailscale) |
 
 Docker in your own Proxmox LXC: enable nesting and keyctl first. On the Proxmox host: `pct set <ID> -features nesting=1,keyctl=1`.
@@ -63,7 +65,46 @@ Options: `--dir DIR` (default `~/nuorb`), `--ports 8443,8444`, `--lang de|en`, `
 `--ollama http://192.168.1.50:11434|none`, `--yes` (no questions; never runs sudo), `--no-firewall`, `--uninstall`.
 Example: `curl -fsSL …/install.sh | bash -s -- --lang en --ports 9443,9444`.
 
-Running the same command again **updates or repairs** the installation. Your settings and data stay.
+From v0.7.8 also: `--coding` / `--no-coding` (see below), `--registry ghcr|dockerhub` (where the images come from).
+
+Running the same command again **updates or repairs** the installation. Your settings and data stay, and so do coding
+and the chosen source of the images. The installer only says "ready" when NuOrb stays healthy and does not restart.
+Otherwise it names the reason.
+
+### Images from Docker Hub
+
+```bash
+curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/install.sh | bash -s -- --registry dockerhub
+```
+
+NuOrb consists of up to three images. They always have **the same version** and are installed together. The installer
+checks the origin of each image and pins its digest in `.env`.
+
+| Image (GitHub `ghcr.io/anarki-lnx/…`, Docker Hub `anarkilnx/…`) | For | Status |
+|---|---|---|
+| `nuorb` | always | published |
+| `nuorb-sandbox`, `nuorb-egress` | only with `--coding` | **not published yet**, only from v0.7.8 |
+
+Until v0.7.8 is out, `--coding` and `--registry` only exist in `install.sh` from the source code, and coding only works
+with `--build` (section 6). Test versions are named `X.Y.Z-dev.N` and never get the tag `latest`. **None of them is
+published yet** either.
+
+### Coding (optional)
+
+With coding, NuOrb can change files and run commands in a project. This works **only** in an isolated sandbox: its own
+container without root and without Linux capabilities, no way into your home network, and to the outside only through
+a proxy with a fixed list (default: Python packages).
+
+- **Switch on:** `--coding`, also later for an existing installation. **Switch off:** `--no-coding`, the data stays.
+  Without one of the two options an update changes nothing about it.
+- **Security:** if Docker is older than 28 or runs without seccomp, the installer stops before it changes anything. After
+  the start it checks the isolation. If something is wrong it stops the sandbox and **coding stays off**. Tasks never
+  fall back to another way.
+- **Before the first task, in the admin panel:** confirm the address of the model under *AI access*, choose the coding
+  model under *Settings* and create a sandbox project under *Projects*. A cloud model is never used on its own.
+- **Architecture:** so far coding has been installed and tested **on amd64 only**. For arm64 only the image build is prepared.
+- **Allowed targets:** `sandbox/egress/allowlist.txt`. Updates keep a changed list, the new default is then next to it as
+  `allowlist.txt.new`.
 
 ## 3. First steps
 
@@ -182,7 +223,30 @@ sudo firewall-cmd --reload
 ```
 Replace `192.168.1.0/24` with your home network.
 
-## 6. Manual installation (alternative)
+## 6. Build from source, or install manually
+
+### Build from source
+
+```bash
+git clone https://github.com/Anarki-LNX/nuorb && cd nuorb
+./install.sh --build --coding      # without coding: leave out --coding
+```
+
+This builds all the images you need and installs them as above. `--coding` works with the source code from v0.7.8.
+
+- The version `dev-…` is made from the content of the source code: same content, same version. The images are named
+  `localhost/nuorb…`, so an image of someone else with this name is never downloaded.
+- The build sets and checks the file permissions in the image itself. An unpacked GitHub archive or another `umask` needs
+  no manual fix. If the build fails, an existing installation stays unchanged.
+- **Update:** update the source code and run the same command again. A release only replaces your own build with
+  `--switch-to-release`.
+- The build needs internet, about 10 minutes and about 10 GB more free disk. Delete old `localhost/nuorb…` images yourself
+  when you need the space. Going back needs the image of the previous version.
+- Published test images with the files from this source code are installed like this (**none published yet**). The source
+  code must match the version:
+  `./install.sh --source docker --image-version 0.7.8-dev.1 --registry dockerhub --coding`
+
+### Manually (without coding)
 
 ```bash
 mkdir -p ~/nuorb && cd ~/nuorb
@@ -196,8 +260,8 @@ docker compose logs -f nuorb    # wait for "setup code", Ctrl+C
 The settings names start with `NUORB_` for historical reasons; they are explained in `.env`.
 
 The image is published on GitHub (`ghcr.io/anarki-lnx/nuorb`) and, with the same content, on
-[Docker Hub](https://hub.docker.com/r/anarkilnx/nuorb) (`anarkilnx/nuorb`, from version 0.6.6). To use Docker Hub, change
-the `image:` line in `compose.yaml` to `anarkilnx/nuorb:${NUORB_VERSION:-latest}`.
+[Docker Hub](https://hub.docker.com/r/anarkilnx/nuorb) (`anarkilnx/nuorb`, from version 0.6.6). To use Docker Hub, set
+`NUORB_REGISTRY=docker.io/anarkilnx` in `.env` (from v0.7.8). Manually, the origin of the images is not checked.
 
 ## 7. Update, backup, uninstall
 
@@ -205,8 +269,12 @@ the `image:` line in `compose.yaml` to `anarkilnx/nuorb:${NUORB_VERSION:-latest}
   From v0.7.2 the install command first saves `.env`, the compose files and the data volume to
   `~/nuorb/backups/` (the last five are kept) and writes every step to `~/nuorb/update.log`.
 - **Back to the previous version:** `curl -fsSL …/install.sh | bash -s -- --rollback` restores the backup made before
-  the last update, including the data.
-- **Manual backup:** `docker run --rm -v nuorb_data:/d -v "$PWD":/b debian tar czf /b/nuorb-data.tgz -C /d .`
+  the last update, including the data. With coding this includes the coding data but **not the projects**
+  (`nuorb_sandbox_work`): going back does not undo your work on them. The images of the old version must still be there
+  or downloadable.
+- **Manual backup:** stop the containers first. `nuorb_data`, `nuorb_state` (from v0.7.8) and, with coding, `nuorb_coding`
+  and `nuorb_sandbox_work` belong together, e.g.
+  `docker run --rm -v nuorb_data:/d -v "$PWD":/b debian tar czf /b/nuorb-data.tgz --numeric-owner -C /d .`
 - **Check a release yourself:** from v0.7.2 every release is attested by GitHub. With the GitHub CLI:
   `gh attestation verify SHA256SUMS --repo Anarki-LNX/nuorb` (the installer does this on its own when `gh` is logged in)
   and `gh attestation verify oci://ghcr.io/anarki-lnx/nuorb:<version> --repo Anarki-LNX/nuorb` for the image.
@@ -222,7 +290,9 @@ the `image:` line in `compose.yaml` to `anarkilnx/nuorb:${NUORB_VERSION:-latest}
 |---|---|
 | `curl … \| bash` in fish shows an error | Use exactly the command above; fish passes the script to bash. Other commands from this guide: run `bash` first. |
 | `permission denied … docker.sock` | `sudo usermod -aG docker $USER`, log out and in again (or use sudo). |
-| Setup code not in the log yet | NuOrb is still starting (first start ~1-2 min). Wait, or: `docker compose exec nuorb cat /opt/data/nuorb/admin/setup-code.txt`. |
+| Setup code not in the log yet | NuOrb is still starting (first start ~1-2 min). Wait, or: `docker compose exec nuorb cat /opt/nuorb-state/nuorb/admin/setup-code.txt` (before v0.7.8: `/opt/data/…`). |
+| *NuOrb is NOT ready* | The installer names the reason. `cd ~/nuorb && docker compose logs --tail 80 nuorb` shows more. |
+| *Coding stays OFF* or *The coding gateway is not ready* | The reason is shown. Usually: update Docker (at least 28) and run the installer again. Do not loosen the protection. |
 | Setup: *“The container has no internet connection”*, speech models stuck | Host firewall drops container traffic: ufw `sudo ufw default allow routed && sudo ufw reload`; firewalld: `sudo firewall-cmd --permanent --zone=trusted --add-interface=docker0 && sudo firewall-cmd --reload`. |
 | Containers have no network at all | `/etc/docker/daemon.json` contains `"iptables": false` or `"bridge": "none"`. Remove both, `sudo systemctl restart docker`. |
 | `unable to derive the IP value for host-gateway` | Your Docker has no default bridge; do not use `host.docker.internal`, use the machine's IP. |

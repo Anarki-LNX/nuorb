@@ -5,14 +5,16 @@ name: nuorb
 services:
   nuorb:
     container_name: nuorb
-    # Fertiges Image von GitHub (amd64/arm64). Ist es (noch) nicht abrufbar, baut Compose es aus diesem Ordner.
-    # NUORB_IMAGE_DIGEST (@sha256:…) legt install.sh nach der Prüfung der Attestierung fest
-    image: ghcr.io/anarki-lnx/nuorb:${NUORB_VERSION:-latest}${NUORB_IMAGE_DIGEST:-}
+    # Fertiges Image (amd64/arm64) von GitHub (Vorgabe) oder Docker Hub (NUORB_REGISTRY=docker.io/anarkilnx, install.sh
+    # --registry dockerhub). Ist es (noch) nicht abrufbar, baut Compose es aus diesem Ordner (nur mit dem Quellcode).
+    # NUORB_IMAGE_DIGEST (@sha256:…) legt install.sh nach der Prüfung der Attestierung fest. Sandbox und Proxy für Coding
+    # (sandbox/compose.sandbox.yaml) haben immer dieselbe NUORB_VERSION.
+    image: ${NUORB_REGISTRY:-ghcr.io/anarki-lnx}/nuorb:${NUORB_VERSION:-latest}${NUORB_IMAGE_DIGEST:-}
     build:
       context: .
       args:
         NUORB_BUILD: ${NUORB_BUILD:-dev}
-    pull_policy: missing
+    pull_policy: ${NUORB_PULL_POLICY:-missing}   # never bei eigenem Build (install.sh --build)
     restart: unless-stopped
     # Härtung: keine zusätzlichen Rechte zur Laufzeit, nur die Fähigkeiten, die root beim Start braucht (nuorb-init:
     # Besitz und Rechte im Zustands-Volume setzen, zu nuorb/hermes/nuorbpol wechseln; s6: Dienste beenden). Ab v0.7.8

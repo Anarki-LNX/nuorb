@@ -1,25 +1,37 @@
-<!-- NuOrb (Docker): Bereich „coding“ im Admin-Panel (Masterauftrag Abschnitt 20, Phase 1). Titel und Einleitung kommen aus der Navigation (admin-extra.js), die Logik aus coding.js. Hash #coding/<projekt-id> wählt das Projekt. -->
-<div class="nu-page span-12" data-noi18n>
-  <section class="panel">
-    <h2 data-t="h_projects">Projects</h2>
-    <p class="muted" data-t="projects_note">Choose a project. Projects are managed under “Projects”.</p>
-    <p id="cdProjects" class="cd-bar"></p>
-    <p class="warn" id="cdProjMsg" hidden></p>
-  </section>
-
+<!-- NuOrb (Docker): Bereich „Aufgaben“ (coding) im Admin-Panel. Titel und Einleitung kommen aus der Navigation (admin-extra.js), die Logik aus coding.js. Hash #coding/<projekt-id> wählt das Projekt, #coding/<aufgaben-id> öffnet eine Aufgabe. -->
+<div class="nu-page cd-page span-12" data-noi18n>
   <section class="panel">
     <h2 id="cdListTitle" data-t="h_tasks">Tasks</h2>
-    <p class="muted" id="cdRunner" hidden></p>
-    <div class="table-wrap"><table><thead><tr><th data-t="th_title">Title</th><th data-t="th_state">State</th><th data-t="th_usage">Usage</th><th data-t="th_updated">Updated</th><th></th></tr></thead>
-      <tbody id="cdTasks"></tbody></table></div>
-    <p><label class="check"><input type="checkbox" id="cdShowArchived"> <span data-t="show_archived">Show archived tasks</span></label></p>
+    <p id="cdProjects" class="cd-bar"></p>
+    <p class="warn" id="cdProjMsg" hidden></p>
+    <p class="warn" id="cdRunner" hidden></p>
+    <p class="warn" id="cdListMsg" role="alert" hidden></p>
+    <table class="cd-list"><thead><tr><th data-t="th_title">Title</th><th data-t="th_state">State</th><th data-t="th_updated">Updated</th><th></th></tr></thead>
+      <tbody id="cdTasks"></tbody></table>
+    <div class="cd-opts"><label class="check"><input type="checkbox" id="cdLive" checked> <span data-t="live">Update live</span></label>
+      <label class="check"><input type="checkbox" id="cdShowArchived"> <span data-t="show_archived">Show archived tasks</span></label></div>
     <p class="muted" id="cdRetention"></p>
-    <p class="warn" id="cdListMsg" hidden></p>
   </section>
 
-  <section class="panel" id="cdDetail" hidden>
-    <h2 id="cdTitle"></h2>
-    <table><tbody id="cdFacts"></tbody></table>
+  <section class="panel">
+    <h2 data-t="h_new">New project task</h2>
+    <p class="muted" id="cdNewFor"></p>
+    <details id="cdNew"><summary data-t="write">Write the instruction</summary>
+      <div class="row"><label for="cdNTitle" data-t="f_title">Title</label><input id="cdNTitle" maxlength="200" autocomplete="off"></div>
+      <div class="row"><label for="cdNPrompt" data-t="f_prompt">Instruction</label><textarea id="cdNPrompt" rows="5" maxlength="32768"></textarea></div>
+      <details><summary data-t="budget">Budget (suggestion)</summary>
+        <p class="muted" data-t="budget_note">Suggested limits. When one is reached the task pauses and waits for you. Local models cost nothing. Model rounds cannot be limited per task, only per run (agent.max_turns, 200 in coding). Every resume starts a new run.</p>
+        <div class="row"><label for="cdBTokens" data-t="b_tokens">Tokens</label><input id="cdBTokens" class="mono" inputmode="numeric" maxlength="9"></div>
+        <div class="row"><label for="cdBMinutes" data-t="b_minutes">Run time (minutes)</label><input id="cdBMinutes" class="mono" inputmode="numeric" maxlength="6"></div>
+        <div class="row"><label for="cdBTools" data-t="b_tools">Tool calls</label><input id="cdBTools" class="mono" inputmode="numeric" maxlength="6"></div>
+      </details>
+      <p><button class="btn primary" id="cdCreate" type="button" data-t="create">Start project task</button> <span id="cdNMsg" class="muted" role="status"></span></p>
+    </details>
+  </section>
+
+  <section class="panel cd-detail" id="cdDetail" hidden>
+    <h2 id="cdTitle" class="cd-title" tabindex="-1"></h2>
+    <table class="cd-main"><tbody id="cdMain"></tbody></table>
     <div id="cdApproval" class="note" hidden>
       <p><strong data-t="appr_title">Approval needed</strong></p>
       <table><tbody id="cdApprFacts"></tbody></table>
@@ -37,10 +49,6 @@
       <div class="row"><label for="cdInText" data-t="in_answer">Answer</label><textarea id="cdInText" rows="2" maxlength="4000"></textarea></div>
       <p><button class="btn primary" id="cdInSend" type="button" data-t="in_send">Send answer</button></p>
     </div>
-    <div id="cdSteerRow" hidden>
-      <div class="row"><label for="cdSteerText" data-t="steer_lbl">Additional instruction for the running task</label><textarea id="cdSteerText" rows="2" maxlength="8000"></textarea></div>
-      <p><button class="btn" id="cdSteerSend" type="button" data-t="steer_send">Send instruction</button></p>
-    </div>
     <p>
       <button class="btn" id="cdPause" type="button" data-t="pause">Pause</button>
       <button class="btn" id="cdResume" type="button" data-t="resume">Resume</button>
@@ -48,35 +56,29 @@
       <button class="btn" id="cdFork" type="button" data-t="fork" hidden>Branch off as new task</button>
       <button class="btn" id="cdArchive" type="button" hidden></button>
       <button class="btn" id="cdQuarantine" type="button" data-t="quarantine" hidden>Move to quarantine</button>
-      <span id="cdMsg" class="muted"></span>
+      <span id="cdMsg" class="muted" role="status"></span>
     </p>
-    <h3 data-t="h_code">Code</h3>
+    <div id="cdSteerRow" hidden>
+      <div class="row"><label for="cdSteerText" data-t="steer_lbl">Additional instruction for the running task</label><textarea id="cdSteerText" rows="2" maxlength="8000"></textarea></div>
+      <p><button class="btn" id="cdSteerSend" type="button" data-t="steer_send">Send instruction</button></p>
+    </div>
+    <h3 data-t="h_output">Result</h3>
+    <p class="muted" data-t="output_note">This text comes from the model. NuOrb has not checked it independently. That includes any test results it names. You find recorded commands and their output below under “Command output”.</p>
+    <pre class="cd-out mono" id="cdOutput"></pre>
+    <h3 data-t="h_code">Changed files</h3>
+    <p class="muted" data-t="code_note">Only changes that tools reported as a diff. The list can be incomplete, for example after shell commands.</p>
     <p class="muted" id="cdDiffNote"></p>
     <pre class="code mono" id="cdDiff" hidden></pre>
-    <h3 data-t="h_output">Output</h3>
-    <pre class="code mono" id="cdOutput"></pre>
-    <h3 data-t="h_sessions">Sessions</h3>
-    <p class="muted" data-t="sessions_note">Hermes sessions of this task (its own, the one it was branched from, its branches).</p>
-    <p><button class="btn" id="cdSessLoad" type="button" data-t="sessions_load">Show sessions</button>
-      <button class="btn" id="cdVerify" type="button" data-t="verify">Check event chain</button> <span id="cdVerifyMsg" class="muted"></span></p>
-    <div class="table-wrap"><table><tbody id="cdSess"></tbody></table></div>
-    <h3 data-t="h_events">Events</h3>
-    <p><label class="check"><input type="checkbox" id="cdLive" checked> <span data-t="live">Update live</span></label></p>
-    <div class="table-wrap"><table><thead><tr><th data-t="th_time">Time</th><th data-t="th_event">Event</th><th data-t="th_text">Details</th></tr></thead>
-      <tbody id="cdEvents"></tbody></table></div>
-  </section>
-
-  <section class="panel">
-    <h2 data-t="h_new">New task</h2>
-    <p class="muted" id="cdNewFor"></p>
-    <div class="row"><label for="cdNTitle" data-t="f_title">Title</label><input id="cdNTitle" maxlength="200" autocomplete="off"></div>
-    <div class="row"><label for="cdNPrompt" data-t="f_prompt">Instruction</label><textarea id="cdNPrompt" rows="5" maxlength="32768"></textarea></div>
-    <details><summary data-t="budget">Budget (suggestion)</summary>
-      <p class="muted" data-t="budget_note">Suggested limits. When one is reached the task pauses and waits for you. Local models cost nothing. Model rounds cannot be limited per task, only per run (agent.max_turns, 200 in coding). Every resume starts a new run.</p>
-      <div class="row"><label for="cdBTokens" data-t="b_tokens">Tokens</label><input id="cdBTokens" class="mono" inputmode="numeric" maxlength="9"></div>
-      <div class="row"><label for="cdBMinutes" data-t="b_minutes">Run time (minutes)</label><input id="cdBMinutes" class="mono" inputmode="numeric" maxlength="6"></div>
-      <div class="row"><label for="cdBTools" data-t="b_tools">Tool calls</label><input id="cdBTools" class="mono" inputmode="numeric" maxlength="6"></div>
+    <details id="cdTech"><summary data-t="tech">Technical details</summary>
+      <table><tbody id="cdFacts"></tbody></table>
+      <h3 data-t="h_sessions">Sessions</h3>
+      <p class="muted" data-t="sessions_note">Hermes sessions of this task (its own, the one it was branched from, its branches).</p>
+      <p><button class="btn" id="cdSessLoad" type="button" data-t="sessions_load">Show sessions</button>
+        <button class="btn" id="cdVerify" type="button" data-t="verify">Check event chain</button> <span id="cdVerifyMsg" class="muted" role="status"></span></p>
+      <div class="table-wrap"><table><tbody id="cdSess"></tbody></table></div>
+      <h3 data-t="h_events">Events</h3>
+      <div class="table-wrap"><table><thead><tr><th data-t="th_time">Time</th><th data-t="th_event">Event</th><th data-t="th_text">Details</th></tr></thead>
+        <tbody id="cdEvents"></tbody></table></div>
     </details>
-    <p><button class="btn primary" id="cdCreate" type="button" data-t="create">Start task</button> <span id="cdNMsg" class="muted"></span></p>
   </section>
 </div>

@@ -7,7 +7,7 @@
   const $ = (id) => document.getElementById(id);
   const I = window.NuI18n;
   const EN = {
-    h_list: "Projects", keep: "Removing a project only takes it off this list. Files and Git repositories stay untouched.",
+    h_list: "Projects", start_task: "Start project task", see_tasks: "Show tasks", keep: "Removing a project only takes it off this list. Files and Git repositories stay untouched.",
     th_name: "Name", th_kind: "Type", th_path: "Folder", th_state: "State", show_archived: "Show archived projects",
     rebind_note: "After restoring a folder from a backup it has a new identity. Then use “Rebind” once so NuOrb accepts the restored folder.",
     rename: "Rename", rebind: "Rebind", remove: "Remove from list",
@@ -23,7 +23,7 @@
     check: "Check", fp_lbl: "Fingerprint (SHA256):", confirm_save: "Fingerprint matches: save",
   };
   const DE = {
-    h_list: "Projekte", keep: "Entfernen nimmt ein Projekt nur aus dieser Liste. Dateien und Git-Repositorys bleiben unberührt.",
+    h_list: "Projekte", start_task: "Projektaufgabe starten", see_tasks: "Aufgaben ansehen", keep: "Entfernen nimmt ein Projekt nur aus dieser Liste. Dateien und Git-Repositorys bleiben unberührt.",
     th_name: "Name", th_kind: "Art", th_path: "Ordner", th_state: "Zustand", show_archived: "Archivierte Projekte zeigen",
     rebind_note: "Nach der Wiederherstellung eines Ordners aus einer Sicherung hat er eine neue Kennung. Dann einmal „Neu zuordnen“, damit NuOrb den wiederhergestellten Ordner annimmt.",
     rename: "Umbenennen", rebind: "Neu zuordnen", remove: "Aus der Liste entfernen",
@@ -75,17 +75,23 @@
 
   function stateText(p) { return p.archived ? m.archived : p.pending ? m.pending : m.ok; }
 
+  // Projektaufgaben laufen nur in Sandbox-Projekten. Der Server prüft das beim Anlegen und beim Start noch einmal.
+  const usable = (p) => p.kind === "sandbox" && !p.archived;
+  const startTask = (p) => { if (window.NuOrb) window.NuOrb.open({ kind: "coding", project: p.id }); else location.hash = "coding/" + p.id; };
+  $("dTask").addEventListener("click", () => { if (current && usable(current)) startTask(current); });
+
   function showList() {
     const tb = $("projBody"); tb.replaceChildren();
     const list = data.projects.filter((p) => $("showArchived").checked || !p.archived);
-    if (!list.length) { const td = tb.insertRow().insertCell(); td.colSpan = 5; td.className = "muted"; td.textContent = m.none; }
+    if (!list.length) { const td = tb.insertRow().insertCell(); td.colSpan = 4; td.className = "muted"; td.textContent = m.none; }
     for (const p of list) {
       const tr = tb.insertRow(); if (p.archived) tr.className = "muted";
       tr.insertCell().textContent = p.name;
       tr.insertCell().textContent = (m.kind[p.kind] || p.kind) + (p.kind === "remote" ? " · " + remoteName(p.workspace) : "");
-      const c = tr.insertCell(); c.className = "mono"; c.textContent = p.path;
       tr.insertCell().textContent = stateText(p);
-      tr.insertCell().append(btn(m.details, () => details(p.id)));
+      const go = tr.insertCell(); go.className = "acts";
+      if (usable(p)) go.append(btn(I.lang === "de" ? DE.start_task : EN.start_task, () => startTask(p)), " ");
+      go.append(btn(m.details, () => details(p.id).then(() => $("detail").scrollIntoView({ block: "start" }))));
     }
     const sel = $("nRemote"); sel.replaceChildren();
     for (const r of data.remotes) { const o = document.createElement("option"); o.value = r.id; o.textContent = r.name; sel.append(o); }
@@ -116,7 +122,7 @@
     try { p = (await I.api(`/api/projects/${encodeURIComponent(id)}`)).project; }
     catch (e) { $("dMsg").textContent = err(e); return; }
     current = p; $("dMsg").textContent = "";
-    $("dTitle").textContent = p.name;
+    $("dTitle").textContent = p.name; $("dTask").hidden = !usable(p); $("dTasks").href = "#coding/" + p.id;
     const tb = $("dBody"); tb.replaceChildren(); const r = m.rows;
     row(tb, r.path, p.path, true);
     row(tb, r.workspace, p.kind === "remote" ? remoteName(p.workspace) : m.kind[p.kind]);

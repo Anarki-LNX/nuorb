@@ -4,7 +4,7 @@
     <h2 data-t="h_list">Projects</h2>
     <p class="muted" data-t="keep">Removing a project only takes it off this list. Files and Git repositories stay untouched.</p>
     <p class="warn" id="listMsg" hidden></p>
-    <div class="table-wrap"><table><thead><tr><th data-t="th_name">Name</th><th data-t="th_kind">Type</th><th data-t="th_path">Folder</th><th data-t="th_state">State</th><th></th></tr></thead>
+    <div class="table-wrap"><table><thead><tr><th data-t="th_name">Name</th><th data-t="th_kind">Type</th><th data-t="th_state">State</th><th></th></tr></thead>
       <tbody id="projBody"></tbody></table></div>
     <p><label class="check"><input type="checkbox" id="showArchived"> <span data-t="show_archived">Show archived projects</span></label></p>
   </section>
@@ -12,6 +12,7 @@
   <section class="panel" id="detail" hidden>
     <h2 id="dTitle"></h2>
     <table><tbody id="dBody"></tbody></table>
+    <p id="dGo"><button class="btn primary" id="dTask" type="button" data-t="start_task">Start project task</button> <a id="dTasks" data-t="see_tasks">Show tasks</a></p>
     <p class="warn" id="dWarn" hidden></p>
     <p class="muted" id="dHint" hidden></p>
     <p class="muted" data-t="rebind_note">After restoring a folder from a backup it has a new identity. Then use “Rebind” once so NuOrb accepts the restored folder.</p>
@@ -43,7 +44,7 @@
   </section>
 
   <section class="panel">
-    <h2 data-t="h_remotes">Remote workspaces</h2>
+    <details id="remBox"><summary data-t="h_remotes">Remote workspaces</summary>
     <p class="muted" data-t="remote_note">A Linux machine you authorize for coding tasks. NuOrb stores the fixed host key and checks it on every connection. Nothing connects yet.</p>
     <div class="table-wrap"><table><thead><tr><th data-t="th_name">Name</th><th data-t="th_host">Host</th><th data-t="th_root">Root folder</th><th data-t="th_fp">Host key fingerprint</th><th></th></tr></thead>
       <tbody id="remBody"></tbody></table></div>
@@ -62,6 +63,7 @@
         <p class="muted mono" id="rKh"></p>
         <p><button class="btn primary" id="rSave" type="button" data-t="confirm_save">Fingerprint matches: save</button></p>
       </div>
+    </details>
     </details>
   </section>
 </div>

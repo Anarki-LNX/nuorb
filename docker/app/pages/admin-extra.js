@@ -22,8 +22,9 @@
     "Projekte": "Projects",
     "KI-Zugänge": "AI access",
     "Zugänge für Coding-Runtime und Hintergrunddienste zum NuOrb-Proxy: Rollen, Cloud-Freigabe, Tagesbudget und Verbrauch. Die Schlüssel der Anbieter bleiben auf dem Server.": "Access for the coding runtime and background services to the NuOrb proxy: roles, cloud permission, daily budget and usage. Provider keys stay on the server.",
-    "Coding": "Coding",
-    "Aufgaben für den Coding-Agenten: Projekt wählen, Auftrag geben, Fortschritt verfolgen und Aktionen freigeben. Code ist hier nur lesbar.": "Tasks for the coding agent: choose a project, give an instruction, follow the progress and approve actions. Code is read only here.",
+    "Coding": "Coding", "Aufgaben": "Tasks",
+    "Stand, Ergebnis und geänderte Dateien deiner Aufgaben. Freigaben prüfst du hier. Projektaufgaben laufen nur in der Coding-Sandbox.":
+      "State, result and changed files of your tasks. You review approvals here. Project tasks run only in the coding sandbox.",
     "Softwareprojekte für Coding-Aufgaben: Sandbox, dieser Server oder ein freigegebener Linux-Rechner. Entfernen löscht keine Dateien.": "Software projects for coding tasks: sandbox, this server or an authorized Linux machine. Removing deletes no files.",
   };
   if (window.I18N_EN) for (const [k, v] of Object.entries(EN)) window.I18N_EN[k] ||= v;
@@ -68,11 +69,11 @@
       lead: "Einmal den Ort eintragen. Danach beantwortet NUORB Wetterfragen mit aktuellen Werten, Vorhersage und amtlichen Warnungen. Alle Abfragen gehen von diesem Server direkt an den Wetterdienst.", render: page("wetter") },
     { id: "werkzeuge-verweis", group: "Fähigkeiten", label: "Werkzeuge (unter Sicherheit)", icon: "tool", goto: "werkzeuge", after: "wetter" },
     // PK6: eigene Gruppe „Coding“ zwischen Fähigkeiten und Sicherheit (projekte.js, API /api/projects/*)
-    { id: "projekte", group: "Coding", label: "Projekte", icon: "code", title: "Projekte", after: "werkzeuge-verweis",
+    { id: "projekte", group: "Coding", label: "Projekte", icon: "folder", title: "Projekte", after: "werkzeuge-verweis",
       lead: "Softwareprojekte für Coding-Aufgaben: Sandbox, dieser Server oder ein freigegebener Linux-Rechner. Entfernen löscht keine Dateien.", render: page("projekte") },
-    // Coding-Bereich (Masterauftrag Abschnitt 20): #coding und #coding/<projekt-id> (Teil nach „/“ liest coding.js über NuAdmin.sub())
-    { id: "coding", group: "Coding", label: "Coding", icon: "code", title: "Coding", after: "projekte",
-      lead: "Aufgaben für den Coding-Agenten: Projekt wählen, Auftrag geben, Fortschritt verfolgen und Aktionen freigeben. Code ist hier nur lesbar.", render: page("coding") },
+    // Aufgaben (Kennung bleibt coding): #coding, #coding/<projekt-id> und #coding/<aufgaben-id> (Teil nach „/“ liest coding.js über NuAdmin.sub())
+    { id: "coding", group: "Coding", label: "Aufgaben", icon: "task", title: "Aufgaben", after: "projekte",
+      lead: "Stand, Ergebnis und geänderte Dateien deiner Aufgaben. Freigaben prüfst du hier. Projektaufgaben laufen nur in der Coding-Sandbox.", render: page("coding") },
     // LLM-Proxy (nuorb-llmproxy): Client-Tokens, Rollen, Cloud-Freigabe, Tagesbudget, Verbrauch (ki-zugaenge.js)
     { id: "ki-zugaenge", group: "Coding", label: "KI-Zugänge", icon: "gate", title: "KI-Zugänge", after: "coding",
       lead: "Zugänge für Coding-Runtime und Hintergrunddienste zum NuOrb-Proxy: Rollen, Cloud-Freigabe, Tagesbudget und Verbrauch. Die Schlüssel der Anbieter bleiben auf dem Server.", render: page("ki-zugaenge") },
@@ -126,7 +127,8 @@
     a.addEventListener("click", () => div.remove());
     div.append(span, a);
     const vb = document.getElementById("verBar");   // unter die Versionszeile, nicht darüber
-    if (vb) vb.after(div); else main.prepend(div);
+    const top = main.querySelector(".topbar");
+    if (vb) vb.after(div); else if (top) top.after(div); else main.prepend(div);
   }
   // Versionszeile oben (update-bar.js), einmal für das ganze Panel: Servername, „Auf Update prüfen“, „Jetzt aktualisieren“
   let versionStarted = false;
@@ -135,7 +137,8 @@
     if (!main || versionStarted) return;
     versionStarted = true;
     const bar = document.createElement("div"); bar.className = "ver-bar"; bar.id = "verBar"; bar.setAttribute("data-noi18n", "");
-    main.prepend(bar);
+    const top = main.querySelector(".topbar");
+    if (top) top.after(bar); else main.prepend(bar);
     const go = () => {
       const ub = window.NuUpdate.mount(bar, vlang);
       document.addEventListener("click", (e) => { if (e.target.closest && e.target.closest("[data-langtoggle] button")) setTimeout(ub.reload, 50); });

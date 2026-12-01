@@ -87,6 +87,8 @@ bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/downlo
 | `--ip dhcp` oder `--ip 192.168.1.50/24 --gw <Router>` | DHCP oder feste IP mit Gateway |
 | `--llm http://192.168.1.50:11434` | dein Sprachmodell-Server (Ollama oder OpenAI-kompatibel) |
 | `--ports 8443,8444` | Ports für App/Oberfläche und Verwaltung |
+| `--coding` | zusätzlich Coding mit abgeschotteter Sandbox (ab v0.7.8, **Images noch nicht veröffentlicht**), siehe Abschnitt 6 |
+| `--registry ghcr\|dockerhub` | woher die Images kommen (ab v0.7.8) |
 
 ## 3. Weg B: Template herunterladen
 
@@ -200,6 +202,16 @@ Beide Wege behalten Einstellungen, Passwort, gekoppelte Geräte und Gedächtnis:
 - **Vom Host:** den Einzeiler aus Abschnitt 2 noch einmal ausführen. Er findet CTs mit dem Tag `nuorb` und bietet
   *Aktualisieren* oder *Neuen anlegen* an. Direkt, ohne Dialog:
   `bash -c "$(curl -fsSL …/proxmox/nuorb-lxc.sh)" _ update 120`.
+
+Ein Update behält auch Coding und die gewählte Quelle der Images.
+
+**Coding nachträglich einschalten** (ab v0.7.8, **Images noch nicht veröffentlicht**): im CT `update --coding` ausführen, oder
+vom Host `… _ update 120 --coding`. Das gilt auch für das Template. Es braucht etwa 1 GB mehr Platte und bis zu 2 GB mehr RAM
+(empfohlen: 8 GB). Der CT bleibt unprivilegiert, mehr Features braucht er nicht. Näheres:
+[INSTALL.de.md, Coding](../INSTALL.de.md#coding-optional).
+
+Bei CTs von vor v0.7.8 finden `nuorb-setup-code` und `nuorb-reset-password` nach dem Update die Daten nicht mehr. Führe das
+Update dann **einmal vom Host** aus, das erneuert beide Befehle.
 
 Ein neues Template auf der Release-Seite brauchst du nur für neue Installationen. Vorhandene CTs aktualisierst du mit
 `update`.

@@ -98,7 +98,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     PLANNING: frozenset({RUNNING, WAITING, PAUSED, CANCELLED, FAILED, INTERRUPTED, TIMED_OUT}),
     RUNNING: frozenset({WAITING, PAUSED, COMPLETED, FAILED, CANCELLED, INTERRUPTED, TIMED_OUT}),
     WAITING: frozenset({RUNNING, PAUSED, CANCELLED, FAILED, INTERRUPTED, TIMED_OUT}),
-    PAUSED: frozenset({QUEUED, CANCELLED}),
+    PAUSED: frozenset({QUEUED, CANCELLED, FAILED}),       # failed nur nach einem Abbruch mit unklarem Ausgang
     INTERRUPTED: frozenset({QUEUED, CANCELLED, FAILED}),
     COMPLETED: frozenset(), FAILED: frozenset(), CANCELLED: frozenset(), TIMED_OUT: frozenset(),
 }
@@ -115,6 +115,10 @@ DEFAULT_BUDGET = {"max_tokens": 200_000, "max_runtime_s": 3600, "max_steps": 200
 # kleineren Wert als MIN_STEPS nimmt die API für neue Aufgaben nicht an (tasks_api.request_budget).
 NOT_ENFORCED = ("max_steps",)
 MIN_STEPS = 200
+# Abbruch mit aktivem Run (B2): Die Aufgabe steht sofort auf paused (Grund CANCEL_REASON, nichts geht weiter, keine
+# Freigabe gilt), cancelled wird sie erst mit dem Ende des Runs. Bleibt der Ausgang unklar, wird sie failed.
+CANCEL_REASON, CANCEL_UNKNOWN = "cancel_requested", "cancel_unknown"
+CANCEL_LABEL = ("Wird abgebrochen", "Cancelling")
 APPROVAL_CHOICES = ("once", "deny")     # session/always nicht: Freigaben laufen über NuOrbs eigenes Rechtemodell
 
 MAX_LOG = 4 << 20             # Protokoll je Aufgabe
@@ -280,7 +284,7 @@ def _budget_reached(task: dict, now: float | None = None) -> str | None:
 
 # ------------------------------------------------------------------ Faltung: Ereignisse → Zustand (rein, deterministisch)
 EVENT_TYPES: tuple[str, ...] = ("task.created", "transition", "command", "budget.set", "usage", "run.submitting", "run.linked",
-               "run.ended", "action.started", "action.finished", "action.unknown", "actions.acknowledged",
+               "run.ended", "cancel.requested", "action.started", "action.finished", "action.unknown", "actions.acknowledged",
                "approval.pending", "approval.settled", "output", "note", "run.cursor", "diff", "blocked")
 ROUTES = ("voice", "coding")
 EVENT_TYPES = EVENT_TYPES + ("checkpoint", "archived", "input.pending", "input.settled", "steer", "fork.from", "fork.to")
@@ -388,6 +392,11 @@ def _apply(task: dict | None, ev: dict, ts: float) -> dict:
     elif t == "run.linked":
         task["run_id"] = _text(d.get("run_id"), 200)
         _action(task, f"run:{task['attempt']}", "run_submit", "done", None)
+    elif t == "cancel.requested":
+        if not task["run_active"] or task["state"] in TERMINAL:
+            raise Corrupt("cancel.requested ohne aktiven Run")
+        task["cancel_requested"] = _text(d.get("reason") or "user", 200)
+        task["pending_approval"] = task["pending_input"] = None
     elif t == "run.ended":
         task["run_active"] = False
         task["last_run_status"] = _text(d.get("status"), 40)
@@ -834,6 +843,10 @@ class TaskStore:
             task = _apply(task, ev, ts)
         if task is None:
             raise Corrupt("nichts zu schreiben")
+        end = _cancel_end(task, events)
+        for ev in end:
+            task = _apply(task, ev, ts)
+        events = [*events, *end]
         seq, head, size = (loaded.seq, loaded.head, loaded.size) if loaded else (0, "", 0)
         rec = {"seq": seq + 1, "ts": ts, "prev": head, "task": tid, "events": events}
         line = _line_bytes(rec)
@@ -841,7 +854,7 @@ class TaskStore:
             raise LogFull("Ereignis zu groß")
         safe = all(ev["type"] != "transition" or ev["data"].get("to") in SAFE_TARGETS for ev in events) and \
             all(ev["type"] in ("transition", "command", "run.ended", "note", "action.unknown", "approval.settled",
-                               "archived", "input.settled", "command.result") for ev in events)
+                               "cancel.requested", "archived", "input.settled", "command.result") for ev in events)
         if size + len(line) + 1 > MAX_LOG or (size + len(line) + 1 > SOFT_LOG and not safe):
             raise LogFull("Ereignisprotokoll voll")
         tfd = self._task_fd(rfd, tid, create=create)
@@ -1001,6 +1014,8 @@ class TaskStore:
             if self._replay(loaded.task, key, cmd, fp):
                 return Result(copy.deepcopy(loaded.task), replayed=True)
             events = build(copy.deepcopy(loaded.task))
+            if not events and key is None:
+                return Result(copy.deepcopy(loaded.task))
             if key is not None:
                 events.append({"type": "command", "data": {"key": key, "cmd": cmd, "fp": fp, "source": self._source(),
                                                            **(extra or {})}})
@@ -1015,7 +1030,7 @@ class TaskStore:
                 else None
 
     # ---------------- öffentliche Befehle
-    def create(self, title: str, prompt: str, *, budget: dict | None = None, kind: str = "coding",
+    def create(self, title: str, prompt: str, *, budget: dict | None = None, kind: str | None = None,
                session_id: str | None = None, key: str | None = None, project: str | None = None,
                also: builtins.list[dict] | None = None, guard: Iterable[str] = ()) -> Result:
         """Aufgabe anlegen. also: weitere Ereignisse in derselben ersten Zeile (Verweis auf die Quelle). Mit eigener
@@ -1024,6 +1039,7 @@ class TaskStore:
         key = _check_key(key)
         if project is not None and (not isinstance(project, str) or not PROJECT_ID.fullmatch(project)):
             raise TaskError("ungültige Projekt-ID")
+        kind = kind or ("coding" if project is not None else "general")   # die API gibt die Art immer selbst an
         budget = normalize_budget(budget, self.default_budget)
         args = {"title": _text(title), "prompt": _text(prompt, MAX_PROMPT), "budget": budget, "kind": kind,
                 "session_id": session_id, "project": project}
@@ -1302,7 +1318,7 @@ class TaskStore:
         return {k: copy.deepcopy(t.get(k)) for k in
                 ("id", "title", "state", "reason", "created_at", "updated_at", "usage", "budget", "attempt",
                  "run_active", "project", "blocked", "run_route", "archived_at", "created_by")} | {
-            "label": LABELS_DE.get(str(t.get("state")), ""), "locked": None, "waiting": bool(t.get("pending_approval")),
+            "label": label_de(t), "cancelling": cancelling(t), "locked": None, "waiting": bool(t.get("pending_approval")),
             "archived": bool(t.get("archived")), "input": bool(t.get("pending_input")), "loop": loop_info(t),
             "forked_from": (t.get("forked_from") or {}).get("task"), "verified": verified}
 
@@ -1389,9 +1405,16 @@ class TaskStore:
         return self._run_command(tid, "pause", {"reason": reason}, key, build)
 
     def cancel(self, tid: str, reason: str = "user", *, key: str | None = None) -> Result:
+        """Abbrechen. Mit aktivem Run ist das nur die unwiderrufliche Anforderung: cancelled schreibt _cancel_end erst,
+        wenn der Run beendet ist. Noch einmal abbrechen ändert nichts."""
         def build(t):
+            if cancelling(t):
+                return []
             _ensure(t, CANCELLED)
-            return [_tr(t["state"], CANCELLED, reason)]
+            if not t["run_active"]:
+                return [_tr(t["state"], CANCELLED, reason)]
+            return [{"type": "cancel.requested", "data": {"reason": reason}},
+                    *([_tr(t["state"], PAUSED, CANCEL_REASON)] if t["state"] in ACTIVE else [])]
         return self._run_command(tid, "cancel", {"reason": reason}, key, build)
 
     def resume(self, tid: str, *, acknowledge_unknown: bool = False, key: str | None = None) -> Result:
@@ -1399,6 +1422,8 @@ class TaskStore:
         muss vorher erhöht werden, ein volles Protokoll lässt sich nicht fortsetzen."""
         def build(t):
             _ensure(t, QUEUED)
+            if cancelling(t):
+                raise InvalidTransition("Aufgabe wird abgebrochen und lässt sich nicht fortsetzen")
             if t.get("archived"):
                 raise InvalidTransition("Aufgabe ist archiviert, erst zurückholen")
             if t["reason"] == "event_log_full":
@@ -1458,6 +1483,8 @@ class TaskStore:
         def build(t):
             if t["state"] != QUEUED:
                 raise InvalidTransition(f"Start nur aus queued, Zustand ist {t['state']}")
+            if needs_coding(t) != (route == "coding"):   # T10: nie ein anderer Weg, egal wer startet
+                raise TaskError("Weg passt nicht zur Art der Aufgabe, kein Start")
             self.check_session(t)      # letzte Prüfung vor jedem Lauf, unter der Sperre
             reached = _budget_reached(t) if t["attempt"] else None
             if reached:
@@ -1695,6 +1722,28 @@ def _tr(src: str, dst: str, reason: str, error: str | None = None) -> dict:
     return {"type": "transition", "data": d}
 
 
+def cancelling(task: dict) -> bool:
+    """Abbruch verlangt, der Run ist aber noch nicht nachweislich beendet."""
+    return bool(task.get("cancel_requested")) and task["state"] not in TERMINAL
+
+
+def label_de(task: dict) -> str:
+    return CANCEL_LABEL[0] if cancelling(task) else LABELS_DE.get(str(task.get("state")), "")
+
+
+def _cancel_end(task: dict, events: list[dict]) -> list[dict]:
+    """Schluss eines verlangten Abbruchs, in derselben Protokollzeile wie das Ende des Runs (B2)."""
+    if not cancelling(task) or not any(ev["type"] == "run.ended" for ev in events):
+        return []
+    status = task["last_run_status"]
+    if status not in HERMES_TERMINAL and status != "rejected":
+        return [_tr(task["state"], FAILED, CANCEL_UNKNOWN, "Abbruch verlangt, aber das Ende des Laufs ist nicht bestätigt. "
+                    "Ob noch etwas lief oder wirkte, ist unklar.")]
+    note = [] if status != "completed" else [{"type": "note", "data": {
+        "text": "Beim Abbruch war der Lauf schon fertig. Seine Wirkung und seine Hintergrundprozesse bleiben."}}]
+    return [*note, _tr(task["state"], CANCELLED, task["cancel_requested"])]
+
+
 def _ensure(task: dict, to: str) -> None:
     if to not in STATES:
         raise InvalidTransition(f"unbekannter Zustand {to!r}")
@@ -1707,6 +1756,13 @@ def run_key(tid: str, attempt: int) -> str:
 
 
 # ------------------------------------------------------------------ Adapter zu Hermes /v1/runs
+def needs_coding(task: dict) -> bool:
+    """Darf diese Aufgabe nur über das Coding-Gateway laufen? Alles außer einer ausdrücklich allgemeinen Aufgabe ohne
+    Projekt (T10, fail closed). Bis 8134692 stand bei jeder Aufgabe „coding“, auch bei allgemeinen. Alte ohne
+    Projekt starten deshalb nicht mehr, denn ihre Art lässt sich nicht mehr feststellen."""
+    return task.get("kind") != "general" or task.get("project") is not None
+
+
 class TransportError(Exception):
     """definite=True: Hermes hat sicher abgelehnt (4xx). False: unklar, ob die Anfrage ankam (Netz, Zeitüberschreitung)."""
 
@@ -1940,34 +1996,64 @@ class HermesRunsAdapter:
             r = self._t(t).start_run(body, ikey)
         except TransportError as exc:
             if exc.definite:
-                task, _ = self.store.record(tid, [
+                return Result(self._not_started(tid, [
                     {"type": "action.finished", "data": {"id": f"run:{t['attempt']}", "tool": "run_submit",
                                                          "error": True, "preview": str(exc)}},
-                    {"type": "run.ended", "data": {"status": "rejected", "error": str(exc)}},
-                    _tr(RUNNING, FAILED, "run_rejected", str(exc))], check_budget=False)
-            else:   # unklar, ob Hermes den Run angenommen hat: nichts behaupten
-                task, _ = self.store.record(tid, [
-                    {"type": "action.unknown", "data": {"id": f"run:{t['attempt']}"}},
-                    {"type": "run.ended", "data": {"status": "unknown", "error": str(exc)}},
-                    _tr(RUNNING, INTERRUPTED, "submit_unknown", str(exc))], check_budget=False)
-            return Result(task)
+                    {"type": "run.ended", "data": {"status": "rejected", "error": str(exc)}}],
+                    _tr(RUNNING, FAILED, "run_rejected", str(exc))))
+            # unklar, ob Hermes den Run angenommen hat: nichts behaupten
+            return Result(self._not_started(tid, [
+                {"type": "action.unknown", "data": {"id": f"run:{t['attempt']}"}},
+                {"type": "run.ended", "data": {"status": "unknown", "error": str(exc)}}],
+                _tr(RUNNING, INTERRUPTED, "submit_unknown", str(exc))))
         run_id = r.get("run_id") if isinstance(r, dict) else None
         if not isinstance(run_id, str) or not run_id:
-            task, _ = self.store.record(tid, [
+            return Result(self._not_started(tid, [
                 {"type": "action.unknown", "data": {"id": f"run:{t['attempt']}"}},
-                {"type": "run.ended", "data": {"status": "unknown", "error": "Antwort ohne run_id"}},
-                _tr(RUNNING, INTERRUPTED, "submit_unknown", "Antwort ohne run_id")], check_budget=False)
-            return Result(task)
+                {"type": "run.ended", "data": {"status": "unknown", "error": "Antwort ohne run_id"}}],
+                _tr(RUNNING, INTERRUPTED, "submit_unknown", "Antwort ohne run_id")))
         task, _ = self.store.record(tid, [{"type": "run.linked", "data": {"run_id": run_id}}], check_budget=False)
+        if task["state"] not in ACTIVE:    # während der Anfrage pausiert oder abgebrochen: gleich stoppen
+            self._stop_run(task)
         return Result(task)
 
-    def _stop_run(self, task: dict) -> None:
+    def _not_started(self, tid: str, events: list[dict], tr: dict) -> dict:
+        """Ende eines Runs ohne Kennung. Wurde die Aufgabe während der Anfrage pausiert oder abgebrochen, entfällt der
+        Übergang aus running (sonst bliebe der Run für immer als aktiv stehen)."""
+        try:
+            return self.store.record(tid, [*events, tr], check_budget=False)[0]
+        except (Corrupt, InvalidTransition):
+            if self.store.get(tid)["state"] in ACTIVE:
+                raise
+            return self.store.record(tid, events, check_budget=False)[0]
+
+    def _stop_run(self, task: dict, *, note: bool = True) -> None:
         if task.get("run_active") and task.get("run_id"):
             try:
                 self._t(task).stop(task["run_id"])
             except TransportError as exc:
-                self.store.record(task["id"], [{"type": "note", "data": {"text": f"stop fehlgeschlagen: {exc}"}}],
-                                  check_budget=False)
+                if note:
+                    self.store.record(task["id"], [{"type": "note", "data": {"text": f"stop fehlgeschlagen: {exc}"}}],
+                                      check_budget=False)
+
+    def check_stopped(self, tid: str) -> dict:
+        """Der Stopp ist schon eine Weile her, der Run gilt aber noch als aktiv (Stopp gescheitert, Ereignisstrom
+        abgerissen): Hermes nach dem Stand fragen und, wenn der Run noch läuft, noch einmal stoppen. Schreibt nur das Ende
+        des Runs, damit Wiederholungen das Protokoll nicht füllen."""
+        task = self.store.get(tid)
+        if not task["run_active"] or not task.get("run_id") or task["state"] in ACTIVE:
+            return task
+        try:
+            r = self._t(task).get_run(task["run_id"])
+            status = _text(r.get("status") if isinstance(r, dict) else r, 40)
+        except TransportError as exc:
+            if exc.status != 404:
+                return task                       # nicht erreichbar: später noch einmal
+            status = "unknown"
+        if status not in HERMES_TERMINAL and not (status == "unknown" and cancelling(task)):
+            self._stop_run(task, note=False)
+            return task
+        return self.store.record(tid, _run_end(task, status), check_budget=False)[0]
 
     def pause(self, tid: str, *, key: str | None = None) -> Result:
         res = self.store.pause(tid, key=key)
@@ -2083,6 +2169,8 @@ class HermesRunsAdapter:
             else:
                 out.append({"type": "note", "data": {"text": f"{name} ohne bekannten Start: {ev.get('tool')}"}})
         elif name == "approval.request":
+            if cancelling(task):    # kam noch nach dem Abbruch: keine offene Freigabe mehr anlegen
+                return [*out, {"type": "note", "data": {"text": "Freigabe nach dem Abbruch nicht mehr angenommen"}}]
             # Werkzeug und Argumente für die Freigabekarte: Hermes nennt den Befehl; das Werkzeug ist die zuletzt
             # begonnene, noch offene Aktion (deren Vorschau sind die Argumente, von Hermes schon geschwärzt)
             last = next((task["actions"][k] for k in reversed(open_actions(task))), None)
@@ -2120,6 +2208,8 @@ class HermesRunsAdapter:
                                    ev.get("error") if target in (FAILED,) else None))
             # sonst (paused, cancelled …): Zustand bleibt, run.ended hält fest, wie Hermes den Run beendet hat
         elif name == "clarify.request":
+            if cancelling(task):
+                return [*out, {"type": "note", "data": {"text": "Rückfrage nach dem Abbruch nicht mehr angenommen"}}]
             # Rückfrage des Agenten (Hermes clarify, nur mit Session-Authority): Wartezustand mit Art „Eingabe“
             out.append({"type": "input.pending", "data": {
                 "request_id": ev.get("prompt_id") or ev.get("request_id"),
@@ -2413,7 +2503,7 @@ class HermesRunsAdapter:
         if old is None:      # zuerst, die Meldungen darunter verrieten sonst fremde Aufgaben
             with self.store._mutex() as rfd:
                 self.store._guard_sessions(rfd, [src["session_id"]], me)
-        if src["state"] in ACTIVE:
+        if src["state"] in ACTIVE or cancelling(src):
             raise InvalidTransition("Abzweigen erst, wenn die Aufgabe nicht läuft (pausieren oder warten)")
         if old is None and self.store.session_busy(tid):   # Hermes beendete deren Sitzung mit
             raise InvalidTransition("in dieser Sitzung ist noch eine andere Aufgabe offen")
@@ -2488,15 +2578,17 @@ class HermesRunsAdapter:
         bleibt interrupted, bis der Mensch entscheidet."""
         task = self.store.get(tid)
         if not task.get("run_id"):
-            return task
+            if not cancelling(task):
+                return task
+            # Absturz zwischen Absenden und Antwort, dann abgebrochen: Ob Hermes den Run annahm, weiß niemand
+            return self.store.record(tid, _run_end(task, "unknown"), check_budget=False)[0]
         evs: list[dict] = []
         try:
             r = self._t(task).get_run(task["run_id"])
             status = _text(r.get("status") if isinstance(r, dict) else r, 40)
             evs.append({"type": "note", "data": {"text": f"Hermes meldet für {task['run_id']}: {status}"}})
             if task["run_active"] and status in HERMES_TERMINAL:
-                evs += [{"type": "action.unknown", "data": {"id": a}} for a in open_actions(task)]
-                evs.append({"type": "run.ended", "data": {"status": status}})
+                evs += _run_end(task, status)
             elif task["run_active"] and task["state"] not in ACTIVE:
                 self._stop_run(task)   # verwaister Run (Aufgabe unterbrochen/pausiert): anhalten, nicht weiterlaufen lassen
         except TransportError as exc:
@@ -2506,6 +2598,12 @@ class HermesRunsAdapter:
 
 
 HERMES_TERMINAL = frozenset({"completed", "failed", "cancelled", "interrupted"})
+
+
+def _run_end(task: dict, status: str) -> list[dict]:
+    """Ende eines Runs ohne Ereignisstrom: offene Aktionen sind unbekannt."""
+    return [*({"type": "action.unknown", "data": {"id": a}} for a in open_actions(task)),
+            {"type": "run.ended", "data": {"status": status}}]
 
 
 def _int0(v: Any) -> int:

@@ -12,7 +12,8 @@ Proxmox-VM/LXC oder deinem PC. Dein Smartphone (NuOrb-App) oder jeder Browser im
 | Weg | Für wen | Wie |
 |---|---|---|
 | **Installationsskript** (Docker) | die meisten: jeder Linux-Rechner, Heimserver, VM oder PC, amd64 oder arm64 | ein Befehl, siehe unten |
-| **Docker Compose** (von Hand) | wer seine Container selbst mit Compose verwaltet | `compose.yaml` + `.env`, siehe Abschnitt 6 |
+| **Aus dem Quellcode bauen** (Docker) | wer selbst bauen oder eine Entwicklungsversion testen will | `install.sh --build`, siehe Abschnitt 6 |
+| **Docker Compose** (von Hand, ohne Coding) | wer seine Container selbst mit Compose verwaltet | `compose.yaml` + `.env`, siehe Abschnitt 6 |
 | **Proxmox-LXC** | Nutzer von Proxmox VE (amd64), die NuOrb als eigenen Container mit `vzdump`-Sicherung wollen | ein Befehl in der Host-Shell oder ein fertiges Template: **[docs/proxmox.de.md](docs/proxmox.de.md)** |
 
 ### Proxmox-LXC
@@ -37,6 +38,7 @@ bis 5 dieser Anleitung gelten auch für das LXC.
 | Software | Docker mit Compose v2 (fehlt es, nennt das Installationsskript den passenden Befehl) |
 | Internet | einmalig für das Image (~1,2 GB) und die Sprachmodelle (~530 MB) |
 | Gehirn | ein [Ollama](https://ollama.com)-Server oder ein OpenAI-kompatibler Server (llama.cpp, vLLM, LM Studio) **oder** ein [Anthropic-API-Schlüssel](https://console.anthropic.com) (Claude), oder beides |
+| Coding (optional) | zusätzlich Docker Engine **28 oder neuer** mit Seccomp, etwa 1 GB Platte und bis zu 2 GB RAM |
 | Netz | Smartphone und Server im selben Heimnetz oder per VPN verbunden (WireGuard, Tailscale) |
 
 Docker in einem eigenen Proxmox-LXC: vorher Nesting und keyctl einschalten. Auf dem Proxmox-Host: `pct set <ID> -features nesting=1,keyctl=1`.
@@ -65,7 +67,46 @@ Optionen: `--dir ORDNER` (Standard `~/nuorb`), `--ports 8443,8444`, `--lang de|e
 `--ollama http://192.168.1.50:11434|none`, `--yes` (keine Fragen; führt nie sudo aus), `--no-firewall`, `--uninstall`.
 Beispiel: `curl -fsSL …/install.sh | bash -s -- --lang de --ports 9443,9444`.
 
-Derselbe Befehl noch einmal **aktualisiert oder repariert** die Installation. Einstellungen und Daten bleiben.
+Ab v0.7.8 außerdem: `--coding` / `--no-coding` (siehe unten), `--registry ghcr|dockerhub` (woher die Images kommen).
+
+Derselbe Befehl noch einmal **aktualisiert oder repariert** die Installation. Einstellungen und Daten bleiben, auch
+Coding und die gewählte Quelle der Images. Der Installer meldet „bereit“ erst, wenn NuOrb gesund bleibt und nicht neu
+startet. Sonst nennt er den Grund.
+
+### Images von Docker Hub
+
+```bash
+curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/install.sh | bash -s -- --lang de --registry dockerhub
+```
+
+NuOrb besteht aus bis zu drei Images. Sie haben immer **dieselbe Version** und werden zusammen installiert. Der Installer
+prüft die Herkunft jedes Images und legt seinen Digest in der `.env` fest.
+
+| Image (GitHub `ghcr.io/anarki-lnx/…`, Docker Hub `anarkilnx/…`) | Wofür | Stand |
+|---|---|---|
+| `nuorb` | immer | veröffentlicht |
+| `nuorb-sandbox`, `nuorb-egress` | nur mit `--coding` | **noch nicht veröffentlicht**, erst ab v0.7.8 |
+
+Solange v0.7.8 nicht erschienen ist, gibt es `--coding` und `--registry` nur mit `install.sh` aus dem Quellcode, Coding nur
+mit `--build` (Abschnitt 6). Testversionen heißen `X.Y.Z-dev.N` und bekommen nie das Tag `latest`. Auch davon ist **noch
+keine veröffentlicht**.
+
+### Coding (optional)
+
+Coding lässt NuOrb in einem Projekt Dateien ändern und Befehle ausführen. Das geht **nur** in einer abgeschotteten Sandbox:
+eigener Container ohne root und ohne Linux-Fähigkeiten, kein Weg ins Heimnetz, nach außen nur über einen Proxy mit fester
+Liste (Vorgabe: Python-Pakete).
+
+- **Einschalten:** `--coding`, auch später bei einer vorhandenen Installation. **Abschalten:** `--no-coding`, die Daten bleiben.
+  Ohne eine der beiden Optionen ändert ein Update nichts daran.
+- **Sicherheit:** Ist Docker älter als 28 oder läuft es ohne Seccomp, bricht der Installer ab, bevor er etwas ändert. Nach
+  dem Start prüft er die Abschottung. Stimmt etwas nicht, stoppt er die Sandbox, und **Coding bleibt aus**. Aufgaben
+  weichen nie auf einen anderen Weg aus.
+- **Vor der ersten Aufgabe in der Verwaltung:** unter *KI-Zugänge* die Adresse des Modells bestätigen, unter *Einstellungen*
+  das Coding-Modell wählen und unter *Projekte* ein Sandbox-Projekt anlegen. Ein Cloud-Modell wird nie von selbst benutzt.
+- **Architektur:** Coding ist bisher **nur auf amd64** installiert und geprüft. Für arm64 ist nur der Image-Build vorbereitet.
+- **Erlaubte Ziele:** `sandbox/egress/allowlist.txt`. Eine geänderte Liste bleibt bei Updates, die neue Vorgabe liegt dann
+  als `allowlist.txt.new` daneben.
 
 ## 3. Erste Schritte
 
@@ -185,7 +226,30 @@ sudo firewall-cmd --reload
 ```
 `192.168.1.0/24` durch dein Heimnetz ersetzen.
 
-## 6. Manuelle Installation (Alternative)
+## 6. Aus dem Quellcode bauen, oder von Hand installieren
+
+### Aus dem Quellcode bauen
+
+```bash
+git clone https://github.com/Anarki-LNX/nuorb && cd nuorb
+./install.sh --build --coding --lang de      # ohne Coding: --coding weglassen
+```
+
+Das baut alle nötigen Images und installiert sie wie oben. `--coding` geht mit dem Quellcode ab v0.7.8.
+
+- Die Version `dev-…` ergibt sich aus dem Inhalt des Quellcodes: gleicher Inhalt, gleiche Version. Die Images heißen
+  `localhost/nuorb…`, so wird nie ein fremdes Image mit diesem Namen geladen.
+- Die Dateirechte im Image legt der Build selbst fest und prüft sie. Ein entpacktes GitHub-Archiv oder eine andere
+  `umask` braucht keine Nacharbeit. Scheitert der Build, bleibt die vorhandene Installation unverändert.
+- **Aktualisieren:** Quellcode aktualisieren und denselben Befehl noch einmal ausführen. Ein Release ersetzt den eigenen
+  Build nur mit `--switch-to-release`.
+- Der Build braucht Internet, etwa 10 Minuten und zusätzlich etwa 10 GB freie Platte. Alte `localhost/nuorb…`-Images löschst du
+  bei Bedarf selbst. Für eine Rückkehr wird das Image der vorigen Version gebraucht.
+- Veröffentlichte Testimages mit den Dateien aus diesem Quellcode installierst du so (**noch keine veröffentlicht**). Der Quellcode
+  muss zur Version passen:
+  `./install.sh --source docker --image-version 0.7.8-dev.1 --registry dockerhub --coding`
+
+### Von Hand (ohne Coding)
 
 ```bash
 mkdir -p ~/nuorb && cd ~/nuorb
@@ -199,8 +263,8 @@ docker compose logs -f nuorb    # auf „setup code“ warten, Strg+C
 Die Einstellungen heißen aus historischen Gründen `NUORB_…`; sie sind in der `.env` erklärt.
 
 Das Image liegt auf GitHub (`ghcr.io/anarki-lnx/nuorb`) und mit gleichem Inhalt auf
-[Docker Hub](https://hub.docker.com/r/anarkilnx/nuorb) (`anarkilnx/nuorb`, ab Version 0.6.6). Für Docker Hub änderst du in
-der `compose.yaml` die Zeile `image:` auf `anarkilnx/nuorb:${NUORB_VERSION:-latest}`.
+[Docker Hub](https://hub.docker.com/r/anarkilnx/nuorb) (`anarkilnx/nuorb`, ab Version 0.6.6). Für Docker Hub trägst
+du ab v0.7.8 in der `.env` `NUORB_REGISTRY=docker.io/anarkilnx` ein. Von Hand wird die Herkunft der Images nicht geprüft.
 
 ## 7. Update, Sicherung, Deinstallation
 
@@ -209,7 +273,11 @@ der `compose.yaml` die Zeile `image:` auf `anarkilnx/nuorb:${NUORB_VERSION:-late
   `~/nuorb/backups/` (die letzten fünf bleiben) und schreibt jeden Schritt nach `~/nuorb/update.log`.
 - **Zurück zur vorigen Version:** `curl -fsSL …/install.sh | bash -s -- --rollback` stellt die Sicherung vor dem
   letzten Update wieder her, samt Daten.
-- **Sicherung von Hand:** `docker run --rm -v nuorb_data:/d -v "$PWD":/b debian tar czf /b/nuorb-data.tgz -C /d .`
+  Mit Coding gehören auch die Coding-Daten dazu, **nicht aber die Projekte** (`nuorb_sandbox_work`): Eine Rückkehr macht
+  deine Arbeit daran nicht rückgängig. Die Images der alten Version müssen noch da oder ladbar sein.
+- **Sicherung von Hand:** Container vorher stoppen. `nuorb_data`, `nuorb_state` (ab v0.7.8) und mit Coding `nuorb_coding` und
+  `nuorb_sandbox_work` gehören zusammen, z. B.
+  `docker run --rm -v nuorb_data:/d -v "$PWD":/b debian tar czf /b/nuorb-data.tgz --numeric-owner -C /d .`
 - **Release selbst prüfen:** Ab v0.7.2 ist jedes Release von GitHub attestiert. Mit der GitHub-CLI:
   `gh attestation verify SHA256SUMS --repo Anarki-LNX/nuorb` (das macht der Installer von selbst, wenn `gh` angemeldet ist)
   und `gh attestation verify oci://ghcr.io/anarki-lnx/nuorb:<version> --repo Anarki-LNX/nuorb` für das Image.
@@ -225,7 +293,9 @@ der `compose.yaml` die Zeile `image:` auf `anarkilnx/nuorb:${NUORB_VERSION:-late
 |---|---|
 | `curl … \| bash` in fish zeigt einen Fehler | Genau den Befehl oben nehmen; fish gibt das Skript an bash weiter. Andere Befehle aus dieser Anleitung: vorher `bash` starten. |
 | `permission denied … docker.sock` | `sudo usermod -aG docker $USER`, ab- und wieder anmelden (oder mit sudo). |
-| Einrichtungscode noch nicht im Log | NuOrb startet noch (erster Start ~1-2 min). Warten, oder: `docker compose exec nuorb cat /opt/data/nuorb/admin/setup-code.txt`. |
+| Einrichtungscode noch nicht im Log | NuOrb startet noch (erster Start ~1-2 min). Warten, oder: `docker compose exec nuorb cat /opt/nuorb-state/nuorb/admin/setup-code.txt` (vor v0.7.8: `/opt/data/…`). |
+| *NuOrb ist NICHT bereit* | Der Installer nennt den Grund. Mehr zeigt `cd ~/nuorb && docker compose logs --tail 80 nuorb`. |
+| *Coding bleibt AUS* oder *Coding-Gateway ist nicht bereit* | Der Grund steht dabei. Meist: Docker aktualisieren (mindestens 28) und den Installer noch einmal starten. Schutzregeln nicht lockern. |
 | Einrichtung: *„Der Container hat keine Internetverbindung“*, Sprachmodelle laden nicht | Die Firewall verwirft Container-Verkehr: ufw `sudo ufw default allow routed && sudo ufw reload`; firewalld `sudo firewall-cmd --permanent --zone=trusted --add-interface=docker0 && sudo firewall-cmd --reload`. |
 | Container haben gar kein Netz | `/etc/docker/daemon.json` enthält `"iptables": false` oder `"bridge": "none"`. Beides entfernen, `sudo systemctl restart docker`. |
 | `unable to derive the IP value for host-gateway` | Dein Docker hat keine Standard-Bridge; nicht `host.docker.internal` nutzen, sondern die IP des Rechners. |

@@ -61,7 +61,7 @@ DEV = lambda d: {"x-nuorb-device": d}  # noqa: E731
 class Steer(unittest.TestCase):
     def test_zusatzanweisung(self):
         store, fake, r, svc, c, _ = neu([[{"event": "tool.started", "tool": "terminal", "tool_call_id": "c1"}]])
-        tid = c.post("/api/tasks", json={"title": "t", "prompt": "p"}).json()["task"]["id"]
+        tid = c.post("/api/tasks", json={"title": "t", "prompt": "p", "kind": "general"}).json()["task"]["id"]
         r1 = c.post(f"/api/tasks/{tid}/steer", json={"text": "bitte auch Tests"})
         self.assertEqual((r1.status_code, r1.json()["code"]), (409, "invalid_transition"), "noch nicht gestartet")
         lauf(r, 1)
@@ -91,7 +91,7 @@ class Rueckfrage(unittest.TestCase):
 
     def test_frage_antwort_und_weiter(self):
         store, fake, r, svc, c, _ = neu([[self.Q]])
-        tid = c.post("/api/tasks", json={"title": "t", "prompt": "p"}).json()["task"]["id"]
+        tid = c.post("/api/tasks", json={"title": "t", "prompt": "p", "kind": "general"}).json()["task"]["id"]
         lauf(r, 1)
         t = store.get(tid)
         self.assertEqual((t["state"], t["reason"]), ("waiting_for_approval", "clarify_request"))
@@ -131,7 +131,7 @@ class Rueckfrage(unittest.TestCase):
 class Abzweigen(unittest.TestCase):
     def test_fork_neue_sitzung_und_verweise(self):
         store, fake, r, svc, c, _ = neu([[{"event": "run.completed"}], [{"event": "run.completed"}]])
-        src = c.post("/api/tasks", json={"title": "Quelle", "prompt": "p"}).json()["task"]["id"]
+        src = c.post("/api/tasks", json={"title": "Quelle", "prompt": "p", "kind": "general"}).json()["task"]["id"]
         lauf(r)
         old_sid = store.get(src)["session_id"]
         body = {"title": "Zweig", "prompt": "Mach es anders", "from_seq": 3, "idempotency_key": "f-1"}
@@ -156,7 +156,7 @@ class Abzweigen(unittest.TestCase):
 
     def test_fork_nur_wenn_nicht_aktiv_und_ohne_lauf_ohne_hermes(self):
         store, fake, r, svc, c, _ = neu([[{"event": "tool.started", "tool": "x", "tool_call_id": "c"}]])
-        tid = c.post("/api/tasks", json={"title": "t", "prompt": "p"}).json()["task"]["id"]
+        tid = c.post("/api/tasks", json={"title": "t", "prompt": "p", "kind": "general"}).json()["task"]["id"]
         frisch = c.post(f"/api/tasks/{tid}/fork", json={"title": "z", "prompt": "p"})   # noch nie gelaufen
         self.assertEqual(frisch.status_code, 200)
         self.assertEqual([x for x in fake.calls if x[0] == "fork"], [], "ohne Sitzung kein Hermes-Fork")
@@ -178,7 +178,7 @@ class Abzweigen(unittest.TestCase):
 class Rechte(unittest.TestCase):
     def test_geraete_nur_eigene_und_coding_bei_projekten(self):
         store, fake, r, svc, c, _ = neu([[{"event": "tool.started", "tool": "x", "tool_call_id": "c"}]] * 3)
-        fremd = c.post("/api/tasks", json={"title": "Admin", "prompt": "p"}).json()["task"]["id"]
+        fremd = c.post("/api/tasks", json={"title": "Admin", "prompt": "p", "kind": "general"}).json()["task"]["id"]
         for action, body in (("steer", {"text": "x"}), ("answer", {"answer": "x"}), ("fork", {"title": "x", "prompt": "p"}),
                              ("archive", {}), ("unarchive", {})):
             self.assertEqual(c.post(f"/internal/tasks/{fremd}/{action}", json=body, headers=DEV(A)).status_code, 404)
@@ -210,8 +210,8 @@ class Rechte(unittest.TestCase):
 class Archiv(unittest.TestCase):
     def test_archivieren_filter_und_frist(self):
         store, fake, r, svc, c, uhr = neu()
-        a = c.post("/api/tasks", json={"title": "a", "prompt": "p"}).json()["task"]["id"]
-        b = c.post("/api/tasks", json={"title": "b", "prompt": "p"}).json()["task"]["id"]
+        a = c.post("/api/tasks", json={"title": "a", "prompt": "p", "kind": "general"}).json()["task"]["id"]
+        b = c.post("/api/tasks", json={"title": "b", "prompt": "p", "kind": "general"}).json()["task"]["id"]
         self.assertEqual(c.post(f"/api/tasks/{a}/archive", json={}).status_code, 409, "wartende nicht archivieren")
         c.post(f"/api/tasks/{a}/cancel", json={})
         self.assertTrue(c.post(f"/api/tasks/{a}/archive", json={}).json()["task"]["archived"])

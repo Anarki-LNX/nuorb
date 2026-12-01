@@ -67,7 +67,7 @@ def codes(rep):
 class Bericht(unittest.TestCase):
     def machen(self, ereignisse, **kw):
         store, fake, r, svc, c = neu([ereignisse], **kw)
-        tid = svc.create("admin", {"title": "Titel", "prompt": "P"})["task"]["id"]
+        tid = svc.create("admin", {"title": "Titel", "prompt": "P", "kind": "general"})["task"]["id"]
         lauf(r)
         rep = c.get(f"/api/tasks/{tid}/report").json()["report"]
         self.assertEqual(rep, svc.report(tid)["report"], "gleiche Aufgabe, gleicher Bericht")
@@ -116,8 +116,12 @@ class Bericht(unittest.TestCase):
         self.assertIn("not_finished", codes(rep))
         svc.command("admin", tid, "cancel", {})
         rep = svc.report(tid)["report"]
+        self.assertEqual((rep["next"]["how"], rep["final"], rep["label"]), ("cancelling", False, "Wird abgebrochen"))
+        self.assertIn("not_finished", codes(rep))
+        svc.runner.adapter.handle_event(tid, {"event": "run.cancelled"})
+        rep = svc.report(tid)["report"]
         self.assertEqual((rep["next"]["how"], rep["next"]["needs_acknowledge"]), ("continue", True))
-        self.assertEqual(codes(rep), ["run_active", "unknown_actions", "diff_incomplete", "usage_incomplete",
+        self.assertEqual(codes(rep), ["unknown_actions", "diff_incomplete", "usage_incomplete",
                                       "not_verified"])
         self.assertEqual((rep["usage"]["tokens_in"]["source"], rep["usage"]["tokens_complete"]), ("not_reported", False))
 
@@ -175,7 +179,7 @@ class Schrittbudget(unittest.TestCase):
 
     def test_kleinere_werte_abgelehnt(self):
         store, fake, r, svc, c = neu()
-        body = {"title": "t", "prompt": "p", "budget": {"max_steps": 199}, "idempotency_key": "k"}
+        body = {"title": "t", "prompt": "p", "kind": "general", "budget": {"max_steps": 199}, "idempotency_key": "k"}
         a = c.post("/api/tasks", json=body)
         self.assertEqual((a.status_code, "je Lauf" in a.text, store.list(), store.key_known("k")), (400, True, [], False))
         for wert in (200, 5000, None):
@@ -199,11 +203,11 @@ class Schrittbudget(unittest.TestCase):
     def test_vorgabe_des_betreibers_bleibt_nutzbar(self):
         store, fake, r, svc, c = neu()
         store.default_budget["max_steps"] = 50      # tasks.json eines Betreibers
-        self.assertEqual(c.post("/api/tasks", json={"title": "t", "prompt": "p"}).status_code, 200)
+        self.assertEqual(c.post("/api/tasks", json={"title": "t", "prompt": "p", "kind": "general"}).status_code, 200)
 
     def test_nirgends_als_wirksam(self):
         store, fake, r, svc, c = neu()
-        tid = c.post("/api/tasks", json={"title": "t", "prompt": "p"}).json()["task"]["id"]
+        tid = c.post("/api/tasks", json={"title": "t", "prompt": "p", "kind": "general"}).json()["task"]["id"]
         for antwort in (c.get("/api/tasks").json(), c.get(f"/api/tasks/{tid}").json()["task"],
                         c.get(f"/api/tasks/{tid}/report").json()["report"]):
             self.assertEqual(antwort.get("budget_not_enforced"), ["max_steps"])
@@ -219,7 +223,7 @@ class Schrittbudget(unittest.TestCase):
 class Weiterfuehren(unittest.TestCase):
     def fertig(self, quelle="admin", ereignisse=None, **kw):
         store, fake, r, svc, c = neu([ereignisse or [{"event": "run.completed"}]], **kw)
-        tid = svc.create(quelle, {"title": "Titel", "prompt": "Erster"})["task"]["id"]
+        tid = svc.create(quelle, {"title": "Titel", "prompt": "Erster", "kind": "general"})["task"]["id"]
         lauf(r)
         return store, fake, r, svc, c, tid
 
@@ -261,7 +265,7 @@ class Weiterfuehren(unittest.TestCase):
         store, fake, r, svc, c = neu()
         with store.acting_as(f"device:{A}"):
             tid = store.create("t", "p", project=PID).task["id"]
-        store.begin_run(tid)
+        store.begin_run(tid, route="coding")
         store.record(tid, [{"type": "run.ended", "data": {"status": "failed"}}, nt._tr("running", "failed", "x")])
         store.record(tid, [{"type": "action.finished", "data": {"id": "run:1"}}])
         with self.assertRaises(PermissionError):
@@ -284,7 +288,7 @@ class Weiterfuehren(unittest.TestCase):
         for b in ({"prompt": ""}, {"prompt": 1}, {"title": ""}, {"budget": []}, {"budget": {"x": 1}},
                   {"acknowledge_unknown": 1}):
             self.assertEqual(post(tid, **b).status_code, 400, b)
-        offen = svc.create("admin", {"title": "o", "prompt": "p"})["task"]["id"]
+        offen = svc.create("admin", {"title": "o", "prompt": "p", "kind": "general"})["task"]["id"]
         self.assertEqual(post(offen).status_code, 409, "nicht beendet")
         svc.command("admin", offen, "cancel", {})
         self.assertEqual(post(offen).status_code, 409, "lief nie")
@@ -309,6 +313,9 @@ class Weiterfuehren(unittest.TestCase):
         store, fake, r, svc, c, tid = self.fertig(
             ereignisse=[{"event": "tool.started", "tool": "terminal", "tool_call_id": "c", "preview": "rm x"}])
         svc.command("admin", tid, "cancel", {})
+        ant = c.post(f"/api/tasks/{tid}/continue", json={"prompt": "x", "acknowledge_unknown": True})
+        self.assertEqual((ant.status_code, ant.json()["code"]), (409, "invalid_transition"), "der Run läuft noch")
+        r.adapter.handle_event(tid, {"event": "run.cancelled"})
         ant = c.post(f"/api/tasks/{tid}/continue", json={"prompt": "x"})
         self.assertEqual((ant.status_code, ant.json()["code"]), (409, "needs_decision"))
         ant = c.post(f"/api/tasks/{tid}/continue", json={"prompt": "x", "acknowledge_unknown": True})

@@ -177,7 +177,8 @@ chmod 0755 /usr/local/bin/update
 cat > /usr/local/bin/nuorb-setup-code <<'EOF'
 #!/usr/bin/env bash
 # Prints the NuOrb setup code (exists only while no admin password is set).
-code=$(docker exec nuorb cat /opt/data/nuorb/admin/setup-code.txt 2>/dev/null | tr -d '[:space:]')
+# since v0.7.8 the state is in its own volume (/opt/nuorb-state), before that in /opt/data
+code=$(docker exec nuorb sh -c 'if [ -d /opt/nuorb-state/nuorb/admin ]; then cat /opt/nuorb-state/nuorb/admin/setup-code.txt; else cat /opt/data/nuorb/admin/setup-code.txt; fi' 2>/dev/null | tr -d '[:space:]')
 if [ -n "$code" ]; then echo "$code"; exit 0; fi
 if ! docker inspect nuorb >/dev/null 2>&1; then echo "NuOrb is not installed or not running (docker ps)." >&2; exit 1; fi
 echo "No setup code: the admin password is already set. Forgot it? Run: nuorb-reset-password" >&2
@@ -193,10 +194,10 @@ if [ "${1:-}" != --yes ]; then
   read -r -p "Remove the NuOrb admin password and create a new setup code? [y/N] " a
   case "$a" in y|Y|yes|j|J|ja) ;; *) echo "Nothing changed."; exit 0 ;; esac
 fi
-docker exec -u 0 nuorb sh -c 'cd /opt/data/nuorb/admin && if [ -f auth.json ]; then mv auth.json "auth.json.bak-$(date +%Y%m%d%H%M%S)"; fi; rm -f sessions.json'
+docker exec -u 0 nuorb sh -c 'd=/opt/nuorb-state/nuorb/admin; [ -d "$d" ] || d=/opt/data/nuorb/admin; cd "$d" && if [ -f auth.json ]; then mv auth.json "auth.json.bak-$(date +%Y%m%d%H%M%S)"; fi; rm -f sessions.json'
 docker restart nuorb >/dev/null
 for _ in $(seq 1 60); do
-  code=$(docker exec nuorb cat /opt/data/nuorb/admin/setup-code.txt 2>/dev/null | tr -d '[:space:]' || true)
+  code=$(nuorb-setup-code 2>/dev/null || true)
   [ -n "$code" ] && break
   sleep 2
 done
@@ -228,9 +229,9 @@ nuorb_notice() {
   fi
   echo "  NuOrb admin panel  https://${ip:-<IP>}:${admin}"
   echo "  NuOrb app          https://${ip:-<IP>}:${ui}"
-  code=$(docker exec nuorb cat /opt/data/nuorb/admin/setup-code.txt 2>/dev/null || true)
+  code=$(nuorb-setup-code 2>/dev/null || true)
   [ -n "$code" ] && echo "  Setup code         ${code}"
-  echo "  Commands           update · nuorb-setup-code · nuorb-reset-password"
+  echo "  Commands           update · update --coding (adds coding) · nuorb-setup-code · nuorb-reset-password"
   echo
 }
 [ "$(id -u)" -eq 0 ] && case "$-" in *i*) nuorb_notice ;; esac

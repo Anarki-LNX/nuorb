@@ -510,7 +510,7 @@ class N1_Proxmox(unittest.TestCase):
 class A5_Image(unittest.TestCase):
     def test_image_per_digest_oder_attestierung(self):
         compose = (DOCKER / "compose.yaml").read_text()
-        zeile = next(l for l in compose.splitlines() if "image:" in l and "anarki-lnx/nuorb" in l)
+        zeile = next(l for l in compose.splitlines() if "image:" in l and "/nuorb:" in l)
         installer = INSTALL.read_text()
         geprueft = "@sha256:" in zeile or "${NUORB_IMAGE_DIGEST" in zeile or re.search(
             r"attestation verify[^\n]*oci://", installer) is not None

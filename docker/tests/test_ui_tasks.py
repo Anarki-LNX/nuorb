@@ -85,7 +85,7 @@ class Weiterleitung(unittest.TestCase):
         fake = runner.adapter.transport
         fake.scripts.insert(0, [{"event": "approval.request", "prompt_id": "q1", "execution_generation": 2,
                                  "command": "rm -r x"}])
-        tid = self.c.post("/api/tasks", json={"title": "Freigabe", "prompt": "P"}).json()["task"]["id"]
+        tid = self.c.post("/api/tasks", json={"title": "Freigabe", "prompt": "P", "kind": "general"}).json()["task"]["id"]
         for _ in range(3):
             runner.step()
             runner.join_pumps()

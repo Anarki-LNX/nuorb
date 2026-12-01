@@ -1,8 +1,9 @@
-# NuOrb Coding-Sandbox (Entwurf v0.7.8, PoC). Overlay, NICHT Teil der normalen Installation.
-# Pfade sind relativ zum Ordner der ERSTEN Compose-Datei (docker/). Testlauf aus docker/:
-#   NUORB_SANDBOX_PREFIX=nuorb-test docker compose -p nuorb-test -f compose.yaml -f compose.test.yaml \
-#     -f sandbox/compose.sandbox.yaml --env-file .env.test up -d --build
-# Prüfen: tools/sandbox-e2e.sh   ·   Stoppen: docker compose -p nuorb-test ... down (ohne -v)
+# NuOrb Coding (optional): Coding-Gateway, abgeschottete Sandbox und Egress-Proxy. Einschalten nur ausdrücklich mit
+#   install.sh --coding      (abschalten: --no-coding, die Daten bleiben)
+# install.sh trägt diese Datei in COMPOSE_FILE in der .env ein. Damit gilt sie auch für „docker compose …“ von Hand und
+# bleibt bei Updates erhalten. Braucht Docker Engine 28 oder neuer (siehe networks). Pfade sind relativ zum Ordner der
+# ERSTEN Compose-Datei. NuOrb, Sandbox und Proxy haben immer dieselbe Version (NUORB_VERSION).
+# Testaufbau für Entwickler: sandbox/sbx.sh (compose.sbx-test.yaml, lokale Image-Namen), prüfen mit tools/sandbox-e2e.sh.
 #
 # Netzaufbau (docs/ngen/p1/coding-sandbox.md, Abschnitt 3):
 #   nuorb    ── kein gemeinsames Netz mit der Sandbox. Nur das Socket-Volume, schreibgeschützt eingehängt.
@@ -55,8 +56,8 @@ services:
   # Ohne Netz, ohne Capabilities. Die Sandbox hängt dieses Volume nie ein (sonst könnte sie dem NuOrb-Container einen
   # ProxyCommand unterschieben, also Ausführung im NuOrb-Container).
   sshconf-init:
-    image: nuorb-sandbox:${NUORB_SANDBOX_VERSION:-dev}
-    pull_policy: never
+    image: ${NUORB_REGISTRY:-ghcr.io/anarki-lnx}/nuorb-sandbox:${NUORB_VERSION:-latest}${NUORB_SANDBOX_DIGEST:-}
+    pull_policy: ${NUORB_PULL_POLICY:-missing}
     user: "0:0"
     network_mode: none
     read_only: true
@@ -80,13 +81,13 @@ services:
 
   sandbox:
     container_name: ${NUORB_SANDBOX_PREFIX:-nuorb}-sandbox
-    image: nuorb-sandbox:${NUORB_SANDBOX_VERSION:-dev}
+    image: ${NUORB_REGISTRY:-ghcr.io/anarki-lnx}/nuorb-sandbox:${NUORB_VERSION:-latest}${NUORB_SANDBOX_DIGEST:-}
     build:
       context: ./sandbox
       args:
         SANDBOX_UID: "10100"
         SANDBOX_GID: "10100"
-    pull_policy: build
+    pull_policy: ${NUORB_PULL_POLICY:-missing}
     restart: unless-stopped
     user: "10100:10100"
     group_add: ["10010"]            # Gruppe von /workspace (= nuorb im NuOrb-Container), siehe entrypoint.sh
@@ -131,10 +132,10 @@ services:
 
   egress:
     container_name: ${NUORB_SANDBOX_PREFIX:-nuorb}-egress
-    image: nuorb-egress:${NUORB_SANDBOX_VERSION:-dev}
+    image: ${NUORB_REGISTRY:-ghcr.io/anarki-lnx}/nuorb-egress:${NUORB_VERSION:-latest}${NUORB_EGRESS_DIGEST:-}
     build:
       context: ./sandbox/egress
-    pull_policy: build
+    pull_policy: ${NUORB_PULL_POLICY:-missing}
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
@@ -169,7 +170,7 @@ networks:
     driver_opts:
       # Rechner bekommt auf dieser Bridge keine IPv4-Adresse: die Sandbox erreicht damit auch keine Dienste,
       # die auf dem Docker-Rechner an 0.0.0.0 lauschen (veröffentlichte NuOrb-Ports, sshd, Proxmox im LXC).
-      # Braucht Docker Engine 28 oder neuer (ältere ignorieren die Option, dann prüft sandbox-e2e.sh das Gateway).
+      # Braucht Docker Engine 28 oder neuer: ältere ignorieren die Option still, darum bricht install.sh --coding dort ab.
       com.docker.network.bridge.inhibit_ipv4: "true"
       com.docker.network.bridge.enable_ip_masquerade: "false"
   sandbox_egress:

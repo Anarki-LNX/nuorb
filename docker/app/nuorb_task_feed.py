@@ -328,8 +328,9 @@ class TaskFeed:
         kind, st = e["kinds"][0], e["state"]
         notify, de, en = KINDS[kind]
         if kind == "state":
-            de, en = nt.LABELS_DE.get(st, "?"), LABELS_EN.get(st, "?")
-            notify = st in NOTIFY_STATES or (st == nt.PAUSED and e["reason"] != "user")
+            stopping = st == nt.PAUSED and e["reason"] == nt.CANCEL_REASON   # selbst abgebrochen, noch nicht zu Ende
+            de, en = nt.CANCEL_LABEL if stopping else (nt.LABELS_DE.get(st, "?"), LABELS_EN.get(st, "?"))
+            notify = st in NOTIFY_STATES or (st == nt.PAUSED and e["reason"] != "user" and not stopping)
         title = clean_title(task.get("title"), flt) if show and task else ""
         out = {"id": f"{e['task']}:{e['seq']}", "task": e["task"], "seq": e["seq"], "at": e["ts"], "kind": kind,
                "kinds": e["kinds"], "state": st, "label": nt.LABELS_DE.get(st, ""), "reason": e["reason"],
@@ -342,7 +343,7 @@ class TaskFeed:
 
     @staticmethod
     def _snapshot(t: dict, seq: int, show: bool, flt: rd.Filter) -> dict:
-        out = {"task": t["id"], "seq": seq, "state": t["state"], "label": nt.LABELS_DE[t["state"]],
+        out = {"task": t["id"], "seq": seq, "state": t["state"], "label": nt.label_de(t), "cancelling": nt.cancelling(t),
                "reason": t["reason"] if _REASON.fullmatch(t["reason"]) else "other", "updated_at": t["updated_at"],
                "waiting": bool(t.get("pending_approval")), "input": bool(t.get("pending_input")),
                "blocked": bool(t.get("blocked")), "loop": nt.loop_info(t), "project": t.get("project")}
