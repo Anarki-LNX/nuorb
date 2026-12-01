@@ -31,7 +31,7 @@ Praktische Prüfungen gab es bisher **nur auf amd64**, mit Docker 29 und einem l
 | **Allgemeine Aufgaben (0.7.8)** | Umgesetzt, ohne Projekt und ohne Sandbox | Auf beiden Systemen | |
 | **Projektaufgaben (Coding, 0.7.8)** | Umgesetzt. Sie brauchen ein Sandbox-Projekt, sonst werden sie abgelehnt. Coding ist optional (`--coding`) | Kleine Aufgaben auf beiden Systemen: eine Datei lesen oder schreiben | Wie zuverlässig größere Aufgaben laufen, ist nicht bekannt. **Noch gibt es keinen unterstützten Weg**, ein eigenes Projekt in die Sandbox zu kopieren oder Änderungen daraus zu übernehmen. Nach Shell-Befehlen kann die Liste der Änderungen unvollständig sein. Testergebnisse, die das Modell nennt, prüft NuOrb nicht |
 | **Coding-Sandbox und Netzkontrolle (0.7.8)** | Umgesetzt: eigener Container ohne root und ohne Linux-Fähigkeiten, kein Weg ins Heimnetz, nach außen nur über einen Proxy mit fester Liste | Auf beiden Systemen, dazu der Sicherheitslauf unten | Die Grenze ist die Sandbox, nicht der Projektordner: Aufgaben erreichen auch andere Projekte in derselben Sandbox. Braucht Docker 28 oder neuer |
-| **Aufgaben abbrechen (0.7.8)** | Umgesetzt: Auch der laufende Befehl endet | Mit `sleep 120` auf beiden Systemen, der Prozess war danach weg | Im erweiterten Werkzeugmodus können Unteragenten weiterlaufen. Startet nur das Coding-Gateway neu, kann Coding gesperrt sein, bis der ganze Container neu startet |
+| **Aufgaben abbrechen (0.7.8)** | Umgesetzt: Auch der laufende Befehl endet. Eine Aufgabe gilt erst nach einer Prüfung als abgebrochen, die neue Prozesse dieser Aufgabe ausschließen kann | Mit `sleep 120` auf beiden Systemen, der Prozess war danach weg. Das war vor der letzten Korrektur | Manche Prozesse sind nicht erkennbar (siehe [Bekannte Grenzen](#bekannte-grenzen)). Im erweiterten Werkzeugmodus können Unteragenten weiterlaufen. Startet nur das Coding-Gateway neu, kann Coding gesperrt sein, bis der ganze Container neu startet |
 | **Sprache** (Erkennen und Vorlesen, auf dem Server) | Umgesetzt, Deutsch und Englisch | 0.7.8: Auf einer neuen Installation wurde ein deutscher Satz vorgelesen und wieder erkannt | Aufnahme im Browser und Sprachoberfläche wurden mit 0.7.8 nicht erneut geprüft. **In der Verwaltung ist das Mikrofon ausgeschaltet** |
 | **Android-App** (eigenständig, ihr Quellcode ist nicht in diesem Repository) | Umgesetzt: Koppeln, Gespräche, Diktat. Eine Entwicklungsversion kann auch Aufgaben | Aufgabenfunktionen: **nein** | Noch nicht öffentlich erschienen. Die Aufgabenfunktionen haben 169 eigene automatische Tests, aber keinen Test auf einem Handy und kein unabhängiges Review. Geräte mit Coding-Recht können noch keine allgemeinen Aufgaben starten. Beim Abbrechen zeigt die App vielleicht kurz „Pausiert“ |
 
@@ -58,9 +58,12 @@ Die Tabelle zeigt verschiedene Arten von Prüfungen. **Bitte zähle die Zahlen n
 
 | Art der Prüfung | Ergebnis (lokal, amd64, 1. Dezember 2026) |
 |---|---|
-| **Automatische Tests** (Unit-Tests und Tests mit nachgebauten Diensten) | 2090 gelaufen, davon 15 übersprungen, 0 fehlgeschlagen. Die Tests des Installers sind darin enthalten |
+| **Automatische Tests** (Unit-Tests und Tests mit nachgebauten Diensten) | 2106 gelaufen, davon 15 übersprungen, 0 fehlgeschlagen (Python 3.11). Darin sind die Tests des Installers und 16 neue Tests zum Abbruch enthalten |
+| **Absichtlich eingebaute Fehler beim Abbruch** | Diese Tests fanden 23 von 23 Fehlern, die in den Code für den Abbruch eingebaut wurden. Das prüft die Tests selbst und zählt nicht als 23 weitere Produkttests |
+| **Aufgaben abbrechen** (echtes Hermes und echte Prozesse, Mock-Modell) | 72 Prüfungen im NuOrb-Container bestanden, 18 in der Sandbox und 9 in einem eigenen Lauf mit angehaltener Sandbox, 0 Fehler. Einige Prüfungen der Einrichtung kommen in beiden Sandbox-Läufen vor |
+| **Abbruch unter Last** (der Code für den Abbruch selbst in beiden Containern, je 170 Durchgänge) | Prozesse, die einen weiteren starten und dann enden, entweder einmal (85 Durchgänge) oder immer wieder (85 Durchgänge). Der alte Code meldete das Ende in 81 Durchgängen zu früh, der neue in 0. Die Testprogramme wurden nicht von einer Aufgabe gestartet |
 | **Absichtlich eingebaute Fehler** | Diese Tests fanden 36 von 36 Fehlern, die in den Installationsweg eingebaut wurden. Das prüft die Tests selbst und zählt nicht als 36 weitere Produkttests |
-| **Sicherheitslauf der Sandbox** in einem eigenen Testaufbau (Mock-Modell) | 601 Prüfungen bestanden (164 Sandbox, 206 Dateien, 231 Werkzeugregeln), 0 Fehler, 0 ausgelassen |
+| **Sicherheitslauf der Sandbox** in einem eigenen Testaufbau (Mock-Modell) | 601 Prüfungen bestanden (164 Sandbox, 206 Dateien, 231 Werkzeugregeln), 0 Fehler, 0 ausgelassen. Mit der Korrektur des Abbruchs wiederholt, mit demselben Ergebnis |
 | **Dieselben Sandbox-Prüfungen** auf einem mit `install.sh` eingerichteten System | 156 bestanden, 0 Fehler, 1 ausgelassen (im Lauf darüber enthalten). Eine Wiederholung auf einem anderen System, keine zusätzlichen Prüfungen |
 | **Neuinstallation mit echter Nutzung** (lokales Qwen-Modell) | Dieselben 14 Prüfungen auf zwei neuen Installationen (aus dem Quellcode und wie ein Release), alle bestanden |
 | **Neustart, neue Container, Updates, Rollback** | Jeweils dieselben 6 Prüfungen. Mit dem endgültigen Code alle bestanden. Neustart und neue Container wurden mit einem etwas früheren Build geprüft, vor der letzten Korrektur der Dateirechte |
@@ -73,8 +76,26 @@ diese Rechte jetzt selbst, und das wiederholte Update hat bestanden. Die Testerg
 automatischen Tests, die Linter und eine Prüfung der Python-Pakete auf bekannte Sicherheitslücken. Der Ende-zu-Ende-Test mit
 Docker und der Migrationstest laufen dabei **nicht**.
 
+Die übrigen Zeilen (Neuinstallation, Neustart, Updates, Rollback, Proxmox) stammen aus der Zeit vor der Korrektur des
+Abbruchs. Sie wurden damit nicht wiederholt.
+
+**Fehlgeschlagener CI-Lauf und Korrektur:** Im [CI-Lauf zu Commit `70ccc3b`](https://github.com/Anarki-LNX/nuorb/actions/runs/46631500453)
+ist ein Test fehlgeschlagen (2072 bestanden, 1 fehlgeschlagen, 17 übersprungen). Nach dem Abbruch einer Aufgabe lief noch einer
+ihrer Prozesse.
+
+- **Nachgewiesen:** Die alte Prüfung konnte einen Prozess übersehen. Startete ein Prozess während der Prüfung einen weiteren und
+  endete dann, konnte NuOrb das Ende zu früh melden. Das betraf den NuOrb-Container und die Coding-Sandbox. Ein neuer Test zeigt
+  das mit dem alten Code jedes Mal und besteht mit dem neuen.
+- **Wahrscheinlich, aber nicht bewiesen:** Das war auch der Grund für den Fehler in der CI. Es passt dazu, aber das CI-Log zeigt
+  den genauen Ablauf nicht.
+
 ## Bekannte Grenzen
 
+- Der Abbruch erkennt nicht jeden Prozess einer Aufgabe, zum Beispiel nicht Prozesse, die ihre Umgebungsvariablen leeren oder
+  überschreiben, vom Kernel geschützte Prozesse (etwa `ssh-agent`) und Prozesse, die das Werkzeug `execute_code` abkoppelt. Er ist
+  keine Sicherheitsgrenze gegen bösartigen Code. Kann NuOrb nicht beweisen, dass alles beendet ist, bleibt die Aufgabe bei „Wird
+  abgebrochen“. Das kann passieren, solange andere Programme im selben Container ohne Pause neue Prozesse starten oder die
+  Sandbox nicht erreichbar ist. Ein bestätigter Abbruch braucht Linux 5.1 oder neuer.
 - NuOrb ist ein junges Projekt und größtenteils mit KI geschrieben ([KI-Erklärung, englisch](AI_DECLARATION.md)). Bevor 0.7.8
   erscheint, muss der Maintainer noch die offenen Sicherheitspunkte durchgehen.
 - Im erweiterten Werkzeugmodus laufen Shell- und Dateiwerkzeuge im NuOrb-Container. Dieser Modus trennt gekoppelte Geräte nicht

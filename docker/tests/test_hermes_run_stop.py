@@ -3,11 +3,16 @@ die Quelle von Hermes v0.23.4 lokal liegt, an den echten Dateien. Das Warten auf
 Threads und einem echten Kindprozess, nur Hermes' Verwaltung ist ersetzt. Den ganzen Weg prüft tools/cancel-e2e.py."""
 from __future__ import annotations
 
+import builtins
 import contextlib
 import importlib.util
+import io
 import logging
 import os
+import secrets
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -339,6 +344,19 @@ class Entfernt:
 class Sandbox(Basis):
     """Kennung je Lauf: echte Prozesse, auch mit eigener Sitzung (setsid) und ignorierten Signalen."""
 
+    def im_prozess(self) -> None:
+        """Für fest gesteuerte Abläufe: dieselbe Suche hier statt im eigenen Prozess."""
+        p = mock.patch.object(self.m, "_own_process", self.m.sweep)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def neu(self) -> str:
+        """Zufällige Kennung. Am Ende sind alle Prozesse damit und ihre Stopp-Marke weg."""
+        kennung = secrets.token_hex(16)
+        self.addCleanup(Path(self.m.STONE + kennung).unlink, missing_ok=True)
+        self.addCleanup(self.aufraeumen, kennung)
+        return kennung
+
     def start_mit(self, kennung: str | None, befehl: str) -> subprocess.Popen:
         umgebung = {k: v for k, v in os.environ.items() if k != "NUORB_RUN"}
         if kennung:
@@ -358,7 +376,7 @@ class Sandbox(Basis):
         return n
 
     def test_nur_prozesse_mit_dieser_kennung(self):
-        mein, anderer = "a" * 32, "b" * 32
+        mein, anderer = self.neu(), self.neu()
         env = Entfernt()
         self.m._remotes[mein] = [env]
         self.start_mit(mein, "trap '' TERM HUP; setsid -f sleep 61; sleep 62; sleep 63")
@@ -374,7 +392,7 @@ class Sandbox(Basis):
         self.assertGreaterEqual(env.aufrufe, 2, "erst nach zwei Prüfungen ohne Fund")
 
     def test_abgekoppelter_prozess_im_container(self):
-        mein, anderer = "d" * 32, "e" * 32
+        mein, anderer = self.neu(), self.neu()
         self.start_mit(mein, "setsid -f sleep 66")
         fremd = self.start_mit(anderer, "sleep 67; true")
         ende = time.monotonic() + 10
@@ -384,13 +402,370 @@ class Sandbox(Basis):
         self.settle(token=mein)
         self.assertEqual((self.traeger(mein), fremd.poll()), (0, None))
 
+    # ---- Auftrag 007A.1: Eine leere Prozessabfrage allein ist kein Beweis
+    def uebergabe(self, kennung: str) -> subprocess.Popen:
+        """Wartet auf eine Zeile, spaltet dann ein Kind mit eigener Sitzung ab und endet selbst."""
+        p = subprocess.Popen(["sh", "-c", "read x; setsid -f sleep 68"], env={**os.environ, "NUORB_RUN": kennung},
+                             stdin=subprocess.PIPE, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        ende = time.monotonic() + 10
+        while self.traeger(kennung) < 1 and time.monotonic() < ende:
+            time.sleep(0.01)
+        self.assertEqual(self.traeger(kennung), 1)
+        return p
+
+    def aufraeumen(self, kennung: str) -> None:
+        for d in Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError):
+                if f"NUORB_RUN={kennung}".encode() in (d / "environ").read_bytes().split(b"\0"):
+                    os.kill(int(d.name), 9)
+
+    def ausloesen(self, p: subprocess.Popen, kennung: str) -> None:
+        assert p.stdin
+        p.stdin.write(b"los\n")
+        p.stdin.close()
+        p.wait(10)
+        ende = time.monotonic() + 10
+        while self.traeger(kennung) < 1 and time.monotonic() < ende:     # das Kind lebt, der Elternprozess ist weg
+            time.sleep(0.01)
+        self.assertGreaterEqual(self.traeger(kennung), 1)
+
+    def test_kind_entsteht_zwischen_prozessliste_und_pruefung(self):
+        """Der nachgewiesene Ablauf, fest gesteuert: Die Liste kennt nur den Elternprozess. Vor der Prüfung spaltet er
+        ein Kind ab und endet. settle darf erst zurückkehren, wenn auch das Kind weg ist."""
+        self.im_prozess()
+        kennung, echt, einmal = self.neu(), os.listdir, []
+        p = self.uebergabe(kennung)
+
+        def liste(pfad="."):
+            namen = echt(pfad)
+            if pfad == "/proc" and not einmal:
+                einmal.append(1)
+                self.ausloesen(p, kennung)
+            return namen
+        with mock.patch.object(os, "listdir", liste):
+            self.settle(token=kennung)
+        self.assertEqual((einmal, self.traeger(kennung)), ([1], 0))
+
+    def test_kind_entsteht_waehrend_der_suche_in_der_sandbox(self):
+        """Derselbe Ablauf im Quelltext, der in der Sandbox läuft. Schon der eine Aufruf darf nicht 0 melden."""
+        kennung = self.neu()
+        p = self.uebergabe(kennung)
+        weg, test = T / "ausgeloest", self
+
+        class Gesteuert(Entfernt):
+            def _run_ssh(self, cmd, timeout):
+                argv = shlex.split(cmd)
+                stelle = argv.index("-c") + 1
+                argv[stelle] = ("import os as _o, time as _t\n_e = _o.listdir\ndef _l(p='.'):\n    n = _e(p)\n"
+                                f"    if p == '/proc' and not _o.path.exists({str(weg)!r}):\n"
+                                f"        open({str(weg)!r}, 'w').close()\n"
+                                f"        while _o.path.exists({str(weg)!r}) and not _o.path.exists({str(weg) + '.ok'!r}):\n"
+                                "            _t.sleep(0.01)\n    return n\n_o.listdir = _l\n" + argv[stelle])
+                f = threading.Thread(target=self.warten)
+                f.start()
+                try:
+                    return super()._run_ssh(shlex.join(argv), timeout)
+                finally:
+                    f.join()
+
+            def warten(self):
+                while not weg.exists():
+                    time.sleep(0.01)
+                if not Path(f"{weg}.ok").exists():
+                    test.ausloesen(p, kennung)
+                    Path(f"{weg}.ok").touch()
+        self.m._remotes[kennung] = [Gesteuert()]
+        self.assertGreaterEqual(self.m.kill_remote(kennung), 1)
+        self.assertEqual((self.m.kill_remote(kennung), self.traeger(kennung)), (0, 0))
+
+    def test_verspaeteter_befehl_startet_nach_dem_stopp_nicht(self):
+        """Ein schon abgeschickter Befehl kommt erst nach der Suche an: Die Stopp-Marke hält ihn auf, aber nur ihn."""
+        env, ziel = Entfernt(), T / "spaet"
+
+        def befehl(kennung):
+            with mock.patch.object(self.m, "_TOKEN", types.SimpleNamespace(get=lambda: kennung)):
+                vorsatz = self.m.mark(env)
+            umgebung = {k: v for k, v in os.environ.items() if k != "NUORB_RUN"}
+            text = " ".join([*vorsatz, "bash", "-c", shlex.quote(f"cat >> {ziel}; echo \"$NUORB_RUN\"; exit 7")])
+            return subprocess.run(["bash", "-c", text], input="x y", capture_output=True, text=True, timeout=20, env=umgebung)
+        mein, anderer = self.neu(), self.neu()
+        r = befehl(mein)
+        self.assertEqual((r.returncode, r.stdout.strip(), ziel.read_text()), (7, mein, "x y"), "Eingabe, Ausgabe und Ende bleiben")
+        ziel.unlink()
+        self.m._remotes[mein] = [env]
+        for _ in range(2):                # auch ein wiederholter Abbruch
+            self.assertEqual(self.m.kill_remote(mein), 0)
+            self.assertEqual((befehl(mein).returncode, ziel.exists()), (130, False))
+        self.assertEqual((befehl(anderer).returncode, ziel.exists()), (7, True))
+
+    def test_ohne_stopp_marke_kein_beweis_aber_beendet_wird(self):
+        kennung = self.neu()
+        Path(self.m.STONE + kennung).symlink_to(T / "fremdes-ziel")       # wird nie verfolgt
+        self.start_mit(kennung, "sleep 69; true")
+        self.m._remotes[kennung] = [Entfernt()]
+        self.assertGreaterEqual(self.m.kill_remote(kennung), 1)
+        with self.assertRaisesRegex(RuntimeError, "stop marker"):
+            self.m.kill_remote(kennung)
+        self.assertEqual((self.traeger(kennung), (T / "fremdes-ziel").exists()), (0, False))
+
+    def test_sandbox_nicht_erreichbar_der_container_wird_trotzdem_beendet(self):
+        """Auch bei mehreren Umgebungen kommt jede an die Reihe. Der Lauf gilt trotzdem nicht als beendet."""
+        kennung, aus, an, fertig = self.neu(), Entfernt(), Entfernt(), threading.Event()
+        aus.antwort = subprocess.CompletedProcess([], 255, "", "down")
+        self.m._remotes[kennung] = [aus, an]
+        self.start_mit(kennung, "trap '' TERM; setsid -f sleep 70; sleep 71; true")
+        f = threading.Thread(target=lambda: (self.settle(token=kennung), fertig.set()))
+        with mock.patch.object(self.m, "kill_local", wraps=self.m.kill_local) as lokal:
+            f.start()
+            ende = time.monotonic() + 20
+            while not lokal.call_count and time.monotonic() < ende:
+                time.sleep(0.02)
+            self.assertFalse(fertig.wait(0.5))
+            self.assertGreaterEqual(lokal.call_count, 1)
+            self.assertGreaterEqual(an.aufrufe, 1)
+            self.assertEqual(self.traeger(kennung), 0)
+            aus.antwort = None
+            f.join(20)
+        self.assertTrue(fertig.is_set())
+
+    def test_verschwundener_oder_gerade_beendeter_prozess_heisst_unklar(self):
+        """Beides kann eine Übergabe sein, deren Kind noch nicht in der Liste stand (fork läuft schon länger). Hier ohne
+        neue Nummer dazwischen, also unabhängig vom Nummernvergleich. Ein alter Zombie stört dagegen nicht."""
+        echt = os.listdir
+        for zombie in (False, True):
+            opfer: list[subprocess.Popen] = []
+
+            def liste(pfad=".", _opfer=opfer, _zombie=zombie):
+                namen = echt(pfad)
+                if pfad == "/proc":
+                    p = _opfer.pop()
+                    p.kill()
+                    os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)     # beendet, aber noch Zombie
+                    if not _zombie:
+                        p.wait()
+                return namen
+            opfer += [subprocess.Popen(["sleep", "79"]) for _ in range(60)]
+            alle = list(opfer)
+            try:
+                with mock.patch.object(os, "listdir", liste):
+                    self.assertEqual(self.m.sweep(f"NUORB_RUN={self.neu()}", 0.3), (0, False), zombie)
+            finally:
+                for p in alle:
+                    p.kill()
+                if zombie:
+                    self.assertEqual(self.m.kill_local(self.neu()), 0, "alte Zombies stören nicht")
+                for p in alle:
+                    p.wait()
+
+    def test_prozess_verschwindet_mitten_in_der_pruefung(self):
+        """Sein Ordner ist schon offen, dann endet er und wird abgeräumt. In jedem Durchgang trifft es genau einen."""
+        echt, liste, weg = builtins.open, os.listdir, []
+        opfer = [subprocess.Popen(["sleep", "80"]) for _ in range(60)]
+        pids = {str(p.pid): p for p in opfer}
+
+        def lesen(name, *a, opener=None, **k):
+            f = echt(name, *a, opener=opener, **k)
+            if name != "environ" or not opener:
+                return f
+            pid = os.readlink(f"/proc/self/fd/{f.fileno()}").split("/")[2]
+            if pid in pids and offen:
+                offen.clear()
+                weg.append(pid)
+                p = pids.pop(pid)
+                p.kill()
+                p.wait()
+            return f
+
+        def durchgang(pfad="."):
+            offen.append(1)
+            return liste(pfad)
+        offen: list[int] = []
+        try:
+            with mock.patch.object(builtins, "open", lesen), mock.patch.object(os, "listdir", durchgang):
+                self.assertEqual(self.m.sweep(f"NUORB_RUN={self.neu()}", 0.3), (0, False))
+            self.assertGreater(len(weg), 2)
+            self.assertTrue(pids, "sonst war der letzte Durchgang ohne Opfer")
+        finally:
+            for p in opfer:
+                p.kill()
+                p.wait()
+
+    def test_nicht_beendbarer_prozess_zaehlt_weiter(self):
+        self.im_prozess()
+        kennung = self.neu()
+        p = self.start_mit(kennung, "sleep 72; true")
+        ende = time.monotonic() + 10
+        while not self.traeger(kennung) and time.monotonic() < ende:
+            time.sleep(0.01)
+        for fehler in (PermissionError, ProcessLookupError):
+            with mock.patch.object(signal, "pidfd_send_signal", side_effect=fehler):
+                n, sicher = self.m.sweep(f"NUORB_RUN={kennung}", 0.2)
+                self.assertTrue(n and not sicher)
+        with mock.patch.object(signal, "pidfd_send_signal", side_effect=OSError(38, "nicht vorhanden")), self.assertRaises(OSError):
+            self.m.kill_local(kennung)     # zu alter Kernel: unklar, nie beendet
+        self.assertIsNone(p.poll())
+        self.settle(token=kennung)
+        self.assertEqual(self.traeger(kennung), 0)
+
+    def test_signal_geht_an_den_geprueften_prozess_nie_an_eine_nummer(self):
+        self.im_prozess()
+        kennung, andere, ziele, echt = self.neu(), self.neu(), [], signal.pidfd_send_signal
+        p = self.start_mit(kennung, "exec sleep 73")
+        fremd = self.start_mit(andere, "exec sleep 74")
+        ende = time.monotonic() + 10
+        while not (self.traeger(kennung) and self.traeger(andere)) and time.monotonic() < ende:
+            time.sleep(0.01)
+
+        def senden(fd, sig):
+            ziele.append((os.readlink(f"/proc/self/fd/{fd}"), sig))
+            echt(fd, sig)
+        with mock.patch.object(signal, "pidfd_send_signal", senden), mock.patch.object(os, "kill") as nummer:
+            self.assertEqual(self.m.kill_local(kennung), 1)
+        self.assertEqual((ziele, nummer.call_count), ([(f"/proc/{p.pid}", signal.SIGKILL)], 0))
+        fd = os.open(f"/proc/{p.pid}", os.O_RDONLY | os.O_DIRECTORY)      # Zombie: die Nummer ist noch vergeben
+        self.addCleanup(os.close, fd)
+        p.wait()
+        with self.assertRaises(ProcessLookupError):                       # danach trifft derselbe Zugriff niemanden mehr
+            echt(fd, signal.SIGKILL)
+        self.assertIsNone(fremd.poll())
+
+    def test_neue_prozesse_oder_kein_thread_heisst_unklar(self):
+        self.im_prozess()
+        kennung, echt = self.neu(), os.listdir
+
+        def unruhe(pfad="."):
+            subprocess.run(["true"], check=True)      # hat mit dem Lauf nichts zu tun
+            return echt(pfad)
+        with mock.patch.object(os, "listdir", unruhe):
+            self.assertEqual(self.m.sweep(f"NUORB_RUN={kennung}", 0.3), (0, False))
+            with self.assertRaisesRegex(RuntimeError, "keep changing"):
+                self.m.kill_local(kennung)
+        self.start_mit(kennung, "sleep 75; true")
+        ende = time.monotonic() + 10
+        while not self.traeger(kennung) and time.monotonic() < ende:
+            time.sleep(0.01)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            n, sicher = self.m.sweep(f"NUORB_RUN={kennung}", 0.3)
+        self.assertTrue(n and not sicher)
+        self.assertEqual((self.traeger(kennung), self.m.kill_local(kennung)), (0, 0))
+
+    def test_leere_oder_unvollstaendige_umgebung_heisst_unklar(self):
+        """So sieht ein Prozess aus, der gerade sein Programm wechselt (exec)."""
+        kennung, echt = self.neu(), builtins.open
+        p = self.start_mit(kennung, "exec sleep 76")
+        for rest in (b"", b"PATH=/bin\0"):
+            def lesen(name, *a, _rest=rest, opener=None, **k):
+                f = echt(name, *a, opener=opener, **k)
+                if name == "environ" and opener and os.path.samefile(f"/proc/self/fd/{f.fileno()}", f"/proc/{p.pid}/environ"):
+                    f.close()
+                    return io.BytesIO(_rest)
+                return f
+            with mock.patch.object(builtins, "open", lesen):
+                self.assertEqual(self.m.sweep(f"NUORB_RUN={kennung}", 0.3), (0, False))
+        self.assertEqual(self.m.kill_local(kennung), 1)
+
+    @unittest.skipUnless(os.uname().machine in ("x86_64", "aarch64"), "Nummer des Systemaufrufs unbekannt")
+    def test_erster_thread_beendet_die_anderen_laufen_weiter(self):
+        """Der Prozess sieht wie ein Zombie aus, läuft aber. /proc/<pid>/environ ist dann nicht lesbar."""
+        kennung, nr = self.neu(), {"x86_64": 60, "aarch64": 93}[os.uname().machine]
+        code = (f"import ctypes, threading, time; threading.Thread(target=time.sleep, args=(77,)).start(); "
+                f"ctypes.CDLL(None).syscall({nr}, 0)")
+        p = self.start_mit(kennung, "exec " + shlex.join([sys.executable, "-I", "-c", code]))
+        ende = time.monotonic() + 10
+        while time.monotonic() < ende and Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z":
+            time.sleep(0.01)
+        self.assertEqual((self.traeger(kennung), p.poll()), (0, None))
+        self.assertGreaterEqual(self.m.kill_local(kennung), 1)
+        self.assertEqual(p.wait(10), -9)
+
+    def test_belastung_abspaltung_waehrend_des_abbruchs(self):
+        """Kurze Fassung: Der Abbruch kommt mitten in einer Kette aus Prozessen, die sich abspalten und enden."""
+        for i in range(12):
+            kennung = self.neu()
+            p = self.start_mit(kennung, "setsid -f sh -c 'setsid -f sh -c \"setsid -f sleep 78\"'")
+            time.sleep(i * 0.0007)
+            if i % 2:
+                self.m._remotes[kennung] = [Entfernt()]
+            self.settle(token=kennung)
+            p.wait(10)
+            time.sleep(0.02)
+            self.assertEqual(self.traeger(kennung), 0, f"Durchgang {i}")
+
+    def test_eigener_prozess_und_wenn_er_nicht_startet_oder_scheitert(self):
+        for fehler in (None, BlockingIOError(11, "Prozessgrenze")):
+            kennung = self.neu()
+            p, quelle = self.start_mit(kennung, "exec sleep 81"), self.m.inspect.getsource(self.m.sweep)
+            with mock.patch.object(self.m, "sweep", wraps=self.m.sweep) as hier, \
+                    mock.patch.object(subprocess, "run", side_effect=fehler, wraps=subprocess.run), \
+                    mock.patch.object(self.m.inspect, "getsource", return_value=quelle):
+                self.assertEqual((self.m.kill_local(kennung), self.m.kill_local(kennung)), (1, 0))
+            self.assertEqual((hier.call_count, p.wait(10)), (2 if fehler else 0, -9))
+        for antwort in (subprocess.CompletedProcess([], 1, "0 1\n", "Traceback\nOSError: x"), subprocess.CompletedProcess([], 0, "", "")):
+            with mock.patch.object(subprocess, "run", return_value=antwort), self.assertRaisesRegex(RuntimeError, "process check failed"):
+                self.m.kill_local(kennung)
+
+    def test_neueste_zuerst_auch_wenn_die_nummern_neu_beginnen(self):
+        """Linux vergibt nach der höchsten Nummer wieder kleine. Dann ist die höchste die älteste."""
+        for letzte, reihe in ((500, ["501", "499", "300", "4194000", "9000"]), (9000, ["9001", "8999", "501", "4194000"])):
+            geprueft: list[str] = []
+
+            def oeffnen(pfad, *a, _g=geprueft, **k):
+                _g.append(pfad.removeprefix("/proc/"))
+                raise FileNotFoundError
+            nummern = iter([letzte, letzte + 1])
+
+            def faden(target):     # ersetzt den ganzen Thread: Python selbst ruft get_native_id beim Start auch auf
+                return types.SimpleNamespace(start=target, join=lambda: None)
+            with mock.patch.object(os, "listdir", return_value=sorted(reihe, key=int) + ["self", "stat"]), \
+                    mock.patch.object(os, "open", oeffnen), \
+                    mock.patch.object(threading, "Thread", faden), \
+                    mock.patch.object(threading, "get_native_id", lambda n=nummern: next(n)):
+                self.assertEqual(self.m.sweep("NUORB_RUN=" + self.neu(), 0), (0, False))
+            self.assertEqual(geprueft, reihe)
+
+    def test_endlose_uebergabe_wird_aktiv_beendet(self):
+        """Jeder Prozess spaltet den nächsten ab und endet sofort. Abwarten genügt nicht, die Suche muss ihn treffen."""
+        halt = threading.Event()
+
+        def rechnen():                      # wie ein beschäftigter Thread im Gateway: bremst alles im selben Prozess
+            while not halt.is_set():
+                sum(range(2000))
+        last = threading.Thread(target=rechnen)
+        self.addCleanup(last.join)
+        self.addCleanup(halt.set)
+        last.start()
+        for fern in (False, True):
+            kennung, aus, fertig = self.neu(), T / f"aus-{fern}", threading.Event()
+            self.addCleanup(aus.touch)
+            if fern:
+                self.m._remotes[kennung] = [Entfernt()]
+            befehl = f"[ ! -e {shlex.quote(str(aus))} ] || exit 0; echo x >> {shlex.quote(str(aus))}.n; setsid -f sh -c \"$S\""
+            with mock.patch.dict(os.environ, {"S": befehl}):
+                self.start_mit(kennung, befehl)
+            zaehler = Path(f"{aus}.n")
+            ende = time.monotonic() + 10
+            while (not zaehler.exists() or zaehler.stat().st_size < 40) and time.monotonic() < ende:
+                time.sleep(0.01)
+            f = threading.Thread(target=lambda k=kennung, e=fertig: (self.settle(token=k), e.set()))
+            f.start()
+            beendet = fertig.wait(30)
+            vorher = zaehler.stat().st_size
+            time.sleep(0.3)
+            nachher = zaehler.stat().st_size
+            aus.touch()                     # beendet die Kette auf jeden Fall, auch wenn der Test scheitert
+            f.join(30)
+            self.assertEqual((beendet, nachher - vorher), (True, 0), f"in der Sandbox: {fern}")
+        halt.set()
+
     def test_stumme_sandbox_gilt_nie_als_beendet(self):
-        env = Entfernt()
-        self.m._remotes["c" * 32] = [env]
+        env, kennung = Entfernt(), self.neu()
+        self.m._remotes[kennung] = [env]
         fertig = threading.Event()
 
         def warten():
-            self.settle(token="c" * 32)
+            self.settle(token=kennung)
             fertig.set()
         for antwort in (subprocess.CompletedProcess([], 255, "", "down"), subprocess.CompletedProcess([], 0, "", "")):
             env.antwort = antwort
@@ -412,7 +787,7 @@ class Sandbox(Basis):
         with mock.patch.dict(sys.modules, module):
             for _ in range(2):
                 with self.assertRaises(KeyError), self.m.run(ctx, None):
-                    gesehen += self.m.mark(env) + self.m.mark(env)
+                    gesehen += self.m.mark(env)[:1] + self.m.mark(env)[:1]
                     self.assertEqual([f"{k}={v}" for k, v in self.m.local_mark().items()], gesehen[-1:])
                     self.assertEqual(list(self.m._remotes.values()), [[env]])
                     raise KeyError
