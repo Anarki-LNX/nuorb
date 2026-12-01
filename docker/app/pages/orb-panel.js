@@ -1,6 +1,6 @@
 // NuOrb (Docker): Orb im Admin-Panel (M21), aufklappbar auf jeder Seite. Chat, Vorlesen und Sprache laufen über
 // /api/orb/* (panel_chat.py) auf der vorhandenen Oberfläche, Aufgaben nur über /api/tasks. Hier steht nur die Anzeige.
-// Der Orb ist /ui/orb.js (zweite Instanz). Verlauf, Gespräch und Belege gibt es nur im Arbeitsspeicher dieser Seite.
+// Der Orb kommt aus /static/orb-living.js und folgt beim Vorlesen der wirklich abgespielten Sprache. Verlauf, Gespräch und Belege gibt es nur im Arbeitsspeicher dieser Seite.
 // Ausgabe nur über textContent, Ereignisse nur über addEventListener (CSP ohne Inline). Freigaben nur per echtem
 // Klick auf die Karte, nie durch Text, Sprache oder ein Ereignis.
 // Die Logik (core) ist vom DOM getrennt und wird auch von Node geladen (Test): module.exports.
@@ -10,6 +10,7 @@
   else core.mount(root);
 })(typeof window !== "undefined" ? window : globalThis, function () {
   "use strict";
+  const MAX_TRACK = 4e6;             // größere Tondateien spielen normal ab, der Orb folgt ihnen nur nicht
   const MAX_MESSAGES = 24;          // wie in der Oberfläche
   const MAX_CHARS = 200000;         // Anzeige einer Antwort
   const SPEAK_PART = 500;           // der Server liest höchstens 600 Zeichen je Aufruf
@@ -80,9 +81,18 @@
     if (s.listening) return "listening";
     if (s.hearing) return "thinking";
     if (s.speaking) return "speaking";
+    if (s.waiting) return "approval";
     if (s.error) return "error";
     if (s.busy) return "thinking";
-    return s.online === false ? "offline" : "idle";
+    if (s.online === false) return "offline";
+    return s.asking ? "approval" : s.working ? "working" : "idle";
+  }
+  // Was die Aufgabenliste des Servers wirklich sagt: wie viele gerade laufen und wie viele auf dich warten
+  function taskCount(list) {
+    const open = (Array.isArray(list) ? list : []).filter((x) => x.locked || !DONE.includes(x.state));
+    const asks = (x) => !x.locked && !x.cancelling && (x.state === "waiting_for_approval" || !!x.waiting || !!x.input);
+    const asking = open.filter(asks).length;
+    return { open: open.length, asking, working: open.filter((x) => !x.locked && !asks(x) && (x.state === "running" || x.state === "planning")).length };
   }
   // Aufgabe aus dem Text im Eingabefeld (Budget: Vorgabe des Servers). Die Art kommt nur aus der Auswahl im Orb, nie aus
   // der geöffneten Seite (T13). Eine Projektaufgabe ohne gültiges Projekt gibt es nicht, auch nicht als allgemeine.
@@ -366,7 +376,7 @@
 
   // ---------------- Texte
   const EN = {
-    title: "Orb", open: "Open orb", close: "Close", needs: "Approval needed", new: "New conversation", new_t: "New conversation",
+    title: "Orb", name: "{brand}", hello: "How can I help you?", open: "Open orb", close: "Close", needs: "Approval needed", new: "New conversation", new_t: "New conversation",
     log: "Conversation", max: "Large", dock: "Dock", kinds: "What would you like to do?",
     kind_chat: "Conversation", kind_general: "General task", kind_coding: "Project task", project: "Project", stop: "Stop", mic: "Speak", mic_send: "Done, send", mic_cancel: "Discard",
     read: "Read answers aloud", hint: "Enter does the same as the main button, Shift+Enter starts a new line. The conversation is not saved here and is gone after reloading.",
@@ -375,7 +385,7 @@
     once: "Allow once", deny: "Deny", tasks: "Tasks", more: "Status, next up and notes", jobs: "Next up", notes: "Notes",
   };
   const DE = {
-    title: "Orb", open: "Orb öffnen", close: "Schließen", needs: "Freigabe nötig", new: "Neues Gespräch", new_t: "Neues Gespräch",
+    title: "Orb", name: "{brand}", hello: "Wie kann ich dir helfen?", open: "Orb öffnen", close: "Schließen", needs: "Freigabe nötig", new: "Neues Gespräch", new_t: "Neues Gespräch",
     log: "Gespräch", max: "Groß", dock: "Andocken", kinds: "Was möchtest du tun?",
     kind_chat: "Gespräch", kind_general: "Allgemeine Aufgabe", kind_coding: "Projektaufgabe", project: "Projekt", stop: "Stopp", mic: "Sprechen", mic_send: "Fertig, senden", mic_cancel: "Verwerfen",
     read: "Antworten vorlesen", hint: "Enter löst den Hauptknopf aus, Umschalt+Enter beginnt eine neue Zeile. Das Gespräch wird hier nicht gespeichert und ist nach dem Neuladen weg.",
@@ -385,7 +395,11 @@
   };
   const M = {
     de: { who: { user: "Du", ai: "{brand}", tool: "Werkzeug", sys: "Hinweis", err: "Fehler" },
-          phase: { idle: "Bereit", listening: "Hört zu", thinking: "Denkt nach", speaking: "Spricht", error: "Fehler", offline: "Nicht erreichbar" },
+          phase: { idle: "Bereit", listening: "Hört zu", thinking: "Denkt nach", speaking: "Spricht", error: "Fehler", offline: "Nicht erreichbar",
+                   working: "Arbeitet an einer Aufgabe", approval: "Wartet auf deine Freigabe" },
+          link: { on: "Verbunden", off: "Nicht erreichbar" }, taskAsks: "Eine Aufgabe wartet auf dich",
+          works: (n) => (n === 1 ? "Eine Aufgabe läuft" : `${n} Aufgaben laufen`),
+          taskSum: (c) => [`Aufgaben: ${c.open}`, c.working && `${c.working} in Arbeit`, c.asking && (c.asking === 1 ? "1 wartet auf dich" : `${c.asking} warten auf dich`)].filter(Boolean).join(" · "), taskErr: "Aufgaben lassen sich nicht laden",
           hearing: "Erkenne Sprache", waiting: "Wartet auf deine Freigabe", stopping: "Wird gestoppt, sobald der Start bestätigt ist.", stopped: "Gestoppt.",
           stopFailed: "Stopp wurde nicht bestätigt. Der Lauf kann weiterlaufen. Bitte noch einmal versuchen.", failed: "Der Lauf ist fehlgeschlagen.",
           noAnswer: "Der Lauf ist fertig, aber ohne Antwort.", allowed: "Freigabe gesendet: einmal erlaubt.", denied: "Ablehnung gesendet.",
@@ -405,7 +419,11 @@
           pick: "Projekt wählen …", pickFirst: "Wähle zuerst ein Projekt. Ohne Projekt startet keine Projektaufgabe.",
           noProjects: "Es gibt noch kein Sandbox-Projekt. Lege zuerst eines unter „Projekte“ an.", projectsFailed: "Die Projekte lassen sich nicht laden. Es startet keine Projektaufgabe.", nothing: "Nichts vorhanden.", more: (n) => `${n} weitere unter Aufgaben.` },
     en: { who: { user: "You", ai: "{brand}", tool: "Tool", sys: "Note", err: "Error" },
-          phase: { idle: "Ready", listening: "Listening", thinking: "Thinking", speaking: "Speaking", error: "Error", offline: "Not reachable" },
+          phase: { idle: "Ready", listening: "Listening", thinking: "Thinking", speaking: "Speaking", error: "Error", offline: "Not reachable",
+                   working: "Working on a task", approval: "Waiting for your approval" },
+          link: { on: "Connected", off: "Not reachable" }, taskAsks: "A task is waiting for you",
+          works: (n) => (n === 1 ? "One task is running" : `${n} tasks are running`),
+          taskSum: (c) => [`Tasks: ${c.open}`, c.working && `${c.working} in progress`, c.asking && (c.asking === 1 ? "1 is waiting for you" : `${c.asking} are waiting for you`)].filter(Boolean).join(" · "), taskErr: "Tasks cannot be loaded",
           hearing: "Recognizing speech", waiting: "Waiting for your approval", stopping: "Will be stopped as soon as the start is confirmed.", stopped: "Stopped.",
           stopFailed: "Stop was not confirmed. The run may continue. Please try again.", failed: "The run has failed.",
           noAnswer: "The run has finished, but without an answer.", allowed: "Approval sent: allowed once.", denied: "Denial sent.",
@@ -471,9 +489,9 @@
     }
     toggle.lang = lang; toggle.setAttribute("data-noi18n", "");
 
-    const on = { listening: false, speaking: false, online: true };
+    const on = { listening: false, speaking: false, online: true, working: 0, asking: 0 };
     let st = { busy: false, hearing: false, waiting: false, error: false }, shownCard = null, micPolicy = false, orb = null, labels = LBL_EN;
-    let projects = null, timer = null, lastPhase = "", raf = 0, polling = false;
+    let projects = null, timer = null, lastPhase = "", polling = false, known = false, view = "calm";
     let kind = "chat", size = "compact", starting = false;                   // beides ändert nur der Benutzer, nie eine Seite
     const KINDS = { chat: "opKindChat", general: "opKindGeneral", coding: "opKindCoding" };
     const project = () => (projects || []).find((p) => p.id === $("opProject").value) || null;
@@ -519,6 +537,8 @@
         }
       } });
 
+    const still = win.matchMedia("(prefers-reduced-motion: reduce)");
+
     // ---- Verlauf (nur im DOM)
     function message(kind, s) {
       const box = el("div", "op-msg op-" + kind), body = el("div", "op-text", s);
@@ -529,7 +549,7 @@
         box.append(b);
       }
       const near = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-      log.append(box);
+      log.append(box); look();
       while (log.children.length > MAX_MESSAGES) log.firstElementChild.remove();
       if (near || kind === "user") log.scrollTop = log.scrollHeight;
       return { set: (x) => {
@@ -543,7 +563,7 @@
     function card(c) {
       const fresh = c && c !== shownCard;
       shownCard = c;
-      $("opCard").hidden = !c;
+      $("opCard").hidden = !c; look();
       if (!c) { $("opFacts").replaceChildren(); return; }
       if (fresh) {
         $("opFacts").replaceChildren(...c.rows.flatMap(([k, v]) => [el("dt", "mono", k), el("dd", "mono", v)]));
@@ -552,19 +572,31 @@
       $("opOnce").hidden = $("opDeny").hidden = !c.panel;
       $("opNote").textContent = c.panel ? dict.appr_note : dict.appr_none;
       $("opOnce").disabled = $("opDeny").disabled = c.sending;
+      if (fresh) showDecision();
       // Fokus nie auf „Einmal erlauben“ und nie mitten aus dem Schreiben heraus
       if (fresh && !panel.hidden && panel.contains(doc.activeElement) && doc.activeElement !== text) $("opCard").focus();
+    }
+
+    // Eine neue Freigabe rückt sofort ins Bild, auch wenn gerade geschrieben wird. Der Orb macht dafür Platz (orb-panel.css).
+    function showDecision() {
+      rootEl.dataset.alert = "true";
+      $("opBody").scrollTop = $("opCard").offsetTop - $("opBody").offsetTop;
     }
 
     // ---- Anzeige
     function render() {
       const p = phase({ ...st, ...on }), busy = st.busy || st.hearing || on.speaking || on.listening;
       for (const e of [rootEl, toggle]) { e.dataset.state = p; e.dataset.alert = String(st.waiting); }
-      const line = st.waiting ? m.waiting : st.hearing ? m.hearing : m.phase[p];
+      const line = st.waiting ? m.waiting : st.hearing ? m.hearing : p === "approval" ? m.taskAsks : p === "working" ? m.works(on.working) : m.phase[p];
       if ($("opState").textContent !== line) $("opState").textContent = line;
-      if (p !== lastPhase) { lastPhase = p; if (orb) orb.set({ state: p }); level(); }
+      if (p !== lastPhase) { lastPhase = p; if (orb) orb.set({ state: p }); }
+      // Verbindung erst zeigen, wenn der Server sie wirklich gemeldet hat
+      $("opLink").hidden = !known; $("opLink").dataset.ok = String(on.online);
+      const link = on.online ? m.link.on : m.link.off;
+      if ($("opLinkText").textContent !== link) $("opLinkText").textContent = link;
       toggle.setAttribute("aria-label", st.waiting ? `${dict.open}. ${dict.needs}` : dict.open);
-      $("opStop").disabled = !busy;
+      if (!busy && doc.activeElement === $("opStop")) text.focus();      // der Knopf verschwindet, der Fokus nicht
+      $("opStop").disabled = $("opStop").hidden = !busy;
       $("opSend").disabled = starting || st.busy || st.hearing || on.listening || (kind === "coding" && !project());
       if ($("opSend").textContent !== m.go[kind]) $("opSend").textContent = m.go[kind];
       $("opNew").disabled = st.busy || st.hearing || on.listening;
@@ -572,6 +604,7 @@
       // Gesprochenes ist immer ein Gespräch: bei einer Aufgabe nicht aufnehmen, beim Aufnehmen die Art nicht wechseln
       $("opMic").disabled = !can || (!on.listening && (st.busy || st.hearing || kind !== "chat"));
       for (const id of Object.values(KINDS)) $(id).disabled = on.listening || st.hearing;
+      $("opMic").hidden = !can;                              // gesperrt: statt eines toten Knopfs steht unten der Grund
       $("opMic").textContent = on.listening ? dict.mic_send : dict.mic;
       $("opMic").setAttribute("aria-pressed", String(on.listening));
       $("opMicCancel").hidden = !on.listening;
@@ -581,20 +614,34 @@
     }
 
     // ---- Vorlesen
-    const player = new win.Audio();
-    let played = null;
+    // Der Orb bewegt sich nach genau der Datei, die gerade läuft, an ihrer Abspielposition (orb-living.js). Der Ton läuft
+    // nie durch diese Auswertung: Klappt sie nicht, wird trotzdem vorgelesen, der Orb bleibt dann ruhig.
+    const player = new win.Audio(), tracks = new Map();
+    let played = null, voice = null;
+    async function listenTo(blob, url) {
+      try {
+        if (!win.NuOrbLiving || blob.size > MAX_TRACK) return;
+        const wav = win.NuOrbLiving.parseWav(await blob.arrayBuffer());
+        if (wav) tracks.set(url, win.NuOrbLiving.analyse(wav.data, wav.rate));
+      } catch (e) { /* ohne Auswertung */ }
+    }
     const speech = createSpeech({
-      load: (s, signal) => raw("/api/orb/tts", { text: s }, { signal, read: async (r) =>
-        (r.status === 204 ? null : win.URL.createObjectURL(await r.blob())) }),
+      load: (s, signal) => raw("/api/orb/tts", { text: s }, { signal, read: async (r) => {
+        if (r.status === 204) return null;
+        const blob = await r.blob(), url = win.URL.createObjectURL(blob);
+        await listenTo(blob, url);
+        return url;
+      } }),
       play: (url) => new Promise((ok, bad) => {
         played = ok;
         player.onended = ok; player.onerror = () => bad(new Error(m.audio));
         player.src = url;
+        if (voice) voice.play(tracks.get(url));
         player.play().catch(() => bad(new Error(m.audio)));
       }),
-      halt: () => { player.pause(); if (played) played(); played = null; },
-      free: (url) => win.URL.revokeObjectURL(url),
-      active: (x) => { on.speaking = x; render(); },
+      halt: () => { player.pause(); if (voice) voice.stop(); if (played) played(); played = null; },
+      free: (url) => { tracks.delete(url); win.URL.revokeObjectURL(url); },
+      active: (x) => { on.speaking = x; if (!x && voice) voice.stop(); render(); },
       error: (e) => message("err", e.message),
     });
 
@@ -631,40 +678,38 @@
       error: () => message("err", m.micDenied),
     });
 
-    // ---- Orb: /ui/orb.js sucht beim Laden das erste Element mit der ID „orb“ und legt window.Orb an. Für eine zweite
-    // Instanz heißt unser Canvas (er steht vorn im Dokument) kurz so. Danach gehört window.Orb wieder der Statusanzeige.
-    const still = win.matchMedia("(prefers-reduced-motion: reduce)");
-    let orbLoading = false;
+    // ---- Orb: Er zeichnet nur, solange das Panel offen ist. Ohne orb-living.js oder Grafik bleibt der Orb aus orb.css.
     function loadOrb() {
-      if (orb || orbLoading) return;
-      orbLoading = true;
-      const c = $("opCanvas"), before = win.Orb, sc = doc.createElement("script");
-      if (!c) return;
-      const done = () => { c.id = "opCanvas"; sc.remove(); };
-      c.id = "orb";
-      sc.src = "/ui/orb.js";
-      sc.addEventListener("load", () => {
-        if (win.Orb !== before) { orb = win.Orb; win.Orb = before; }
-        done();
-        if (orb) { orb.calm(still.matches); orb.set({ state: lastPhase || "idle" }); }
-      });
-      sc.addEventListener("error", done);                  // dann bleibt der CSS-Orb aus orb.css
-      doc.head.append(sc);
+      if (orb || !win.NuOrbLiving) return;
+      try {
+        if (!voice) voice = win.NuOrbLiving.createFollower(player, () => win.performance.now());
+        orb = win.NuOrbLiving.create($("opCanvas"), { win, area: $("opOrb"), voice: () => voice.read(), level: loud,
+                                                      drawn: (ok) => { rootEl.dataset.orb = ok ? "canvas" : "css"; } });
+        orb.set({ state: lastPhase });
+      } catch (e) { orb = null; rootEl.dataset.orb = "css"; }
     }
-    still.addEventListener("change", () => { if (orb) orb.calm(still.matches); });
-    function level() {
-      win.cancelAnimationFrame(raf); raf = 0;
-      if (orb && orb.run) orb.run(!panel.hidden);          // zugeklappt zeichnet der Orb nicht
-      if (!orb || panel.hidden || (lastPhase !== "listening" && lastPhase !== "speaking")) return;
-      let v = 0.3;
-      if (lastPhase === "listening" && meter) {
-        meter.an.getByteTimeDomainData(meter.buf);
-        let sum = 0;
-        for (const b of meter.buf) sum += ((b - 128) / 128) ** 2;
-        v = Math.min(1, Math.sqrt(sum / meter.buf.length) * 4.5);
-      } else if (!still.matches) v = 0.3 + 0.12 * Math.sin(win.performance.now() / 300);
-      orb.set({ level: v });
-      if (!still.matches) raf = win.requestAnimationFrame(level);
+    // Nach dem Aufräumen ist der Grafikkontext des Canvas verloren: Die nächste Anmeldung bekommt einen frischen
+    function fresh() { const c = doc.createElement("canvas"); c.id = "opCanvas"; $("opCanvas").replaceWith(c); }
+    // Pegel des Mikrofons, nur während einer echten Aufnahme. Ohne Messung reagiert der Orb auf nichts.
+    function loud() {
+      if (!meter) return 0;
+      meter.an.getByteTimeDomainData(meter.buf);
+      let sum = 0;
+      for (const b of meter.buf) sum += ((b - 128) / 128) ** 2;
+      return Math.min(1, Math.sqrt(sum / meter.buf.length) * 4.5);
+    }
+    // Ohne Inhalt steht der Orb groß in der Mitte. Gibt es etwas zu lesen oder zu entscheiden, macht er dafür Platz.
+    function look() {
+      const next = log.children.length || !$("opCard").hidden || ($("opTasksBox").open && !$("opTasksBox").hidden) || $("opMore").open ? "full" : "calm";
+      if (next === view) return;
+      const box = $("opOrb"), from = box.getBoundingClientRect && !panel.hidden && !still.matches ? box.getBoundingClientRect() : null;
+      rootEl.dataset.view = view = next;
+      if (!from || !box.animate) return;
+      const to = box.getBoundingClientRect();
+      if (!from.width || !to.width) return;
+      const dx = from.left + from.width / 2 - to.left - to.width / 2, dy = from.top + from.height / 2 - to.top - to.height / 2;
+      box.animate([{ transform: `translate(${dx}px, ${dy}px) scale(${from.width / to.width})` }, { transform: "none" }],
+                  { duration: 620, easing: "cubic-bezier(.22, 1, .36, 1)" });
     }
 
     // ---- Status und Karten
@@ -672,7 +717,7 @@
       try {
         const d = await raw("/api/orb/status", undefined, { ms: 15000, read: async (r) => {
           micPolicy = micAllowed(r.headers.get("permissions-policy")); return r.json(); } });
-        on.online = d.hermes !== false;
+        on.online = d.hermes !== false; known = true;
         const list = Object.entries(m.parts).map(([k, name]) => [name, d[k] === true]);
         $("opStatus").replaceChildren(...list.map(([name, ok]) => {
           const li = el("li", "chip"), dot = el("span", "dot"); dot.setAttribute("aria-hidden", "true");
@@ -680,7 +725,7 @@
           return li;
         }), ...(d.mode === "demo" ? [el("li", "chip", m.demo)] : []));
       } catch (e) {
-        on.online = false;
+        on.online = false; known = true;
         $("opStatus").replaceChildren(el("li", "chip", e.message));
       }
       render();
@@ -706,13 +751,24 @@
         if (lang === "de" && d.labels) labels = d.labels;
         const open = (Array.isArray(d.tasks) ? d.tasks : []).filter((x) => x.locked || !DONE.includes(x.state))
           .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+        const c = taskCount(d.tasks), asks = c.asking > on.asking;
+        on.working = c.working; on.asking = c.asking;
+        $("opTasksBox").hidden = !open.length; $("opTasksBox").dataset.alert = String(c.asking > 0);
+        $("opTasksSum").textContent = m.taskSum(c);
+        if (asks) $("opTasksBox").open = true;             // wartet neu etwas auf dich, ist der Weg dorthin sofort sichtbar
+        render(); look();
         const sig = JSON.stringify(open.map((x) => [x.id, x.state, !!x.cancelling, x.locked, x.title, !!x.waiting, !!x.input]));
         if (ul.dataset.sig === sig) return;                // unverändert: Fokus auf einem Knopf bleibt erhalten
         ul.dataset.sig = sig;
         ul.replaceChildren(...open.slice(0, 5).map(taskRow));
         if (!open.length) ul.append(el("li", "muted", m.noTasks));
         if (open.length > 5) ul.append(el("li", "muted", m.more(open.length - 5)));
-      } catch (e) { delete ul.dataset.sig; ul.replaceChildren(el("li", "warn", tr(e.message))); }
+      } catch (e) {
+        on.working = on.asking = 0;                        // unbekannt ist nicht „in Arbeit“
+        $("opTasksBox").hidden = false; $("opTasksBox").dataset.alert = "true"; $("opTasksSum").textContent = m.taskErr;
+        delete ul.dataset.sig; ul.replaceChildren(el("li", "warn", tr(e.message)));
+        render(); look();
+      }
     }
     function taskRow(x) {
       const li = el("li"), title = x.locked ? x.id : x.title;
@@ -780,7 +836,7 @@
     function setKind(k, wish) {
       kind = KINDS[k] ? k : "chat";
       for (const [name, id] of Object.entries(KINDS)) $(id).checked = name === kind;
-      $("opKindNote").textContent = m.kind[kind]; $("opInput").textContent = brand(m.input[kind]);
+      $("opKindNote").textContent = m.kind[kind]; $("opInput").textContent = text.placeholder = brand(m.input[kind]);
       $("opProjectRow").hidden = kind !== "coding";
       render();
       return kind === "coding" ? loadProjects(wish) : Promise.resolve();
@@ -803,7 +859,7 @@
       if (win.Orb && win.Orb.run) win.Orb.run(!full);      // der verdeckte Status-Orb ruht
       $("opSize").hidden = narrow.matches;
       $("opSize").textContent = full ? dict.dock : dict.max;
-      level();
+      if (orb) orb.run(!panel.hidden);                     // zugeklappt zeichnet der Orb nicht
     }
     function setSize(next) {
       const was = size;
@@ -813,6 +869,7 @@
       layout();
       if (panel.hidden) {
         clearInterval(timer); timer = null;
+        on.working = on.asking = 0; render();              // zugeklappt fragt niemand nach: keinen alten Stand zeigen
         if (was !== "compact") { rec.cancel(); speech.stop(); toggle.focus(); }   // ein laufender Auftrag läuft weiter
       } else if (was === "compact") {
         loadOrb(); poll(); more(); timer = setInterval(poll, 15000);
@@ -820,6 +877,7 @@
         if (shownCard) $("opCard").focus(); else text.focus();
       }
       log.scrollTop = log.scrollHeight;
+      if (shownCard) showDecision();
     }
     narrow.addEventListener("change", layout);
     async function send() {
@@ -841,14 +899,15 @@
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
     });
     $("opStop").addEventListener("click", stopAll);
-    $("opNew").addEventListener("click", () => { if (chat.reset()) { speech.stop(); log.replaceChildren(); text.focus(); } });
+    $("opNew").addEventListener("click", () => { if (chat.reset()) { speech.stop(); log.replaceChildren(); look(); text.focus(); } });
     $("opMic").addEventListener("click", (e) => {
       if (!e.isTrusted) return;
       if (rec.active) rec.finish(); else { speech.stop(); rec.start(); }
     });
     $("opMicCancel").addEventListener("click", () => { rec.cancel(); $("opMic").focus(); });
     $("opRead").addEventListener("change", () => { if (!$("opRead").checked) speech.stop(); });
-    $("opMore").addEventListener("toggle", more);
+    $("opMore").addEventListener("toggle", () => { look(); more(); });
+    $("opTasksBox").addEventListener("toggle", look);
     $("opOnce").addEventListener("click", (e) => chat.answer(shownCard, "once", e.isTrusted));
     $("opDeny").addEventListener("click", (e) => chat.answer(shownCard, "deny", e.isTrusted));
     panel.addEventListener("keydown", (e) => {             // Escape: erst Aufnahme, dann Ton, dann eine Stufe kleiner
@@ -873,15 +932,18 @@
     return () => {                                         // abgemeldet: alles vergessen
       rec.cancel(); chat.forget(); speech.stop();
       clearInterval(timer); timer = null;
+      if (orb) { orb.destroy(); orb = null; rootEl.dataset.orb = "css"; fresh(); }
+      tracks.clear(); on.working = on.asking = 0; known = false;
       panel.hidden = true; rootEl.hidden = true; size = "compact"; layout();
       toggle.setAttribute("aria-expanded", "false");
       text.value = ""; projects = null; $("opProject").replaceChildren(); setKind("chat"); taskFor = ""; $("opRead").checked = false; $("opMore").open = false;
       for (const id of ["opLog", "opTasks", "opJobs", "opNotes", "opStatus"]) $(id).replaceChildren();
+      $("opTasksBox").open = false; $("opTasksBox").hidden = true;
       delete $("opTasks").dataset.sig;
-      level();
+      look(); render();
     };
   }
 
-  return { clean, visible, facts, parts, parser, micAllowed, phase, taskBody, createChat, createSpeech, createRecorder, mount,
+  return { clean, visible, facts, parts, parser, micAllowed, phase, taskCount, taskBody, createChat, createSpeech, createRecorder, mount,
            EN, DE, M, CARD_MS, SPEAK_PART };
 });

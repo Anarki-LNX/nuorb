@@ -26,7 +26,7 @@ Praktische Prüfungen gab es bisher **nur auf amd64**, mit Docker 29 und einem l
 | **Lokale KI** (Ollama, llama.cpp, vLLM, LM Studio, andere OpenAI-kompatible Server) | Umgesetzt | 0.7.8 mit Ollama und einem Qwen-Modell, auf beiden Systemen | Die anderen Server wurden nur mit früheren Versionen geprüft, siehe [INSTALL.de.md](INSTALL.de.md#4-gehirn). Nötig sind mindestens 64k Kontext |
 | **Externe Modelle** (Claude, OpenAI, OpenRouter, DeepSeek, Gemini, Mistral, eigene Endpunkte) | Umgesetzt, optional, mit eigenem API-Schlüssel | Nicht mit 0.7.8 | Für andere Anbieter als Claude ist kein Lauf mit einem echten Schlüssel dokumentiert. Kosten berechnet der Anbieter. Für Coding wird ein Cloud-Modell nur genutzt, wenn du es erlaubst |
 | **Verwaltung mit Standard- und Expertenmodus (0.7.8)** | Umgesetzt. Der Modus ändert nur die Anzeige, nie die Rechte | Vom Maintainer im Browser auf dem Testserver, ohne eigenes Ergebnis für jeden Schritt. Außerdem in einem echten Browser mit Beispieldaten | Auf den neuen Installationen nicht im Browser bedient |
-| **Orb in drei Größen (0.7.8)**: Knopf, angedockt, groß | Umgesetzt | Wie oben | Reduzierte Bewegung und Kontrast nur im Code geprüft |
+| **Orb in drei Größen (0.7.8)**: Knopf, angedockt, groß | Umgesetzt. **Neuer Orb seit `0.7.8-dev.1`** (in diesen Images nicht enthalten), siehe [unten](#neuer-orb) | Nur die Version davor, vom Maintainer auf dem Testserver. Der neue Orb: siehe [unten](#neuer-orb) | Der Maintainer hat das neue Aussehen noch nicht abgenommen. Der Kontrast wurde nicht gemessen |
 | **Gespräche** | Umgesetzt, es entsteht keine Aufgabe | Der Start auf den neuen Installationen. War auch Teil des Browsertests des Maintainers | Ein Gespräch im Panel ist nach dem Neuladen weg |
 | **Allgemeine Aufgaben (0.7.8)** | Umgesetzt, ohne Projekt und ohne Sandbox | Auf beiden Systemen | |
 | **Projektaufgaben (Coding, 0.7.8)** | Umgesetzt. Sie brauchen ein Sandbox-Projekt, sonst werden sie abgelehnt. Coding ist optional (`--coding`) | Kleine Aufgaben auf beiden Systemen: eine Datei lesen oder schreiben | Wie zuverlässig größere Aufgaben laufen, ist nicht bekannt. **Noch gibt es keinen unterstützten Weg**, ein eigenes Projekt in die Sandbox zu kopieren oder Änderungen daraus zu übernehmen. Nach Shell-Befehlen kann die Liste der Änderungen unvollständig sein. Testergebnisse, die das Modell nennt, prüft NuOrb nicht |
@@ -58,7 +58,7 @@ Die Tabelle zeigt verschiedene Arten von Prüfungen. **Bitte zähle die Zahlen n
 
 | Art der Prüfung | Ergebnis (lokal, amd64, 1. Dezember 2026) |
 |---|---|
-| **Automatische Tests** (Unit-Tests und Tests mit nachgebauten Diensten) | 2106 gelaufen, davon 15 übersprungen, 0 fehlgeschlagen (Python 3.11). Darin sind die Tests des Installers und 16 neue Tests zum Abbruch enthalten. Später kamen weitere Tests dazu: einer für die Veröffentlichung von Entwicklungsimages, vier für den Migrationstest und sechs für den Ende-zu-Ende-Test. Sie haben bestanden, der volle lokale Lauf wurde aber nicht mit allen wiederholt. Die aktuellen Zahlen stehen auf der Actions-Seite |
+| **Automatische Tests** (Unit-Tests und Tests mit nachgebauten Diensten) | 2106 gelaufen, davon 15 übersprungen, 0 fehlgeschlagen (Python 3.11). Darin sind die Tests des Installers und 16 neue Tests zum Abbruch enthalten. Später kamen weitere Tests dazu: einer für die Veröffentlichung von Entwicklungsimages, vier für den Migrationstest und sechs für den Ende-zu-Ende-Test. Voller lokaler Lauf mit allen und dem neuen Orb: 2112 bestanden, 15 übersprungen, **1 fehlgeschlagen** (`test_hup`). Er wurde mit `nohup` gestartet. Dadurch ignorieren Programme das Signal HUP, und genau dieses Signal prüft der Test. Mit `nohup` schlug er wieder fehl, ohne hat er bestanden. Der volle Lauf wurde nicht wiederholt. Die aktuellen Zahlen stehen auf der Actions-Seite |
 | **Absichtlich eingebaute Fehler beim Abbruch** | Diese Tests fanden 23 von 23 Fehlern, die in den Code für den Abbruch eingebaut wurden. Das prüft die Tests selbst und zählt nicht als 23 weitere Produkttests |
 | **Aufgaben abbrechen** (echtes Hermes und echte Prozesse, Mock-Modell) | 72 Prüfungen im NuOrb-Container bestanden, 18 in der Sandbox und 9 in einem eigenen Lauf mit angehaltener Sandbox, 0 Fehler. Einige Prüfungen der Einrichtung kommen in beiden Sandbox-Läufen vor |
 | **Abbruch unter Last** (der Code für den Abbruch selbst in beiden Containern, je 170 Durchgänge) | Prozesse, die einen weiteren starten und dann enden, entweder einmal (85 Durchgänge) oder immer wieder (85 Durchgänge). Der alte Code meldete das Ende in 81 Durchgängen zu früh, der neue in 0. Die Testprogramme wurden nicht von einer Aufgabe gestartet |
@@ -145,6 +145,36 @@ unvollständig (ohne 5c, 5d und 13).
 | `nuorb-sandbox` | `sha256:70c8f9f6400280f6506fb718bdd93b594010dbb7ed9ce4e8be2111124551c6dc` |
 | `nuorb-egress` | `sha256:106118290d316ea7dadef3cdb9e9bc1c287ac8bc8c88ecf6ac658f9b00f19e76` |
 
+## Neuer Orb
+
+Die Verwaltung (Übersicht, angedockt und groß) hat einen neuen Orb, und die große Ansicht ist neu geordnet. Er ist **nicht in den
+Images `0.7.8-dev.1` enthalten**. Bisher braucht er einen [Build aus dem Quellcode](INSTALL.de.md#6-aus-dem-quellcode-bauen-oder-von-hand-installieren).
+Der Orb der Sprachoberfläche, der App und des Geräts ist unverändert.
+
+- **Darstellung:** eigener WebGL-Code ohne Bibliotheken, geladen vom eigenen Server. Eine Glaskugel mit Lichtnebel, Schleiern,
+  Fäden, Funken und Lichtkante, die sich gemeinsam bewegen. Ohne WebGL gibt es eine einfachere 2D-Version, danach den Orb aus CSS.
+- **Sprechen:** NuOrb wertet im Browser genau die Tondatei aus, die gerade läuft. Tiefen, Mitten, Höhen, Pausen und Silbenanfänge
+  bewegen verschiedene Teile. Eine ausgedachte Sprechbewegung gibt es nicht. Klappt die Auswertung nicht, wird trotzdem
+  vorgelesen, und der Orb bleibt ruhig. Wie laut das Gerät eingestellt ist, weiß der Browser nicht.
+- **Zustände:** „Arbeitet“ erscheint nur, wenn die Aufgabenliste eine laufende Aufgabe meldet. Eine neue Freigabe im Gespräch
+  rückt sofort ins Bild.
+- **Die drei Eingabearten** sind jetzt eine kompakte Auswahl im Eingabefeld. Die Regeln sind gleich: keine Projektaufgabe ohne
+  gültiges Projekt, nie ein stiller Wechsel zur allgemeinen Aufgabe. Das Mikrofon bleibt aus.
+
+Ausprobiert auf einem PC (AMD RX 7800 XT, Linux, kurze Läufe). Für die Prüfungen mit Beispieldaten lief ein lokaler Vorschauserver:
+
+| Prüfung | Ergebnis |
+|---|---|
+| Echte Wiedergabe in Chromium mit drei Piper-Aufnahmen | Die Bewegung passte zur Lautstärke der Datei (Korrelation 0,88 bis 0,92), mit 30 ms Verzögerung. Um eine Sekunde verschoben waren es höchstens 0,24 |
+| Maus, echte Klicks, Pfeiltasten, Stopp, Ausklingen, 25-mal öffnen und schließen | 18 von 18 Prüfungen bestanden (mit den drei Aufnahmen und der Bildrate). Nichts hat sich verschoben, keine Listener oder Seitenelemente blieben zurück |
+| Bildrate in Chromium bei 1440 x 900 (Ruhe, Nachdenken, Arbeiten) | 60 Bilder pro Sekunde. Firefox 161: ebenfalls etwa 60 (nur in Ruhe) |
+| Ohne Grafikkarte (Software) | Etwa 31 Bilder pro Sekunde in der niedrigsten Stufe. Reduzierte Bewegung: 12. Nach dem Verlust des Grafikkontexts zeichnet er weiter |
+| 14 Fenstergrößen von 320 x 568 bis 3440 x 1440 | Der Orb war nie abgeschnitten. Auf sehr kleinen Handys scrollt die Seite als Ganzes |
+| **Echter Server:** Wegwerf-Installation von `0.7.8-dev.1` mit den neuen Dateien, Chromium, echte Piper-Stimme und lokales Qwen-Modell | 9 von 9 Prüfungen bestanden, auch die Content Security Policy |
+
+**Nicht geprüft:** echte Handys und Tablets (nur deren Fenstergrößen), Safari, schwächere Grafikkarten, stundenlange Läufe, die
+Verzögerung von Bluetooth-Lautsprechern, Vorleseprogramme und die Lautsprecher selbst: Die Wiedergabe lief ohne Tonausgabe.
+
 ## Bekannte Grenzen
 
 - Der Abbruch erkennt nicht jeden Prozess einer Aufgabe, zum Beispiel nicht Prozesse, die ihre Umgebungsvariablen leeren oder
@@ -166,7 +196,8 @@ Die Reihenfolge kann sich ändern, und es gibt keine Termine. Sicherheit, Privat
 
 1. **Vor einem Release von 0.7.8:** Testimages im LXC installieren, offene Sicherheitspunkte, Updates und Rückweg
    (die Testimages sind veröffentlicht, siehe oben)
-2. **Premium-Orb** und eine einfachere Gesprächsoberfläche
+2. **Neuer Orb** und eine einfachere Gesprächsoberfläche: umgesetzt (siehe oben). Als Nächstes sieht der Maintainer ihn sich an,
+   danach folgen neue Testimages
 3. **Sichere Sprachsteuerung im Browser.** Bis dahin bleibt das Mikrofon in der Verwaltung aus
 4. **Anmeldung mit ChatGPT (Sign in with ChatGPT)**, nur wenn OpenAI das für eine App wie NuOrb offiziell unterstützt
 5. **Android:** Aufgaben verlässlich steuern und weniger Akku verbrauchen

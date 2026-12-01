@@ -26,7 +26,7 @@ Practical tests so far: **amd64 only**, Docker 29, a local Qwen model with Ollam
 | **Local AI** (Ollama, llama.cpp, vLLM, LM Studio, other OpenAI-compatible servers) | Implemented | 0.7.8 with Ollama and a Qwen model, on both systems | The other servers were only tried with earlier versions, see [INSTALL.md](INSTALL.md#4-brain). At least 64k context is needed |
 | **External models** (Claude, OpenAI, OpenRouter, DeepSeek, Gemini, Mistral, own endpoints) | Implemented, optional, with your own API key | Not with 0.7.8 | For providers other than Claude there is no documented run with a real key. Costs are charged by the provider. For coding, a cloud model is only used after you allow it |
 | **Admin panel with Standard and Expert mode (0.7.8)** | Implemented. The mode only changes what is shown, never permissions | Maintainer in the browser on the test server, without separate results for each step. Also a real browser with sample data | The panel was not used in a browser on the new installations |
-| **Orb in three sizes (0.7.8)**: button, docked, large | Implemented | Same as above | Reduced motion and contrast were only checked in the code |
+| **Orb in three sizes (0.7.8)**: button, docked, large | Implemented. **New Orb since `0.7.8-dev.1`** (not in those images), see [below](#new-orb) | Only the version before it, by the maintainer on the test server. The new Orb: see [below](#new-orb) | The maintainer has not approved the new look yet. Contrast was not measured |
 | **Conversations** | Implemented, create no task | Starting one on the new installations. Also part of the maintainer's browser test | A conversation in the panel is gone after a reload |
 | **General tasks (0.7.8)** | Implemented, without a project and without the sandbox | On both systems | |
 | **Project tasks (coding, 0.7.8)** | Implemented. Need a sandbox project, otherwise they are rejected. Coding is optional (`--coding`) | Small tasks on both systems: reading a file or writing one | Reliability with larger tasks is not known. **There is no supported way yet** to copy your own project into the sandbox or to take over its changes. A change list can be incomplete after shell commands. NuOrb does not check test results named by the model |
@@ -57,7 +57,7 @@ The table shows different kinds of checks. **Please do not add the numbers up.**
 
 | Kind of check | Result (local, amd64, 1 December 2026) |
 |---|---|
-| **Automated tests** (unit tests and tests with imitated services) | 2,106 run, of which 15 were skipped, 0 failed (Python 3.11). They include the tests of the installer and 16 new tests for cancelling. More tests were added later: one for publishing development images, four for the migration test and six for the end-to-end test. They passed, but the full local run was not repeated with all of them. The current numbers are on the Actions page |
+| **Automated tests** (unit tests and tests with imitated services) | 2,106 run, of which 15 were skipped, 0 failed (Python 3.11). They include the tests of the installer and 16 new tests for cancelling. More tests were added later: one for publishing development images, four for the migration test and six for the end-to-end test. Full local run with all of them and the new Orb: 2,112 passed, 15 skipped, **1 failed** (`test_hup`). It was started with `nohup`, which makes programs ignore the HUP signal, and that test checks this signal. With `nohup` it failed again, without it passed. The full run was not repeated. The current numbers are on the Actions page |
 | **Deliberate errors in cancelling** | 23 of 23 errors put into the cancelling code were found by these tests. This checks the tests, it is not 23 more product tests |
 | **Cancelling tasks** (real Hermes and processes, mock model) | 72 checks passed in the NuOrb container, 18 in the sandbox and 9 in a separate run with a paused sandbox, 0 failed. Some setup checks are part of both sandbox runs |
 | **Cancelling under load** (the cancelling code itself in both containers, 170 runs each) | Processes that start another one and then end, either once (85 runs) or again and again (85 runs). The old code reported the end too early in 81 runs, the new code in 0. The test programs were not started by a task |
@@ -138,6 +138,35 @@ jobs. Its end-to-end and migration tests had no errors but were incomplete (with
 | `nuorb-sandbox` | `sha256:70c8f9f6400280f6506fb718bdd93b594010dbb7ed9ce4e8be2111124551c6dc` |
 | `nuorb-egress` | `sha256:106118290d316ea7dadef3cdb9e9bc1c287ac8bc8c88ecf6ac658f9b00f19e76` |
 
+## New Orb
+
+The admin panel (overview, docked and large view) has a new Orb, and the large view has been rearranged. It is **not part of the
+images `0.7.8-dev.1`**. For now it needs a [build from source](INSTALL.md#6-build-from-source-or-install-manually). The Orb of the
+voice UI, the app and the device has not changed.
+
+- **Rendering:** its own WebGL code without any libraries, loaded from your server. A glass ball with a light mist, veils,
+  threads, sparks and a light edge, all moving together. Without WebGL there is a simpler 2D version, then the Orb from CSS.
+- **Speaking:** NuOrb evaluates the exact audio file that is being played, in the browser. Low, middle and high tones, pauses and
+  the start of syllables move different parts. There is no made-up speaking movement. If the evaluation fails, the answer is
+  still read aloud and the Orb stays calm. A louder or quieter device volume is not known to the browser.
+- **States:** "working" only appears when the task list reports a running task. A new approval in a conversation comes into view at once.
+- **Three kinds of input** are now a compact selection in the input field. The rules are the same: no project task without
+  a valid project, never a silent change to a general task. The microphone stays off.
+
+Tried on one PC (AMD RX 7800 XT, Linux, short runs). The tests with sample data used a local preview server:
+
+| Check | Result |
+|---|---|
+| Real playback in Chromium with three Piper recordings | The movement matched the volume of the file (correlation 0.88 to 0.92) with a delay of 30 ms. Shifted by one second, it was 0.24 at most |
+| Mouse, real clicks, arrow keys, stop, ending, opening and closing 25 times | 18 of 18 checks passed (including the three recordings and the frame rate). Nothing was moved, and no listeners or page elements were left over |
+| Frame rate in Chromium at 1440 x 900 (idle, thinking, working) | 60 frames per second. Firefox 161: also about 60 (idle only) |
+| Without a graphics card (software) | About 31 frames per second at the lowest quality. Reduced motion: 12. Losing the graphics context: drawing continued afterwards |
+| 14 window sizes from 320 x 568 to 3440 x 1440 | The Orb was never cut off. On very small phones, the page scrolls as a whole |
+| **Real server:** a throwaway installation of `0.7.8-dev.1` with the new files, Chromium, a real Piper voice and a local Qwen model | 9 of 9 checks passed, including the Content Security Policy |
+
+**Not checked:** real phones and tablets (only their window sizes), Safari, weaker graphics cards, long runs over hours, the delay
+of Bluetooth speakers, screen readers, and the speakers themselves: the playback ran without sound output.
+
 ## Known limits
 
 - Cancelling cannot recognize every process of a task: for example, processes that clear or overwrite their environment
@@ -159,7 +188,7 @@ The order can change, and there are no dates. Security, privacy and local models
 
 1. **Before a release of 0.7.8:** install the test images in an LXC, open security points, updates and going back
    (the test images are published, see above)
-2. **Premium Orb** and a simpler conversation view
+2. **New Orb** and a simpler conversation view: implemented (see above). Next: the maintainer looks at it, then new test images
 3. **Secure voice control in the browser.** Until then the microphone stays off in the admin panel
 4. **Sign in with ChatGPT**, only if OpenAI officially supports it for an app like NuOrb
 5. **Android:** control tasks reliably and use less battery
