@@ -4,7 +4,9 @@
 # Alpine: kleinstes gepflegtes Squid-Paket. Digest (Index, amd64/arm64) gepinnt am 29.11.2026.
 ARG BASE_IMAGE=alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 FROM ${BASE_IMAGE}
-RUN apk add --no-cache squid \
+# Erst die Pakete des gepinnten Basis-Images aktualisieren: Sonst bleiben dessen inzwischen behobene Lücken im Image.
+RUN apk upgrade --no-cache \
+ && apk add --no-cache squid \
  && rm -f /etc/squid/squid.conf.default /etc/squid/*.default \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} +
 COPY squid.conf /etc/squid/squid.conf
