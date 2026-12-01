@@ -96,7 +96,7 @@ def ask(app, text: str) -> tuple[str, list, dict]:
             if ev.get("event") in ("run.failed", "run.cancelled"):
                 answer = "FEHLER " + str(ev)[:300]
                 break
-    return answer, events, r if isinstance(r, dict) else {}
+    return answer, events, {**(r if isinstance(r, dict) else {}), "http": st}
 
 
 def ask_card(app, text: str, choice: str) -> tuple[str, list]:
@@ -132,6 +132,34 @@ def ask_ok(app, text: str, tries: int = 6) -> str:
             return ans
         time.sleep(5)
     return ans
+
+
+def mock_saw(port: int, mark: str) -> bool:
+    """Kam eine Chat-Anfrage mit diesem Text bei genau diesem Mock an? Andere Anfragen (etwa /api/show) zählen nicht."""
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/mock/seen", timeout=5) as r:
+        return any(mark in t for t in json.loads(r.read())["texts"])
+
+
+def ask_moved(app, port: int, sec: float = 90) -> tuple[bool, str]:
+    """Nach einem Adresswechsel: Beantwortet das Modell an der neuen Adresse die Frage? Liefert (ja, Verlauf).
+
+    Hermes startet dabei neu (in der CI etwa 10 s). /api/status kann bis zu 3 s lang noch den alten Stand zeigen, und
+    /api/ask meldet solange 503. Nur dann (502, 503) geht es bis zu sec Sekunden weiter, jede andere Ablehnung ist ein
+    Fehler. Angenommene Fragen: Direkt nach dem Umstellen kann eine noch an die alte Adresse gehen, darum höchstens
+    drei. Kam die Frage an der neuen Adresse an, zählt ihre Antwort: leer oder FEHLER wird nie wiederholt."""
+    log, accepted, end = [], 0, time.monotonic() + sec
+    while True:
+        mark = "Kennung-" + secrets.token_hex(4)
+        ans, _, r = ask(app, f"Wie spät ist es? {mark}")
+        time.sleep(0.5)
+        seen, http = mock_saw(port, mark), r.get("http")
+        log.append(f"HTTP {http}, {'angekommen' if seen else 'nicht angekommen'}, Antwort={ans[:60]!r}")
+        if seen:
+            return http == 200 and bool(ans) and not ans.startswith("FEHLER"), " | ".join(log)
+        accepted += http == 200
+        if http not in (200, 502, 503) or accepted >= 3 or time.monotonic() >= end:
+            return False, " | ".join(log)
+        time.sleep(3)
 
 
 def mock_missing(port: int = 18434) -> int:
@@ -377,21 +405,8 @@ def main() -> int:
         check("Neue Ollama-Adresse gespeichert (eine Quelle für Einrichtung und Verwaltung)",
               st == 200 and setup1.get("ollama_url") == f"http://127.0.0.1:{port2}", f"{st} {setup1.get('ollama_url')} {str(d)[:80]}")
         s = wait_brain(app, True)
-        n0 = log2.read_text().count("POST")
-        # Hermes liest config.yaml pro Runde neu. Direkt nach dem Umstellen kann die erste Frage noch an die alte
-        # Adresse gehen (in der CI einmal gesehen). Darum bis zu drei Versuche; ein Fehler ist nur, wenn die neue
-        # Adresse nie eine Anfrage bekommt.
-        ans2, versuche = "", 0
-        while versuche < 3:
-            versuche += 1
-            ans2, ev2, _ = ask(app, "Wie spät ist es?")
-            time.sleep(0.5)
-            if log2.read_text().count("POST") > n0:
-                break
-            time.sleep(3)
-        n1 = log2.read_text().count("POST")
-        check("Gehirn nutzt die neue Adresse", bool(ans2) and not ans2.startswith("FEHLER") and n1 > n0,
-              f"brain_ok={s.get('brain_ok')} Anfragen an :{port2}: {n1 - n0} nach {versuche} Versuch(en) Antwort={ans2[:60]!r}")
+        moved, verlauf = ask_moved(app, port2)
+        check("Gehirn nutzt die neue Adresse", moved, f"brain_ok={s.get('brain_ok')} Adresse :{port2}: {verlauf}")
     finally:
         mock2.terminate()
         st, d = adm.req("POST", "/api/setup/apply", {"mode": "local", "ollama_url": old_url, "ollama_model": model,
