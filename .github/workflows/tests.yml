@@ -75,13 +75,14 @@ jobs:
   migration:
     # Update 0.7.7 -> 0.7.8 with a real old state (rollback included) and with a forged old folder.
     # Needs the published 0.7.7 image (docker pull) and the tag v0.7.7, so only on main, on tags and by hand.
-    # Optional: a failure is reported but does not fail the run.
+    # By hand, a failure fails the run. docker.yml calls this workflow, so it also stops the publication of test images.
+    # On main and on tags, a failure is only reported and does not fail the run.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    continue-on-error: true
+    continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:

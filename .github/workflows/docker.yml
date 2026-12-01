@@ -1,9 +1,11 @@
 # Gehört ins öffentliche Repo nach .github/workflows/docker.yml (Build-Kontext: docker/).
-# Baut die drei Images einer Version für amd64 und arm64: nuorb, nuorb-sandbox und nuorb-egress (Coding, optional).
+# Baut die drei Images einer Version: nuorb, nuorb-sandbox und nuorb-egress (Coding, optional). Für amd64 und arm64,
+# Entwicklungsversionen (-dev.N) nur für amd64.
 # Alle drei haben immer dasselbe Tag, install.sh installiert sie zusammen. Ziele: ghcr.io/anarki-lnx und docker.io/anarkilnx.
 #   Git-Tag vX.Y.Z          Tag X.Y.Z und latest
 #   Git-Tag vX.Y.Z-irgendwas  nur das Tag X.Y.Z-irgendwas, nie latest
-#   von Hand (dev_version)  nur das Tag X.Y.Z-dev.N, nie latest (Testimages für install.sh --image-version)
+#   von Hand (dev_version)  nur das Tag X.Y.Z-dev.N, nie latest (Testimages für install.sh --image-version). Hier stoppt
+#                           auch ein fehlgeschlagener Migrationstest die Veröffentlichung (tests.yml)
 # Ein vorhandenes Versions-Tag wird nie überschrieben. Erst sind alle drei geprüft, dann wird veröffentlicht, nuorb zuletzt.
 name: docker
 on:
@@ -56,7 +58,10 @@ jobs:
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::invalid version $v"; exit 1; }
             if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then latest=true; else latest=false; fi
           fi
+          # arm64 is not tested for development versions: never publish it for X.Y.Z-dev.N, no matter how the run started
+          if [[ "$v" =~ -dev\.[0-9]+$ ]]; then platforms=linux/amd64; else platforms=linux/amd64,linux/arm64; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
           for image in nuorb nuorb-sandbox nuorb-egress; do
             {
               echo "${image#nuorb-}<<EOF"
@@ -180,7 +185,7 @@ jobs:
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
         with:
           context: docker/sandbox
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ steps.v.outputs.platforms }}
           push: true
           tags: ${{ steps.v.outputs.sandbox }}
           labels: |
@@ -199,7 +204,7 @@ jobs:
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
         with:
           context: docker/sandbox/egress
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ steps.v.outputs.platforms }}
           push: true
           tags: ${{ steps.v.outputs.egress }}
           labels: |
@@ -218,7 +223,7 @@ jobs:
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
         with:
           context: docker
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ steps.v.outputs.platforms }}
           push: true
           tags: ${{ steps.v.outputs.nuorb }}
           labels: |

@@ -472,7 +472,12 @@ class Zusammen(unittest.TestCase):
         d = (REPO / ".github/workflows/docker.yml").read_text()
         for n in ("nuorb", "nuorb-sandbox", "nuorb-egress"):
             self.assertIn(f"subject-name: ghcr.io/anarki-lnx/{n}\n", d)
-        self.assertEqual(d.count("platforms: linux/amd64,linux/arm64"), 3)
+        # veröffentlicht wird nur mit der Plattformliste aus dem Versionsschritt (test_version_und_latest_im_workflow)
+        schritte = d.split("\n      - ")
+        for n in ("sandbox", "egress", "nuorb"):
+            schritt = next(x for x in schritte if x.startswith(f"id: push_{n}\n"))
+            self.assertIn("\n          platforms: ${{ steps.v.outputs.platforms }}\n          push: true\n", schritt)
+        self.assertEqual((d.count("push: true"), d.count("platforms: linux/amd64\n"), d.count("platforms:")), (3, 3, 6))
         self.assertEqual(d.count("severity-cutoff: critical"), 3)
         self.assertGreater(d.index("id: push_nuorb"), d.index("id: push_egress"), "NuOrb zuletzt")
         self.assertGreater(d.index("id: push_sandbox"), d.rindex("severity-cutoff: critical"), "erst alles prüfen")
@@ -486,6 +491,7 @@ class Zusammen(unittest.TestCase):
         d = Path(temp_ordner("wf"))
         for ereignis, name, dev, erwartet, latest in (
                 ("push", "v0.7.8", "", "0.7.8", True), ("push", "v0.7.8-rc.1", "", "0.7.8-rc.1", False),
+                ("push", "v0.7.8-dev.1", "", "0.7.8-dev.1", False),
                 ("workflow_dispatch", "work-next", "0.7.8-dev.1", "0.7.8-dev.1", False), ("workflow_dispatch", "main", "0.7.8", None, False),
                 ("workflow_dispatch", "main", "latest", None, False), ("push", "vkaputt", "", None, False)):
             with self.subTest(name=name, dev=dev):
@@ -502,6 +508,25 @@ class Zusammen(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(text.count(f":{erwartet}\n"), 6)
                 self.assertEqual(text.count(":latest"), 6 if latest else 0)
+                plattformen = "linux/amd64" if "-dev." in erwartet else "linux/amd64,linux/arm64"
+                self.assertEqual([z for z in text.splitlines() if z.startswith("platforms=")], ["platforms=" + plattformen])
+
+    def test_testimages_nur_nach_allen_pruefungen(self):
+        """Von Hand gestartet stoppt jeder rote Test die Veröffentlichung, auch die Migration. Ein Push veröffentlicht nie."""
+        if REPO is None:
+            self.skipTest("Workflows nur im öffentlichen Repo")
+        d = (REPO / ".github/workflows/docker.yml").read_text()
+        self.assertIn('on:\n  push:\n    tags: ["v*"]\n  workflow_dispatch:\n', d)
+        self.assertNotIn("branches:", d)
+        self.assertIn("  tests:\n    uses: ./.github/workflows/tests.yml\n  image:\n    needs: tests\n    runs-on:", d)
+        t = (REPO / ".github/workflows/tests.yml").read_text()
+        self.assertEqual([z.strip() for z in t.splitlines() if z.strip().startswith("continue-on-error:")],
+                         ["continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}"])
+        self.assertNotIn("continue-on-error", d)
+        migration = t[t.index("\n  migration:\n"):]
+        self.assertIn("github.event_name == 'workflow_dispatch' ||", migration)
+        e2e = t[t.index("\n  e2e:\n"):t.index("\n  migration:\n")]
+        self.assertIn("if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')", e2e)
 
 
 if __name__ == "__main__":
