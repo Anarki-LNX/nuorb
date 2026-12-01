@@ -145,14 +145,48 @@ layout_get() {   # Feld $1 aus /opt/nuorb-state/.layout (JSON) als Text
     'import json,sys; v=json.load(sys.stdin).get(sys.argv[1]); print(v if isinstance(v,str) else json.dumps(v))' "$1"
 }
 mig_py() { python3 tools/mig-e2e.py "$@"; }
+# sec-e2e-files.sh prüft den Prozess stt_router.py. Den startet start-stt erst nach dem Modell-Download (~530 MB bei
+# leerem Modell-Volume). /health antwortet erst, wenn er das Modell geladen hat. „ready“ in models-status.json und der
+# Healthcheck des Containers sagen darüber nichts. Höchstens MIG_STT_SEC Sekunden, auch wenn eine Abfrage hängt.
+MIG_STT_SEC=600   # wie beim Warten auf die Modelle in ci-e2e.sh
+stt_probe() {   # gibt BEREIT aus, sonst den Grund. pgrep sucht die ganze Befehlszeile aus start-stt: Ein Teil davon
+  # stünde auch in der Befehlszeile dieser Abfrage, und sie fände sich selbst
+  timeout -k 2 "$1" docker exec -u hermes nuorb-test sh -c '
+    pgrep -u hermes -f "^/opt/nuorb/venv/bin/python -I /opt/nuorb/stt/stt_router\.py$" >/dev/null || { echo "Prozess stt_router.py fehlt"; exit; }
+    case "$(curl -fs --noproxy "*" -m 5 "http://127.0.0.1:${STT_ROUTER_PORT:-8178}/health")" in
+      *"\"ok\": true"*) echo BEREIT ;; *) echo "stt_router.py läuft, /health antwortet nicht" ;; esac' 2>/dev/null
+}
+wait_stt() {   # 0: bereit. Sonst 1 nach Ablauf der Zeit, der letzte Grund steht in STT_INFO
+  local end=$((SECONDS + MIG_STT_SEC)) left
+  while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
+    [ "$left" -le 15 ] || left=15
+    STT_INFO=$(stt_probe "$left") || STT_INFO="keine Antwort aus dem Container"
+    [ "$STT_INFO" != BEREIT ] || return 0
+    sleep 2
+  done
+  STT_INFO="${STT_INFO:-keine Antwort aus dem Container}; Modelle: $(timeout -k 2 10 docker exec -u hermes nuorb-test \
+    cat /opt/nuorb-state/hermes/models-status.json 2>/dev/null | tr '\n' ' ' | head -c 300 || true)"
+  return 1
+}
+sec_failed() {   # sec_failed SKRIPT LOG: fehlgeschlagene Einzelprüfungen mit Abschnitt, sonst die letzten Zeilen.
+  # Jede Zeile beginnt mit festem Text, damit GitHub keine davon als Befehl (::…) liest.
+  awk -v s="$1" '/^== /{a = substr($0, 4)}
+    /^ *(FEHLER|FAIL|KONFLIKT) /{sub(/^ *(FEHLER|FAIL) +/, ""); print "  fehlgeschlagen: " s " [" a "] " $0; n++}
+    END {exit !n}' "$2" || tail -n 15 -- "$2" | while IFS= read -r l; do echo "  Ende von $1: $l"; done
+}
 sec_check() {   # sec_check SKRIPT LOG: Exit 96 (UNVOLLSTÄNDIG, z. B. ohne Overlay) ist weder bestanden noch ein FAIL
   local rc=0 erg=0
+  if ! wait_stt; then
+    fail "$1 nach Migration: NICHT AUSGEFÜHRT, Spracherkennung nach $MIG_STT_SEC s nicht bereit ($STT_INFO)"
+    return 0
+  fi
   bash "tools/$1" nuorb-test > "$2" 2>&1 || rc=$?
   er_pruefe "$1" "$rc" "$2" || erg=$?
   case "$erg" in
     0) ok "$1 nach Migration" ;;
     96) echo "SKIP $1 nach Migration: keine Fehler, aber unvollständig (siehe $2)"; SKIPS=$((SKIPS + 1)) ;;
-    *) fail "$1 nach Migration: Exit $rc (siehe $2)" ;;
+    *) fail "$1 nach Migration: Exit $rc (siehe $2)"
+       sec_failed "$1" "$2" ;;
   esac
 }
 mig_finish() {   # Exit wie sec-e2e-lib.sh: 0 bestanden, 1..95 Zahl der FAIL, 96 UNVOLLSTÄNDIG

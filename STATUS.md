@@ -39,7 +39,7 @@ Practical tests so far: **amd64 only**, Docker 29, a local Qwen model with Ollam
 
 | Way | Status | Tried in practice |
 |---|---|---|
-| **Docker with published images** (`install.sh`) | v0.7.7 published. 0.7.8: **no images published**, neither on GitHub nor on Docker Hub. `nuorb-sandbox` and `nuorb-egress` do not exist there yet | 0.7.8 installed and updated from a **local** registry, with a copy of the release server and the origin check switched off for this test only. Without it, unverified files and images were rejected. The real check was tested with v0.7.7 (GitHub and Docker Hub). **Not tested:** downloading 0.7.8 images |
+| **Docker with published images** (`install.sh`) | v0.7.7 published. 0.7.8: **no images published**, neither on GitHub nor on Docker Hub. On Docker Hub, `nuorb-sandbox` and `nuorb-egress` exist but are empty. On GitHub, they do not exist yet. Development versions such as `0.7.8-dev.1` are set up to be published for amd64 only | 0.7.8 installed and updated from a **local** registry, with a copy of the release server and the origin check switched off for this test only. Without it, unverified files and images were rejected. The real check was tested with v0.7.7 (GitHub and Docker Hub). **Not tested:** downloading 0.7.8 images |
 | **Docker, built from source** (`install.sh --build`) | Implemented (0.7.8) | New installation, restart, new containers, update and one manual rollback |
 | **Docker Compose by hand** | Implemented, without coding | Not with 0.7.8 as a new installation |
 | **Proxmox LXC** (script and template, amd64) | Implemented, adapted for 0.7.8 | **No.** The 0.7.8 scripts only ran against imitated Proxmox commands. The template was not built |
@@ -57,7 +57,7 @@ The table shows different kinds of checks. **Please do not add the numbers up.**
 
 | Kind of check | Result (local, amd64, 1 December 2026) |
 |---|---|
-| **Automated tests** (unit tests and tests with imitated services) | 2,106 run, of which 15 were skipped, 0 failed (Python 3.11). They include the tests of the installer and 16 new tests for cancelling |
+| **Automated tests** (unit tests and tests with imitated services) | 2,106 run, of which 15 were skipped, 0 failed (Python 3.11). They include the tests of the installer and 16 new tests for cancelling. Five tests were added later: one for publishing development images and four for the migration test. They passed, but the full local run was not repeated with all of them. The current numbers are on the Actions page |
 | **Deliberate errors in cancelling** | 23 of 23 errors put into the cancelling code were found by these tests. This checks the tests, it is not 23 more product tests |
 | **Cancelling tasks** (real Hermes and processes, mock model) | 72 checks passed in the NuOrb container, 18 in the sandbox and 9 in a separate run with a paused sandbox, 0 failed. Some setup checks are part of both sandbox runs |
 | **Cancelling under load** (the cancelling code itself in both containers, 170 runs each) | Processes that start another one and then end, either once (85 runs) or again and again (85 runs). The old code reported the end too early in 81 runs, the new code in 0. The test programs were not started by a task |
@@ -73,7 +73,8 @@ One update test failed at first: some files in an image could not be executed. T
 permissions, and the repeated update passed. The test results of the public repository are on the
 [Actions page](https://github.com/Anarki-LNX/nuorb/actions?query=branch%3Awork-next). A push to `work-next` runs the automated
 tests, the linters and a check for known vulnerabilities in the Python packages. It does **not** run the Docker end-to-end
-test or the migration test.
+test or the migration test. Both run when
+started by hand or for a release. The end-to-end test also runs for pull requests, and the migration test on `main`.
 
 The other rows (new installation, restart, updates, rollback, Proxmox) are from before the fix for cancelling. They were not
 repeated with it.
@@ -85,6 +86,23 @@ test failed (2,072 passed, 1 failed, 17 skipped). After a task was cancelled, on
   report the end too early. This affected both the NuOrb container and the coding sandbox. A new test shows this every time with
   the old code and passes with the new code.
 - **Likely, but not proven:** This also caused the failure in CI. It fits, but the CI log does not show the exact order of events.
+
+**Failed migration test and fix:** In the [first full run started by hand (commit `e8398ab`)](https://github.com/Anarki-LNX/nuorb/actions/runs/46688330735),
+the update test from v0.7.7 to 0.7.8 failed. All other jobs passed. The end-to-end test left out three sections that need the
+coding sandbox (5c, 5d and 13). If the migration test fails in a run started by hand, no development images are published.
+
+- **Cause:** In a local repeat with an empty model folder, two security checks failed because the speech recognition was not
+  running yet. Its model was still being downloaded. The CI log does not name the two checks, so it is very likely, but not
+  proven, that they were the same ones.
+- **Fix in the test:** It now waits up to 10 minutes until the speech recognition answers. If it does not, the test fails. The log
+  now names every failed check. The security checks and NuOrb itself were not changed.
+- **Two local runs with the final fix:** One had no errors but was incomplete (without 5c, 5d and 13). **The other failed** on a
+  different check: one process of the user `hermes` could not be read. The two original checks passed in both runs, and so did
+  the checks for the update, for going back to v0.7.7 and for updating again.
+- **Still open:** The cause of the second error is not proven. A process that was just ending may have caused it. A measuring
+  script that was running at the time started such processes, and NuOrb itself might do so too. The check was not made less strict, so
+  this error can come back and would fail the test.
+- The larger rollback test is not part of the automated tests and has still not passed.
 
 ## Known limits
 

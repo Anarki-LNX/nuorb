@@ -39,7 +39,7 @@ Praktische Prüfungen gab es bisher **nur auf amd64**, mit Docker 29 und einem l
 
 | Weg | Stand | Praktisch geprüft |
 |---|---|---|
-| **Docker mit fertigen Images** (`install.sh`) | v0.7.7 ist veröffentlicht. Für 0.7.8 sind **keine Images veröffentlicht**, weder auf GitHub noch auf Docker Hub. `nuorb-sandbox` und `nuorb-egress` gibt es dort noch gar nicht | 0.7.8 aus einer **lokalen** Registry installiert und aktualisiert, mit nachgebautem Release-Server. Die Herkunftsprüfung war nur für diesen Test abgeschaltet. Mit ihr wurden ungeprüfte Dateien und Images abgelehnt. Die echte Prüfung wurde mit v0.7.7 getestet (GitHub und Docker Hub). **Nicht geprüft:** ein Download von 0.7.8-Images |
+| **Docker mit fertigen Images** (`install.sh`) | v0.7.7 ist veröffentlicht. Für 0.7.8 sind **keine Images veröffentlicht**, weder auf GitHub noch auf Docker Hub. Auf Docker Hub gibt es `nuorb-sandbox` und `nuorb-egress`, sie sind aber leer. Auf GitHub gibt es sie noch nicht. Entwicklungsversionen wie `0.7.8-dev.1` sollen nur für amd64 veröffentlicht werden | 0.7.8 aus einer **lokalen** Registry installiert und aktualisiert, mit nachgebautem Release-Server. Die Herkunftsprüfung war nur für diesen Test abgeschaltet. Mit ihr wurden ungeprüfte Dateien und Images abgelehnt. Die echte Prüfung wurde mit v0.7.7 getestet (GitHub und Docker Hub). **Nicht geprüft:** ein Download von 0.7.8-Images |
 | **Docker, aus dem Quellcode gebaut** (`install.sh --build`) | Umgesetzt (0.7.8) | Neuinstallation, Neustart, neue Container, Update und ein Rollback von Hand |
 | **Docker Compose von Hand** | Umgesetzt, ohne Coding | Mit 0.7.8 nicht als Neuinstallation |
 | **Proxmox-LXC** (Skript und Template, amd64) | Umgesetzt, für 0.7.8 angepasst | **Nein.** Die Skripte von 0.7.8 liefen nur mit nachgebauten Proxmox-Befehlen. Das Template wurde nicht gebaut |
@@ -58,7 +58,7 @@ Die Tabelle zeigt verschiedene Arten von Prüfungen. **Bitte zähle die Zahlen n
 
 | Art der Prüfung | Ergebnis (lokal, amd64, 1. Dezember 2026) |
 |---|---|
-| **Automatische Tests** (Unit-Tests und Tests mit nachgebauten Diensten) | 2106 gelaufen, davon 15 übersprungen, 0 fehlgeschlagen (Python 3.11). Darin sind die Tests des Installers und 16 neue Tests zum Abbruch enthalten |
+| **Automatische Tests** (Unit-Tests und Tests mit nachgebauten Diensten) | 2106 gelaufen, davon 15 übersprungen, 0 fehlgeschlagen (Python 3.11). Darin sind die Tests des Installers und 16 neue Tests zum Abbruch enthalten. Später kamen fünf Tests dazu: einer für die Veröffentlichung von Entwicklungsimages und vier für den Migrationstest. Sie haben bestanden, der volle lokale Lauf wurde aber nicht mit allen wiederholt. Die aktuellen Zahlen stehen auf der Actions-Seite |
 | **Absichtlich eingebaute Fehler beim Abbruch** | Diese Tests fanden 23 von 23 Fehlern, die in den Code für den Abbruch eingebaut wurden. Das prüft die Tests selbst und zählt nicht als 23 weitere Produkttests |
 | **Aufgaben abbrechen** (echtes Hermes und echte Prozesse, Mock-Modell) | 72 Prüfungen im NuOrb-Container bestanden, 18 in der Sandbox und 9 in einem eigenen Lauf mit angehaltener Sandbox, 0 Fehler. Einige Prüfungen der Einrichtung kommen in beiden Sandbox-Läufen vor |
 | **Abbruch unter Last** (der Code für den Abbruch selbst in beiden Containern, je 170 Durchgänge) | Prozesse, die einen weiteren starten und dann enden, entweder einmal (85 Durchgänge) oder immer wieder (85 Durchgänge). Der alte Code meldete das Ende in 81 Durchgängen zu früh, der neue in 0. Die Testprogramme wurden nicht von einer Aufgabe gestartet |
@@ -74,7 +74,8 @@ Ein Update-Test schlug zuerst fehl, weil sich einige Dateien im Image nicht ausf
 diese Rechte jetzt selbst, und das wiederholte Update hat bestanden. Die Testergebnisse des öffentlichen Repositorys stehen auf der
 [Actions-Seite](https://github.com/Anarki-LNX/nuorb/actions?query=branch%3Awork-next). Ein Push auf `work-next` startet die
 automatischen Tests, die Linter und eine Prüfung der Python-Pakete auf bekannte Sicherheitslücken. Der Ende-zu-Ende-Test mit
-Docker und der Migrationstest laufen dabei **nicht**.
+Docker und der Migrationstest laufen dabei **nicht**. Beide laufen, wenn sie von Hand gestartet werden, und für ein Release. Der
+Ende-zu-Ende-Test läuft auch bei Pull Requests, der Migrationstest auch auf `main`.
 
 Die übrigen Zeilen (Neuinstallation, Neustart, Updates, Rollback, Proxmox) stammen aus der Zeit vor der Korrektur des
 Abbruchs. Sie wurden damit nicht wiederholt.
@@ -88,6 +89,25 @@ ihrer Prozesse.
   das mit dem alten Code jedes Mal und besteht mit dem neuen.
 - **Wahrscheinlich, aber nicht bewiesen:** Das war auch der Grund für den Fehler in der CI. Es passt dazu, aber das CI-Log zeigt
   den genauen Ablauf nicht.
+
+**Fehlgeschlagener Migrationstest und Korrektur:** Im [ersten vollständigen, von Hand gestarteten Lauf (Commit `e8398ab`)](https://github.com/Anarki-LNX/nuorb/actions/runs/46688330735)
+ist der Test für das Update von v0.7.7 auf 0.7.8 fehlgeschlagen. Alle anderen Jobs haben bestanden. Der Ende-zu-Ende-Test hat drei
+Abschnitte ausgelassen, die die Coding-Sandbox brauchen (5c, 5d und 13). Schlägt der Migrationstest in einem von Hand
+gestarteten Lauf fehl, werden keine Entwicklungsimages veröffentlicht.
+
+- **Ursache:** In einer lokalen Wiederholung mit leerem Modellordner schlugen zwei Sicherheitsprüfungen fehl, weil die
+  Spracherkennung noch nicht lief. Ihr Modell wurde noch heruntergeladen. Das CI-Log nennt die beiden Prüfungen nicht. Dass es
+  dieselben waren, ist deshalb sehr wahrscheinlich, aber nicht bewiesen.
+- **Korrektur im Test:** Er wartet jetzt bis zu 10 Minuten, bis die Spracherkennung antwortet. Tut sie das nicht, schlägt der Test
+  fehl. Das Log nennt jetzt jede fehlgeschlagene Prüfung. Die Sicherheitsprüfungen und NuOrb selbst sind unverändert.
+- **Zwei lokale Läufe mit der endgültigen Korrektur:** Einer hatte keine Fehler, war aber unvollständig (ohne 5c, 5d und 13).
+  **Der andere ist fehlgeschlagen**, an einer anderen Prüfung: Ein Prozess des Benutzers `hermes` war nicht lesbar. Die beiden
+  ursprünglichen Prüfungen haben in beiden Läufen bestanden, ebenso die Prüfungen zum Update, zum Weg zurück auf v0.7.7 und zum
+  erneuten Update.
+- **Noch offen:** Die Ursache des zweiten Fehlers ist nicht bewiesen. Vielleicht war es ein Prozess, der gerade endete. Ein
+  Messskript, das dabei mitlief, startete solche Prozesse. Auch NuOrb selbst könnte das tun. Die Prüfung ist
+  genauso streng wie vorher. Der Fehler kann also wieder auftreten, und der Test würde dann fehlschlagen.
+- Der größere Rollback-Test gehört nicht zu den automatischen Tests und hat weiterhin nicht bestanden.
 
 ## Bekannte Grenzen
 

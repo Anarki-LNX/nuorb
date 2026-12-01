@@ -14,8 +14,8 @@ import _ersatz
 from _lade import DOCKER, temp_ordner
 
 T = temp_ordner("ci-volumes")
-WERKZEUGE = _ersatz.werkzeuge(*"""basename bash cat chmod cp cut date dirname env grep head ls mkdir mktemp printf python3 rm
-    sed seq sh tail tee tr true""".split()) if shutil.which("bash") else None
+WERKZEUGE = _ersatz.werkzeuge(*"""awk basename bash cat chmod cp cut date dirname env grep head ls mkdir mktemp printf python3 rm
+    sed seq sh tail tee timeout tr true""".split()) if shutil.which("bash") else None
 
 # Volumes: Datei v/<name> mit dem Label. Container: c/<name> mit dem Projekt. „compose down -v“ verhält sich wie Compose:
 # external bleibt, alles andere wird gelöscht.
@@ -33,7 +33,9 @@ case "$1 ${2:-}" in
       *" config --format json") cat "$FAKE/config.json" ;;
       *" down"*-v*|*" down"*--volumes*) echo VERBOTEN >> "$FAKE/aufrufe"; rm -f "$FAKE"/v/* ;;
     esac ;;
-  "exec "*) case "$*" in *models-status*) echo '"state": "ready"' ;; *) echo ABCD ;; esac ;;
+  "exec "*) case "$*" in *stt_router*) [ -z "${F_HAENGT:-}" ] || exec tail -f /dev/null
+      exec sh -c "${@: -1}" ;;      # die echte Abfrage, mit Ersatz für pgrep und curl
+    *models-status*) echo '"state": "ready"' ;; *) echo ABCD ;; esac ;;
 esac
 exit 0
 """
@@ -231,6 +233,81 @@ class EigeneVolumes(unittest.TestCase):
         (self.f / "c/nuorb-test").unlink()
         r = self.lauf("mig-e2e.sh", F_MIG="2")
         self.assertEqual((r.returncode, len(self.volumes())), (2, 4), r.stderr)
+
+    def bereitschaft(self, ab, *, stt_sek=600, sec=None, **env):
+        """sec_check mit der echten Abfrage. Der Dienst startet verzögert, gezählt in Abfragen: Bis „ab - 2“ fehlt der
+        Prozess (Download), bei „ab - 1“ läuft er, lädt aber noch das Modell, ab „ab“ antwortet er. 0: nie.
+        Wie auf GitHub meldet die Dateiprüfung die zwei bekannten Fehler, wenn sie zu früh startet. Der Ersatz für pgrep
+        sucht wie das echte auch in der Befehlszeile der Shell, die ihn aufruft: Die Abfrage darf sich nie selbst finden."""
+        (self.f / "abfragen").write_text("")
+        bereit = f'n=$(cat "$FAKE/abfragen" | tr -d "\\n" | head -c 999); n=${{#n}}; ab={ab}\n'
+        (self.f / "bin/pgrep").write_text(
+            "#!/bin/sh\n" 'printf x >> "$FAKE/abfragen"\n' + bereit
+            + 'for muster; do :; done\n{ tr "\\000\\n" "  " < /proc/$PPID/cmdline | sed "s/ $//"; echo\n'
+            '  [ "$ab" = 0 ] || [ "$n" -lt $((ab - 1)) ] || echo "/opt/nuorb/venv/bin/python -I /opt/nuorb/stt/stt_router.py"\n'
+            '} | grep -E -- "$muster"\n')
+        (self.f / "bin/curl").write_text(
+            "#!/bin/sh\n" 'case "$*" in *:19178/health*) ;; *) echo -n 200; exit ;; esac\n' + bereit
+            + '[ "$ab" != 0 ] && [ "$n" -ge "$ab" ] || exit 7\necho \'{"ok": true, "pc": false}\'\n')
+        (self.f / "bin/pgrep").chmod(0o755)
+        (self.d / "tools/sec-e2e-files.sh").write_text(sec or (
+            'echo "$0" >> "$FAKE/sec"\n' + bereit + 'echo "== 5. Prozesse: Benutzer und Fähigkeiten"; echo "  ok    anderes"\n'
+            'if [ "$ab" = 0 ] || [ "$n" -lt "$ab" ]; then\n'
+            '  echo "  FEHLER Prozess stt_router.py nicht gefunden (Benutzer und Fähigkeiten nicht geprüft)"\n'
+            '  echo "== 6. Geheimnisse in Umgebungen"\n'
+            '  echo "  FEHLER stt_router.py: Umgebung nicht lesbar (Prüfung unmöglich)"\n'
+            '  echo "E2E-ERGEBNIS sec-e2e-files.sh 2 skip=-"; exit 2\nfi\necho "E2E-ERGEBNIS sec-e2e-files.sh 0 skip=-"\n'))
+        lib = self.d / "tools/mig-e2e-lib.sh"
+        text = (DOCKER / "tools/mig-e2e-lib.sh").read_text()
+        lib.write_text(text.replace("\nMIG_STT_SEC=600 ", f"\nMIG_STT_SEC={stt_sek} "))
+        (self.d / "tools/mig-e2e.sh").write_text(
+            'MIG_VOL=nuorb-mig\n. "$(dirname "$0")/mig-e2e-lib.sh"\nsec_check sec-e2e-files.sh "$MIG_WORK/sec-files.log"\n'
+            'echo "weiter mit Rollback"\nmig_finish Kurz\n')
+        r = self.lauf("mig-e2e.sh", STT_ROUTER_PORT="19178", **env)
+        return r, (self.f / "sec").exists()
+
+    def test_migration_wartet_auf_modell_und_dienst(self):
+        for ab in (1, 2, 7):             # sofort bereit, einmal nur der Prozess, langer Download
+            with self.subTest(ab=ab):
+                r, gestartet = self.bereitschaft(ab)
+                self.assertEqual((r.returncode, gestartet), (0, True), r.stdout + r.stderr)
+                self.assertEqual(len((self.f / "abfragen").read_text()), ab, "Prüfung genau nach der ersten bereiten Abfrage")
+                self.assertIn("OK   sec-e2e-files.sh nach Migration", r.stdout)
+                self.assertNotIn("FEHLER", r.stdout)
+
+    def test_migration_scheitert_klar_ohne_bereiten_dienst(self):
+        for name, ab, env in (("Download endet nie", 0, {}), ("Abfrage hängt", 1, {"F_HAENGT": "1"})):
+            with self.subTest(name):
+                r, gestartet = self.bereitschaft(ab, stt_sek=1, **env)
+                self.assertEqual((r.returncode, gestartet), (1, False), r.stdout + r.stderr)
+                zeile = next(z for z in r.stdout.splitlines() if z.startswith("FAIL"))
+                self.assertIn("FAIL sec-e2e-files.sh nach Migration: NICHT AUSGEFÜHRT, Spracherkennung nach 1 s nicht bereit", zeile)
+                self.assertIn("keine Antwort" if env else "Prozess stt_router.py fehlt", zeile)
+                self.assertIn('Modelle: "state": "ready"', zeile, "ready in der Statusdatei reicht nicht")
+                self.assertIn("weiter mit Rollback", r.stdout)
+                self.assertIn("1 Prüfung(en) fehlgeschlagen", r.stdout)
+
+    def test_migration_nennt_laufenden_dienst_ohne_antwort(self):
+        r, gestartet = self.bereitschaft(10**6, stt_sek=1)
+        (self.f / "bin/pgrep").write_text("#!/bin/sh\necho 42\n")
+        r = self.lauf("mig-e2e.sh", STT_ROUTER_PORT="19178")
+        self.assertEqual((r.returncode, (self.f / "sec").exists()), (1, False), r.stdout + r.stderr)
+        self.assertIn("stt_router.py läuft, /health antwortet nicht", r.stdout)
+
+    def test_migration_nennt_fehlgeschlagene_einzelpruefungen(self):
+        kopf = "echo '== 5. Prozesse'; echo '  ok    gut'; echo '  FEHLER Prozess x fehlt'; echo '== 9. Policy'; echo 'OK   gut'\n"
+        ende = "echo 'E2E-ERGEBNIS sec-e2e-files.sh 2 skip=-'; exit 2\n"
+        r, _ = self.bereitschaft(1, sec=kopf + "echo 'FAIL Regel y: offen'; echo '::set-output name=z::1'\n" + ende)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        einzeln = [z for z in r.stdout.splitlines() if "fehlgeschlagen:" in z]
+        self.assertEqual(einzeln, ["  fehlgeschlagen: sec-e2e-files.sh [5. Prozesse] Prozess x fehlt",
+                                   "  fehlgeschlagen: sec-e2e-files.sh [9. Policy] Regel y: offen"])
+        self.assertNotRegex(r.stdout, r"(?m)^(OK   |  ok    )gut|::set-output")
+        # ohne einzelne Meldung (z. B. abgebrochen): die letzten Zeilen, nie als Befehl für GitHub lesbar
+        r, _ = self.bereitschaft(1, sec="echo '::error::x'; echo 'abgebrochen in Zeile 7'; exit 99\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("  Ende von sec-e2e-files.sh: abgebrochen in Zeile 7\n", r.stdout)
+        self.assertNotRegex(r.stdout, r"(?m)^\s*::")
 
     def test_trap_steht_nach_den_pruefungen(self):
         for name in ("ci-e2e.sh", "ci-mig-e2e.sh", "mig-e2e-lib.sh"):
