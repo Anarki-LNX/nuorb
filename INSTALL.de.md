@@ -1,5 +1,9 @@
 # NuOrb installieren
 
+> **Entwicklungs-Branch `work-next` (0.7.8-dev.1), kein Release.** Die Einzeiler unten installieren **v0.7.7**. Alles mit „ab v0.7.8“ gibt
+> es nur, wenn du diesen Branch [aus dem Quellcode baust](#6-aus-dem-quellcode-bauen-oder-von-hand-installieren). Für 0.7.8 sind **keine
+> Images veröffentlicht**. Welche Wege geprüft sind: [STATUS.de.md](STATUS.de.md#installationswege).
+
 **▶ Lieber als Video?** Hier ist die 3-minütige Installations-Anleitung: https://youtu.be/xUsvfRHpvc8
 
 [English](INSTALL.md)
@@ -231,7 +235,7 @@ sudo firewall-cmd --reload
 ### Aus dem Quellcode bauen
 
 ```bash
-git clone https://github.com/Anarki-LNX/nuorb && cd nuorb
+git clone --branch work-next https://github.com/Anarki-LNX/nuorb && cd nuorb
 ./install.sh --build --coding --lang de      # ohne Coding: --coding weglassen
 ```
 
@@ -279,7 +283,7 @@ du ab v0.7.8 in der `.env` `NUORB_REGISTRY=docker.io/anarkilnx` ein. Von Hand wi
   `nuorb_sandbox_work` gehören zusammen, z. B.
   `docker run --rm -v nuorb_data:/d -v "$PWD":/b debian tar czf /b/nuorb-data.tgz --numeric-owner -C /d .`
 - **Release selbst prüfen:** Ab v0.7.2 ist jedes Release von GitHub attestiert. Mit der GitHub-CLI:
-  `gh attestation verify SHA256SUMS --repo Anarki-LNX/nuorb` (das macht der Installer von selbst, wenn `gh` angemeldet ist)
+  `gh attestation verify SHA256SUMS --repo Anarki-LNX/nuorb` (das macht der Installer ab v0.7.8 mit einer aktuellen `gh` selbst, ohne Anmeldung)
   und `gh attestation verify oci://ghcr.io/anarki-lnx/nuorb:<version> --repo Anarki-LNX/nuorb` für das Image.
 - **Deinstallation:** `curl -fsSL …/install.sh | bash -s -- --uninstall`: fragt vorher; Daten werden nur gelöscht,
   wenn du `LÖSCHEN` eintippst.
