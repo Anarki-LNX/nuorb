@@ -3,7 +3,7 @@
 [Deutsch](STATUS.de.md) · [README](README.md) · [Install guide](INSTALL.md)
 
 **Development version 0.7.8-dev.1, branch `work-next`, 1 December 2026. This is not a release.** The newest release is
-v0.7.7. The one-line installers and the published images install that version, without the features marked **0.7.8** below.
+v0.7.7. The one-line installers and the images tagged `latest` install that version, without the features marked **0.7.8** below.
 
 ## What the words mean
 
@@ -39,12 +39,12 @@ Practical tests so far: **amd64 only**, Docker 29, a local Qwen model with Ollam
 
 | Way | Status | Tried in practice |
 |---|---|---|
-| **Docker with published images** (`install.sh`) | v0.7.7 published. 0.7.8: **no images published**, neither on GitHub nor on Docker Hub. On Docker Hub, `nuorb-sandbox` and `nuorb-egress` exist but are empty. On GitHub, they do not exist yet. Development versions such as `0.7.8-dev.1` are set up to be published for amd64 only | 0.7.8 installed and updated from a **local** registry, with a copy of the release server and the origin check switched off for this test only. Without it, unverified files and images were rejected. The real check was tested with v0.7.7 (GitHub and Docker Hub). **Not tested:** downloading 0.7.8 images |
+| **Docker with published images** (`install.sh`) | v0.7.7 released. 0.7.8: **only test images** `0.7.8-dev.1` for **amd64**: `nuorb`, `nuorb-sandbox` and `nuorb-egress` on GitHub and Docker Hub, with proof of origin. `latest` is still v0.7.7. Not a release | `0.7.8-dev.1` from **Docker Hub** on a new installation with coding, with the origin check **on**. See [the test images](#test-images-078-dev1). **Not tested:** installing it from GitHub, in an LXC, and updating from v0.7.7 with these images. Updates of 0.7.8 were only tried from a **local** registry, with a copy of the release server and the origin check switched off for that test only |
 | **Docker, built from source** (`install.sh --build`) | Implemented (0.7.8) | New installation, restart, new containers, update and one manual rollback |
 | **Docker Compose by hand** | Implemented, without coding | Not with 0.7.8 as a new installation |
 | **Proxmox LXC** (script and template, amd64) | Implemented, adapted for 0.7.8 | **No.** The 0.7.8 scripts only ran against imitated Proxmox commands. The template was not built |
 
-- **arm64:** the base images exist and v0.7.7 is published for arm64. The 0.7.8 images were **not built or started** on arm64.
+- **arm64:** the base images exist and v0.7.7 is published for arm64. The 0.7.8 images were **not built or started** on arm64, and the test images are for amd64 only.
 - **Going back (`--rollback`):** worked once by hand between two builds from source, after an update that had failed. **Not
   verified:** the automatic way back of the update helper, going back to v0.7.7 and between published images. Projects are
   never rolled back.
@@ -114,6 +114,30 @@ the migration test had no errors but was incomplete (without 5c, 5d and 13). Two
   proven. The test now waits up to 90 seconds, but only after HTTP 502 or 503. Its own question must reach the new address,
   and an empty answer still fails the test. NuOrb itself was not changed.
 
+**Third full run:** The [full run for commit `5c8fbc9`](https://github.com/Anarki-LNX/nuorb/actions/runs/46712485786) passed: 2,100 unit tests, 17 skipped, 0 failed, and all other
+jobs. Its end-to-end and migration tests had no errors but were incomplete (without 5c, 5d and 13).
+
+## Test images 0.7.8-dev.1
+
+- **First attempt:** The [first publication run](https://github.com/Anarki-LNX/nuorb/actions/runs/46718391171) stopped and **published nothing**. The image scan had found a
+  critical, already fixed vulnerability in `nuorb-egress` (`zlib`, CVE-2026-4738). The fixed base image was a few days old, and
+  the build did not update its packages. It does now (commit `7c3fb87`). The scan rules were not changed.
+- **Second attempt:** The [second run](https://github.com/Anarki-LNX/nuorb/actions/runs/46723318883) passed every job for commit `7c3fb87` and published the three images. Again
+  2,100 unit tests passed and 17 were skipped. 5c, 5d and 13 were left out again.
+- **Checked without an account:** Each image is the same on GitHub and Docker Hub, for amd64 only, and has the right version and
+  commit. The proof of origin names this run. A wrong workflow and a wrong commit were rejected. `latest`, `0.7.7`, tags and
+  releases did not change. All three images have a list of their contents (SBOM), as files of the run.
+- **New installation from Docker Hub** (PC, local Qwen model): The installer checked the origin of all three images. 8 setup
+  checks, 6 checks with tasks (one real task in the sandbox and one cancelled while running), 6 checks after a restart and
+  23 checks of the sandbox isolation passed. This is **not** the full security run with 601 checks. That ran before, with
+  images built locally.
+
+| Image | Digest |
+|---|---|
+| `nuorb` | `sha256:8f3aba29d9a6fa416de5bb76d20ca27304cde61b936e56c5d8740dc00f832eba` |
+| `nuorb-sandbox` | `sha256:70c8f9f6400280f6506fb718bdd93b594010dbb7ed9ce4e8be2111124551c6dc` |
+| `nuorb-egress` | `sha256:106118290d316ea7dadef3cdb9e9bc1c287ac8bc8c88ecf6ac658f9b00f19e76` |
+
 ## Known limits
 
 - Cancelling cannot recognize every process of a task: for example, processes that clear or overwrite their environment
@@ -133,8 +157,8 @@ the migration test had no errors but was incomplete (without 5c, 5d and 13). Two
 
 The order can change, and there are no dates. Security, privacy and local models come first.
 
-1. **Before a release of 0.7.8:** published test images, new installations with them (also in an LXC), open security points,
-   updates and going back
+1. **Before a release of 0.7.8:** install the test images in an LXC, open security points, updates and going back
+   (the test images are published, see above)
 2. **Premium Orb** and a simpler conversation view
 3. **Secure voice control in the browser.** Until then the microphone stays off in the admin panel
 4. **Sign in with ChatGPT**, only if OpenAI officially supports it for an app like NuOrb

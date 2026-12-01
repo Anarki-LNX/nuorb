@@ -3,8 +3,8 @@
 **Your own private AI assistant for Linux, self-hosted with Docker: talk to it, give it tasks and let it help with code.**
 
 > **This is the development branch `work-next` (0.7.8-dev.1), not a release.** The newest release is **v0.7.7**. The one-line
-> installers and the published images install v0.7.7, **without** the features marked 0.7.8 below. For 0.7.8 there are
-> **no published images yet**, neither on GitHub nor on Docker Hub. You can [build it from source](INSTALL.md#6-build-from-source-or-install-manually).
+> installers and the images tagged `latest` install v0.7.7, **without** the features marked 0.7.8 below. For 0.7.8 there are
+> only **test images for amd64** (`0.7.8-dev.1`). You can [try them or build from source](INSTALL.md#6-build-from-source-or-install-manually).
 > What works, what was tried in practice, test results, limits and the roadmap: **[STATUS.md](STATUS.md)** ·
 > **[STATUS.de.md](STATUS.de.md)**.
 
@@ -52,8 +52,8 @@ curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/install.
 | **Docker Compose** (manual, without coding) | people who manage their containers with Compose themselves | `compose.yaml` + `.env`, see [INSTALL.md](INSTALL.md#6-build-from-source-or-install-manually) |
 | **Proxmox LXC** | Proxmox VE users (amd64) who want NuOrb as its own container with `vzdump` backups | one command in the host shell or a ready-made template: **[docs/proxmox.md](docs/proxmox.md)**. Not verified with 0.7.8 |
 
-The images can also come from Docker Hub: from 0.7.8 with `--registry dockerhub`. Published there so far: only `nuorb` up to
-v0.7.7. The coding images `nuorb-sandbox` and `nuorb-egress` are **not published yet**.
+The images can also come from Docker Hub: from 0.7.8 with `--registry dockerhub`. Released so far: only `nuorb` up to
+v0.7.7. The coding images `nuorb-sandbox` and `nuorb-egress` exist only as the test version `0.7.8-dev.1` (amd64).
 
 On Proxmox VE, in the host shell:
 
@@ -288,8 +288,8 @@ Xiaomi, Snapdragon, Claude, Gemma and other names are trademarks of their respec
 ## Kurzfassung (Deutsch)
 
 > **Das ist der Entwicklungs-Branch `work-next` (0.7.8-dev.1), kein Release.** Das neueste Release ist **v0.7.7**. Die Einzeiler und die
-> veröffentlichten Images installieren v0.7.7, **ohne** die neuen Funktionen von 0.7.8. Für 0.7.8 sind **noch keine Images
-> veröffentlicht**, weder auf GitHub noch auf Docker Hub. Du kannst es
+> veröffentlichten Images installieren v0.7.7, **ohne** die neuen Funktionen von 0.7.8. Für 0.7.8 gibt es nur **Testimages für
+> amd64** (`0.7.8-dev.1`). Du kannst sie ausprobieren oder NuOrb
 > [aus dem Quellcode bauen](INSTALL.de.md#6-aus-dem-quellcode-bauen-oder-von-hand-installieren). Was funktioniert, was praktisch geprüft ist,
 > Testergebnisse, Grenzen und Roadmap: **[STATUS.de.md](STATUS.de.md)**.
 
@@ -314,7 +314,7 @@ Auf **Proxmox VE** gibt es NuOrb auch als fertiges LXC (Einzeiler in der Host-Sh
 | **Docker Compose** (von Hand, ohne Coding) | wer seine Container selbst mit Compose verwaltet |
 | **Proxmox-LXC** | Nutzer von Proxmox VE (amd64), die einen eigenen CT mit `vzdump`-Sicherung wollen. Mit 0.7.8 nicht geprüft |
 
-Images von Docker Hub gehen ab 0.7.8 mit `--registry dockerhub`. Veröffentlicht ist dort bisher nur `nuorb` bis v0.7.7.
+Images von Docker Hub gehen ab 0.7.8 mit `--registry dockerhub`. Freigegeben ist bisher nur `nuorb` bis v0.7.7. Testversion für amd64: `0.7.8-dev.1`, auch mit `nuorb-sandbox` und `nuorb-egress`.
 `nuorb-sandbox` und `nuorb-egress` sind **noch nicht veröffentlicht**.
 
 **Für Bastler:** Das Projekt begann mit einem alten **Xiaomi Mi 11 Lite 4G**, auf dem jetzt **NixOS** läuft und

@@ -89,11 +89,11 @@ prüft die Herkunft jedes Images und legt seinen Digest in der `.env` fest.
 | Image (GitHub `ghcr.io/anarki-lnx/…`, Docker Hub `anarkilnx/…`) | Wofür | Stand |
 |---|---|---|
 | `nuorb` | immer | veröffentlicht |
-| `nuorb-sandbox`, `nuorb-egress` | nur mit `--coding` | **noch nicht veröffentlicht**, erst ab v0.7.8 |
+| `nuorb-sandbox`, `nuorb-egress` | nur mit `--coding` | noch kein Release, nur die Testversion `0.7.8-dev.1` (amd64) |
 
 Solange v0.7.8 nicht erschienen ist, gibt es `--coding` und `--registry` nur mit `install.sh` aus dem Quellcode, Coding nur
-mit `--build` (Abschnitt 6). Testversionen heißen `X.Y.Z-dev.N` und bekommen nie das Tag `latest`. Auch davon ist **noch
-keine veröffentlicht**.
+mit `--build` oder einer Testversion (Abschnitt 6). Testversionen heißen `X.Y.Z-dev.N` und bekommen nie das Tag `latest`.
+Bisher gibt es `0.7.8-dev.1`, **nur für amd64**.
 
 ### Coding (optional)
 
@@ -249,8 +249,8 @@ Das baut alle nötigen Images und installiert sie wie oben. `--coding` geht mit 
   Build nur mit `--switch-to-release`.
 - Der Build braucht Internet, etwa 10 Minuten und zusätzlich etwa 10 GB freie Platte. Alte `localhost/nuorb…`-Images löschst du
   bei Bedarf selbst. Für eine Rückkehr wird das Image der vorigen Version gebraucht.
-- Veröffentlichte Testimages mit den Dateien aus diesem Quellcode installierst du so (**noch keine veröffentlicht**). Der Quellcode
-  muss zur Version passen:
+- Die veröffentlichten Testimages (**nur amd64**, kein Release) brauchen den passenden Quellcode. Für `0.7.8-dev.1` ist das der
+  Commit `7c3fb87`, also vorher `git checkout 7c3fb87` ausführen. Neuere Änderungen auf `work-next` sind darin nicht enthalten:
   `./install.sh --source docker --image-version 0.7.8-dev.1 --registry dockerhub --coding`
 
 ### Von Hand (ohne Coding)

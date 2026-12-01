@@ -3,7 +3,7 @@
 [English](STATUS.md) · [README](README.md) · [Installationsanleitung](INSTALL.de.md)
 
 **Entwicklungsversion 0.7.8-dev.1, Branch `work-next`, 1. Dezember 2026. Das ist kein Release.** Das neueste Release ist
-v0.7.7. Die Einzeiler und die veröffentlichten Images installieren diese Version, ohne die unten mit **0.7.8** markierten Funktionen.
+v0.7.7. Die Einzeiler und die Images mit dem Tag `latest` installieren diese Version, ohne die unten mit **0.7.8** markierten Funktionen.
 
 ## Was die Wörter bedeuten
 
@@ -39,7 +39,7 @@ Praktische Prüfungen gab es bisher **nur auf amd64**, mit Docker 29 und einem l
 
 | Weg | Stand | Praktisch geprüft |
 |---|---|---|
-| **Docker mit fertigen Images** (`install.sh`) | v0.7.7 ist veröffentlicht. Für 0.7.8 sind **keine Images veröffentlicht**, weder auf GitHub noch auf Docker Hub. Auf Docker Hub gibt es `nuorb-sandbox` und `nuorb-egress`, sie sind aber leer. Auf GitHub gibt es sie noch nicht. Entwicklungsversionen wie `0.7.8-dev.1` sollen nur für amd64 veröffentlicht werden | 0.7.8 aus einer **lokalen** Registry installiert und aktualisiert, mit nachgebautem Release-Server. Die Herkunftsprüfung war nur für diesen Test abgeschaltet. Mit ihr wurden ungeprüfte Dateien und Images abgelehnt. Die echte Prüfung wurde mit v0.7.7 getestet (GitHub und Docker Hub). **Nicht geprüft:** ein Download von 0.7.8-Images |
+| **Docker mit fertigen Images** (`install.sh`) | v0.7.7 ist freigegeben. Für 0.7.8 gibt es **nur Testimages** `0.7.8-dev.1` für **amd64**: `nuorb`, `nuorb-sandbox` und `nuorb-egress` auf GitHub und Docker Hub, mit Herkunftsnachweis. `latest` ist weiter v0.7.7. Kein Release | `0.7.8-dev.1` von **Docker Hub** neu installiert, mit Coding und **eingeschalteter** Herkunftsprüfung. Siehe [Testimages](#testimages-078-dev1). **Nicht geprüft:** die Installation von GitHub, im LXC und das Update von v0.7.7 mit diesen Images. Updates von 0.7.8 liefen nur aus einer **lokalen** Registry, mit nachgebautem Release-Server und nur dafür abgeschalteter Herkunftsprüfung |
 | **Docker, aus dem Quellcode gebaut** (`install.sh --build`) | Umgesetzt (0.7.8) | Neuinstallation, Neustart, neue Container, Update und ein Rollback von Hand |
 | **Docker Compose von Hand** | Umgesetzt, ohne Coding | Mit 0.7.8 nicht als Neuinstallation |
 | **Proxmox-LXC** (Skript und Template, amd64) | Umgesetzt, für 0.7.8 angepasst | **Nein.** Die Skripte von 0.7.8 liefen nur mit nachgebauten Proxmox-Befehlen. Das Template wurde nicht gebaut |
@@ -119,6 +119,32 @@ hatte der Migrationstest keine Fehler, war aber unvollständig (ohne 5c, 5d und 
   deshalb ist das nicht bewiesen. Der Test wartet jetzt bis zu 90 Sekunden, aber nur nach HTTP 502 oder 503. Seine eigene Frage
   muss an der neuen Adresse ankommen, und eine leere Antwort ist weiterhin ein Fehler. NuOrb selbst ist unverändert.
 
+**Dritter vollständiger Lauf:** Der [vollständige Lauf zu Commit `5c8fbc9`](https://github.com/Anarki-LNX/nuorb/actions/runs/46712485786) ist grün: 2100 Unit-Tests bestanden,
+17 übersprungen, 0 fehlgeschlagen, dazu alle anderen Jobs. Ende-zu-Ende- und Migrationstest hatten keine Fehler, waren aber
+unvollständig (ohne 5c, 5d und 13).
+
+## Testimages 0.7.8-dev.1
+
+- **Erster Versuch:** Der [erste Veröffentlichungslauf](https://github.com/Anarki-LNX/nuorb/actions/runs/46718391171) hat angehalten und **nichts veröffentlicht**. Der Image-Scan
+  hatte in `nuorb-egress` eine kritische Lücke gefunden, für die es schon eine Korrektur gab (`zlib`, CVE-2026-4738). Das fest
+  gewählte Basis-Image war einige Tage alt, und der Build hat dessen Pakete nicht aktualisiert. Jetzt tut er das (Commit
+  `7c3fb87`). Die Regeln des Scans sind unverändert.
+- **Zweiter Versuch:** Im [zweiten Lauf](https://github.com/Anarki-LNX/nuorb/actions/runs/46723318883) zu Commit `7c3fb87` haben alle Jobs bestanden, danach wurden die drei Images
+  veröffentlicht. Wieder haben 2100 Unit-Tests bestanden, 17 wurden übersprungen. 5c, 5d und 13 fehlen auch hier.
+- **Ohne Anmeldung geprüft:** Jedes Image ist auf GitHub und Docker Hub gleich, nur für amd64 und hat die richtige Version und den
+  richtigen Commit. Der Herkunftsnachweis nennt diesen Lauf. Ein falscher Workflow und ein falscher Commit wurden abgelehnt.
+  `latest`, `0.7.7`, Tags und Releases sind unverändert. Zu allen drei Images gibt es eine Inhaltsliste (SBOM) als Datei des Laufs.
+- **Neuinstallation von Docker Hub** (PC, lokales Qwen-Modell): Der Installer hat die Herkunft aller drei Images geprüft.
+  Bestanden haben 8 Prüfungen der Einrichtung, 6 mit Aufgaben (eine echte Aufgabe in der Sandbox und ein Abbruch während der
+  Ausführung), 6 nach einem Neustart und 23 zur Abschottung der Sandbox. Das ist **nicht** der volle Sicherheitslauf mit 601
+  Prüfungen. Der lief vorher mit lokal gebauten Images.
+
+| Image | Digest |
+|---|---|
+| `nuorb` | `sha256:8f3aba29d9a6fa416de5bb76d20ca27304cde61b936e56c5d8740dc00f832eba` |
+| `nuorb-sandbox` | `sha256:70c8f9f6400280f6506fb718bdd93b594010dbb7ed9ce4e8be2111124551c6dc` |
+| `nuorb-egress` | `sha256:106118290d316ea7dadef3cdb9e9bc1c287ac8bc8c88ecf6ac658f9b00f19e76` |
+
 ## Bekannte Grenzen
 
 - Der Abbruch erkennt nicht jeden Prozess einer Aufgabe, zum Beispiel nicht Prozesse, die ihre Umgebungsvariablen leeren oder
@@ -138,8 +164,8 @@ hatte der Migrationstest keine Fehler, war aber unvollständig (ohne 5c, 5d und 
 
 Die Reihenfolge kann sich ändern, und es gibt keine Termine. Sicherheit, Privatsphäre und lokale Modelle gehen vor.
 
-1. **Vor einem Release von 0.7.8:** veröffentlichte Testimages, Neuinstallationen damit (auch im LXC), offene
-   Sicherheitspunkte, Updates und Rückweg
+1. **Vor einem Release von 0.7.8:** Testimages im LXC installieren, offene Sicherheitspunkte, Updates und Rückweg
+   (die Testimages sind veröffentlicht, siehe oben)
 2. **Premium-Orb** und eine einfachere Gesprächsoberfläche
 3. **Sichere Sprachsteuerung im Browser.** Bis dahin bleibt das Mikrofon in der Verwaltung aus
 4. **Anmeldung mit ChatGPT (Sign in with ChatGPT)**, nur wenn OpenAI das für eine App wie NuOrb offiziell unterstützt

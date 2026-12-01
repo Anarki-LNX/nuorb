@@ -86,7 +86,7 @@ bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/downlo
 | `--ip dhcp` or `--ip 192.168.1.50/24 --gw <router>` | DHCP or static IP with gateway |
 | `--llm http://192.168.1.50:11434` | your language model server (Ollama or OpenAI-compatible) |
 | `--ports 8443,8444` | ports for app/UI and admin panel |
-| `--coding` | also install coding with an isolated sandbox (from v0.7.8, **images not published yet**), see section 6 |
+| `--coding` | also install coding with an isolated sandbox (from v0.7.8, **images only as a test version, not tried in an LXC**), see section 6 |
 | `--registry ghcr\|dockerhub` | where the images come from (from v0.7.8) |
 
 ## 3. Way B: download the template
@@ -204,7 +204,7 @@ A new template on the release page is only needed for new installations. Existin
 
 An update also keeps coding and the chosen source of the images.
 
-**Switch coding on later** (from v0.7.8, **images not published yet**): run `update --coding` in the CT, or `… _ update 120 --coding`
+**Switch coding on later** (from v0.7.8, **images only as a test version, not tried in an LXC**): run `update --coding` in the CT, or `… _ update 120 --coding`
 from the host. This also works for the template. It needs about 1 GB more disk and up to 2 GB more RAM (recommended:
 8 GB). The CT stays unprivileged and needs no more features. Details: [INSTALL.md, coding](../INSTALL.md#coding-optional).
 

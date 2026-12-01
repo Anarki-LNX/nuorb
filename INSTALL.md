@@ -87,11 +87,11 @@ checks the origin of each image and pins its digest in `.env`.
 | Image (GitHub `ghcr.io/anarki-lnx/…`, Docker Hub `anarkilnx/…`) | For | Status |
 |---|---|---|
 | `nuorb` | always | published |
-| `nuorb-sandbox`, `nuorb-egress` | only with `--coding` | **not published yet**, only from v0.7.8 |
+| `nuorb-sandbox`, `nuorb-egress` | only with `--coding` | no release yet, only the test version `0.7.8-dev.1` (amd64) |
 
 Until v0.7.8 is out, `--coding` and `--registry` only exist in `install.sh` from the source code, and coding only works
-with `--build` (section 6). Test versions are named `X.Y.Z-dev.N` and never get the tag `latest`. **None of them is
-published yet** either.
+with `--build` or a test version (section 6). Test versions are named `X.Y.Z-dev.N` and never get the tag `latest`.
+So far there is `0.7.8-dev.1`, **for amd64 only**.
 
 ### Coding (optional)
 
@@ -246,8 +246,8 @@ This builds all the images you need and installs them as above. `--coding` works
   `--switch-to-release`.
 - The build needs internet, about 10 minutes and about 10 GB more free disk. Delete old `localhost/nuorb…` images yourself
   when you need the space. Going back needs the image of the previous version.
-- Published test images with the files from this source code are installed like this (**none published yet**). The source
-  code must match the version:
+- The published test images (**amd64 only**, not a release) need the matching source code. For `0.7.8-dev.1` that is commit
+  `7c3fb87`, so run `git checkout 7c3fb87` first. Newer changes on `work-next` are not in these images:
   `./install.sh --source docker --image-version 0.7.8-dev.1 --registry dockerhub --coding`
 
 ### Manually (without coding)
