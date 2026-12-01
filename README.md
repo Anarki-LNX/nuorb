@@ -1,18 +1,25 @@
 # NuOrb
 
-**Your own private voice assistant, self-hosted in one Docker container, used from your phone.**
+**Your own private AI assistant for Linux, self-hosted with Docker: talk to it, give it tasks and let it help with code.**
 
-**→ [Install guide](INSTALL.md) · [Installationsanleitung](INSTALL.de.md) · [▶ Video tutorial](https://youtu.be/NO66dwKtCvg) · [▶ Video-Anleitung (DE)](https://youtu.be/xUsvfRHpvc8) · [Contributing](CONTRIBUTING.md) · [AI declaration](AI_DECLARATION.md)**. One command:
+> **This is the development branch `work-next` (0.7.8-dev.1), not a release.** The newest release is **v0.7.7**. The one-line
+> installers and the published images install v0.7.7, **without** the features marked 0.7.8 below. For 0.7.8 there are
+> **no published images yet**, neither on GitHub nor on Docker Hub. You can [build it from source](INSTALL.md#6-build-from-source-or-install-manually).
+> What works, what was tried in practice, test results, limits and the roadmap: **[STATUS.md](STATUS.md)** ·
+> **[STATUS.de.md](STATUS.de.md)**.
+
+**→ [Status and roadmap](STATUS.md) · [Install guide](INSTALL.md) · [Installationsanleitung](INSTALL.de.md) · [▶ Video tutorial](https://youtu.be/NO66dwKtCvg) · [▶ Video-Anleitung (DE)](https://youtu.be/xUsvfRHpvc8) · [Contributing](CONTRIBUTING.md) · [AI declaration](AI_DECLARATION.md)**. One command:
 `curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/install.sh | bash`
 
-Image (amd64, arm64): `ghcr.io/anarki-lnx/nuorb` · also on [Docker Hub](https://hub.docker.com/r/anarkilnx/nuorb): `anarkilnx/nuorb`
+Published image (v0.7.7, amd64 and arm64): `ghcr.io/anarki-lnx/nuorb` · also on [Docker Hub](https://hub.docker.com/r/anarkilnx/nuorb): `anarkilnx/nuorb`
 
 **NuOrb** (say "Nu-Orb") is the assistant you get: on first start it introduces itself: *"My creator named me NuOrb.
 If that's too complicated, just tell me what you'd like to call me"*. You can rename it any time ("From now on you're Max").
 The NuOrb server is open source. It runs a complete voice assistant on your own hardware: an agent ([Hermes Agent](https://github.com/NousResearch/hermes-agent)),
 a web UI with an animated orb, an admin panel, local speech recognition and local speech synthesis.
-The "brain" is your own [Ollama](https://ollama.com) (e.g. a gaming PC), the Claude API, or both with a switch.
-Audio is processed on your server; nothing is sent anywhere unless you choose a cloud model.
+The "brain" is your own [Ollama](https://ollama.com) or another OpenAI-compatible server (e.g. on a gaming PC), the Claude API, or
+both with a switch. You can also add other providers with your own API key. Audio is processed on your server. Your
+conversations only go to a cloud model if you choose one. Tools such as web search or weather ask their services directly.
 
 <p align="center">
   <img src="docs/screenshots/phone-voice-conversation.png" width="240" alt="Voice conversation">
@@ -28,7 +35,7 @@ Audio is processed on your server; nothing is sent anywhere unless you choose a 
 |---|---|
 | **1. Server** | Run the Docker container on any home server, VM or PC (amd64 or arm64): **[`docker/README.md`](docker/README.md)**, or use the ready-made **[Proxmox LXC](docs/proxmox.md)** |
 | **2. Brain** | In the setup wizard choose your Ollama (≥ 64k context) and/or enter a Claude API key |
-| **3. App** | Install the **NuOrb** Android app (Google Play release coming soon), or just use any browser in your home network |
+| **3. App** | Use any browser in your home network. The **NuOrb** Android app is not publicly released yet (Google Play planned) |
 | **4. Pair** | Admin panel → *Pair device* → scan the QR code with the app. Done. |
 
 ```bash
@@ -36,13 +43,17 @@ curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/install.
 # checks Docker and the firewall, asks 2-3 questions, starts NuOrb and shows the admin address + setup code
 ```
 
-**Three ways to install:**
+**Four ways to install** (what was tried with 0.7.8: [STATUS.md](STATUS.md#ways-to-install)):
 
 | Way | For whom | How |
 |---|---|---|
 | **Installer** (Docker) | most people: any Linux machine, home server, VM or PC, amd64 or arm64 | one command, see below |
-| **Docker Compose** (manual) | people who manage their containers with Compose themselves | `compose.yaml` + `.env`, see section 6 |
-| **Proxmox LXC** | Proxmox VE users (amd64) who want NuOrb as its own container with `vzdump` backups | one command in the host shell or a ready-made template: **[docs/proxmox.md](docs/proxmox.md)** |
+| **Build from source** (Docker) | people who want to try the development version 0.7.8, also with coding | `./install.sh --build`, see [INSTALL.md](INSTALL.md#6-build-from-source-or-install-manually) |
+| **Docker Compose** (manual, without coding) | people who manage their containers with Compose themselves | `compose.yaml` + `.env`, see [INSTALL.md](INSTALL.md#6-build-from-source-or-install-manually) |
+| **Proxmox LXC** | Proxmox VE users (amd64) who want NuOrb as its own container with `vzdump` backups | one command in the host shell or a ready-made template: **[docs/proxmox.md](docs/proxmox.md)**. Not verified with 0.7.8 |
+
+The images can also come from Docker Hub: from 0.7.8 with `--registry dockerhub`. Published there so far: only `nuorb` up to
+v0.7.7. The coding images `nuorb-sandbox` and `nuorb-egress` are **not published yet**.
 
 On Proxmox VE, in the host shell:
 
@@ -50,8 +61,8 @@ On Proxmox VE, in the host shell:
 bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/nuorb-lxc.sh)"
 ```
 
-**You need:** Docker with Compose v2 (not for the Proxmox LXC), ~4 GB free RAM, ~8 GB disk, internet once for the speech models (~530 MB),
-and either an Ollama server or an [Anthropic API key](https://console.anthropic.com).
+**You need:** Docker with Compose v2 (not for the Proxmox LXC), ~4 GB free RAM, ~8 GB disk (coding and building need more, see [INSTALL.md](INSTALL.md)), internet once for the speech models (~530 MB),
+and an Ollama or other OpenAI-compatible server or an [Anthropic API key](https://console.anthropic.com).
 Phone and server in the same network, or connected via VPN (WireGuard, Tailscale). **Never expose the ports to the internet.**
 
 ### Features
@@ -61,14 +72,21 @@ Phone and server in the same network, or connected via VPN (WireGuard, Tailscale
 - **German and English**: full UI in both languages, speech recognition (NVIDIA Parakeet-TDT v3, on CPU), voices (Piper).
 - **Your assistant, your name**: NuOrb greets you, learns your name and answers to whatever name you give it.
 - **Safe by design**: confirmation cards before risky actions, pairing with certificate pinning, no telemetry.
-- **Admin panel**: model & fallback, persona, memory, skills, schedules, MCP servers (connect e.g. Home Assistant), keys, logs, backups.
+- **Conversations, general tasks and project tasks (0.7.8)**: you always choose which one you want. General tasks run in
+  the background without a project. Project tasks need a project, otherwise they are rejected.
+- **Coding in a sandbox (0.7.8, optional)**: project tasks change files and run commands only in an isolated container. It has no
+  way into your home network and reaches the internet only through a proxy with a fixed list. Cancelling a task also ends the
+  command that is running. Your own projects cannot be copied into the sandbox in a supported way yet, see [STATUS.md](STATUS.md#features).
+- **New admin panel (0.7.8)**: Standard mode for everyday use, Expert mode with all technical settings, and the Orb as a button,
+  docked or large. The microphone stays off in the admin panel.
+- **Settings in the admin panel**: model & fallback, persona, memory, skills, schedules, MCP servers (connect e.g. Home Assistant), keys, logs, backups.
 
 **Upgrading from v0.3.x or older?** Since v0.4.0 the compose project, service and container are called `nuorb`.
 Stop the old one with `docker compose -p nuorb down` (**without** `-v`), take the new `docker/compose.yaml`, then
 `docker compose pull && docker compose up -d`. It keeps using your existing data volumes, so password and paired
-devices stay. See [`docker/README.md`](docker/README.md#umstieg-von-einer-älteren-installation-bis-v03x).
+devices stay. See [`docker/README.md`](docker/README.md#umstieg-von-einer-älteren-installation-bis-v06x).
 
-**Status:** early release. A custom wake word "Hey NuOrb" for the app is in training. See [`docker/README.md`](docker/README.md) for details, security notes and troubleshooting.
+**Status:** early development, details in [STATUS.md](STATUS.md). A custom wake word "Hey NuOrb" for the app is in training. See [`docker/README.md`](docker/README.md) for details, security notes and troubleshooting.
 
 ---
 
@@ -269,10 +287,21 @@ Xiaomi, Snapdragon, Claude, Gemma and other names are trademarks of their respec
 
 ## Kurzfassung (Deutsch)
 
-**NuOrb** ist ein privater Sprachassistent zum Selbsthosten: **ein Docker-Container** (Proxmox, Heimserver
-oder PC) mit Agent, Orb-Oberfläche, Admin-Panel, lokaler Spracherkennung und Sprachausgabe. Gedacht wird mit dem
-eigenen **Ollama** oder **Claude** (oder beidem, umschaltbar). Bedient wird per **Android-App** (bald im Play Store)
-oder Browser im Heimnetz. Der Assistent heißt **NuOrb** („Nu-Orb“), stellt sich beim ersten Start vor
+> **Das ist der Entwicklungs-Branch `work-next` (0.7.8-dev.1), kein Release.** Das neueste Release ist **v0.7.7**. Die Einzeiler und die
+> veröffentlichten Images installieren v0.7.7, **ohne** die neuen Funktionen von 0.7.8. Für 0.7.8 sind **noch keine Images
+> veröffentlicht**, weder auf GitHub noch auf Docker Hub. Du kannst es
+> [aus dem Quellcode bauen](INSTALL.de.md#6-aus-dem-quellcode-bauen-oder-von-hand-installieren). Was funktioniert, was praktisch geprüft ist,
+> Testergebnisse, Grenzen und Roadmap: **[STATUS.de.md](STATUS.de.md)**.
+
+**NuOrb** ist ein privater KI-Assistent für Linux zum Selbsthosten mit Docker (Proxmox, Heimserver oder PC): mit Agent,
+Orb-Oberfläche, Admin-Panel, lokaler Spracherkennung und Sprachausgabe. Gedacht wird mit dem eigenen **Ollama** oder einem anderen
+OpenAI-kompatiblen Server, mit **Claude** oder beidem (umschaltbar). Andere Anbieter gehen optional mit eigenem API-Schlüssel. Bedient
+wird er im Browser im Heimnetz. Die **Android-App** ist noch nicht öffentlich erschienen (Play Store geplant).
+
+**Neu in 0.7.8:** Verwaltung mit Standard- und Expertenmodus und Orb in drei Größen. **Gespräch**, **allgemeine Aufgabe** oder
+**Projektaufgabe** wählst du immer selbst. **Coding** ist optional und läuft nur in einer abgeschotteten Sandbox ohne Weg ins
+Heimnetz und mit kontrolliertem Internetzugriff. Ein Abbruch beendet auch den laufenden Befehl. Eigene Projekte lassen sich noch
+nicht über einen unterstützten Weg in die Sandbox kopieren. Das Mikrofon in der Verwaltung bleibt aus. Der Assistent heißt **NuOrb** („Nu-Orb“), stellt sich beim ersten Start vor
 („Mein Schöpfer hat mich NuOrb getauft …“) und lässt sich jederzeit umbenennen. Container starten, Einrichtung im Admin-Panel, Smartphone per QR-Code koppeln. Fertig.
 Umstieg von v0.3.x: `docker compose -p nuorb down` (ohne `-v`), neue `compose.yaml` holen, `docker compose up -d`. Daten bleiben.
 Installation mit einem Befehl: `curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/install.sh | bash -s -- --lang de`. Anleitung: [INSTALL.de.md](INSTALL.de.md).
@@ -281,8 +310,12 @@ Auf **Proxmox VE** gibt es NuOrb auch als fertiges LXC (Einzeiler in der Host-Sh
 | Weg | Für wen |
 |---|---|
 | **Installationsskript** (Docker) | die meisten: jeder Linux-Rechner, Heimserver, VM oder PC |
-| **Docker Compose** (von Hand) | wer seine Container selbst mit Compose verwaltet |
-| **Proxmox-LXC** | Nutzer von Proxmox VE (amd64), die einen eigenen CT mit `vzdump`-Sicherung wollen |
+| **Aus dem Quellcode bauen** (`./install.sh --build`) | wer die Entwicklungsversion 0.7.8 ausprobieren will, auch mit Coding |
+| **Docker Compose** (von Hand, ohne Coding) | wer seine Container selbst mit Compose verwaltet |
+| **Proxmox-LXC** | Nutzer von Proxmox VE (amd64), die einen eigenen CT mit `vzdump`-Sicherung wollen. Mit 0.7.8 nicht geprüft |
+
+Images von Docker Hub gehen ab 0.7.8 mit `--registry dockerhub`. Veröffentlicht ist dort bisher nur `nuorb` bis v0.7.7.
+`nuorb-sandbox` und `nuorb-egress` sind **noch nicht veröffentlicht**.
 
 **Für Bastler:** Das Projekt begann mit einem alten **Xiaomi Mi 11 Lite 4G**, auf dem jetzt **NixOS** läuft und
 NuOrb die einzige Oberfläche ist (mit Weckwort und Gerätesteuerung). Das ist gerätespezifisch und löscht das

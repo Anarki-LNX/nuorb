@@ -1,0 +1,100 @@
+# NuOrb: status and roadmap
+
+[Deutsch](STATUS.de.md) · [README](README.md) · [Install guide](INSTALL.md)
+
+**Development version 0.7.8-dev.1, branch `work-next`, 1 December 2026. This is not a release.** The newest release is
+v0.7.7. The one-line installers and the published images install that version, without the features marked **0.7.8** below.
+
+## What the words mean
+
+| Word | Meaning |
+|---|---|
+| **Implemented** | The code is there and covered by automated tests. This alone does not prove that it works in everyday use |
+| **Tried in practice** | Also used for real, with the setup that is named. Says nothing about other hardware or models |
+| **Planned** | Not there yet, see the roadmap |
+
+Practical tests so far: **amd64 only**, Docker 29, a local Qwen model with Ollama. They ran on two kinds of systems:
+- **Throwaway installations** on a PC, made with the current installer and used through the normal API of the admin panel,
+  without a browser.
+- **The maintainer's test server:** an earlier development version of 0.7.8, set up by hand in a Debian LXC. It has the same
+  admin panel but was **not** installed with the new installer.
+
+## Features
+
+| Area | Status | Tried in practice | Not verified, or limits |
+|---|---|---|---|
+| **Local AI** (Ollama, llama.cpp, vLLM, LM Studio, other OpenAI-compatible servers) | Implemented | 0.7.8 with Ollama and a Qwen model, on both systems | The other servers were only tried with earlier versions, see [INSTALL.md](INSTALL.md#4-brain). At least 64k context is needed |
+| **External models** (Claude, OpenAI, OpenRouter, DeepSeek, Gemini, Mistral, own endpoints) | Implemented, optional, with your own API key | Not with 0.7.8 | For providers other than Claude there is no documented run with a real key. Costs are charged by the provider. For coding, a cloud model is only used after you allow it |
+| **Admin panel with Standard and Expert mode (0.7.8)** | Implemented. The mode only changes what is shown, never permissions | Maintainer in the browser on the test server, without separate results for each step. Also a real browser with sample data | The panel was not used in a browser on the new installations |
+| **Orb in three sizes (0.7.8)**: button, docked, large | Implemented | Same as above | Reduced motion and contrast were only checked in the code |
+| **Conversations** | Implemented, create no task | Starting one on the new installations. Also part of the maintainer's browser test | A conversation in the panel is gone after a reload |
+| **General tasks (0.7.8)** | Implemented, without a project and without the sandbox | On both systems | |
+| **Project tasks (coding, 0.7.8)** | Implemented. Need a sandbox project, otherwise they are rejected. Coding is optional (`--coding`) | Small tasks on both systems: reading a file or writing one | Reliability with larger tasks is not known. **There is no supported way yet** to copy your own project into the sandbox or to take over its changes. A change list can be incomplete after shell commands. NuOrb does not check test results named by the model |
+| **Coding sandbox and network control (0.7.8)** | Implemented: own container, no root, no Linux capabilities, no way into the home network, outside only through a proxy with a fixed list | On both systems, plus the security run below | The limit is the sandbox, not the project folder: tasks can reach other projects in the same sandbox. Needs Docker 28 or newer |
+| **Cancelling tasks (0.7.8)** | Implemented: the command that is running ends too | With `sleep 120` on both systems, the process was gone afterwards | In the extended tool mode, subagents can keep running. After a restart of only the coding gateway, coding can be blocked until the whole container restarts |
+| **Speech** (recognition and reading aloud, on the server) | Implemented, German and English | 0.7.8: one German sentence was spoken and recognised again on a new installation | Recording in the browser and the voice UI were not tried again with 0.7.8. **The microphone is switched off in the admin panel** |
+| **Android app** (separate, its source code is not in this repository) | Implemented: pairing, conversations, dictation. A development version also has tasks | Task functions: **no** | Not publicly released yet. The task functions have 169 automated tests of their own, but no test on a phone and no independent review. Devices with the coding permission cannot start general tasks yet. During a cancel the app may briefly show "paused" |
+
+## Ways to install
+
+| Way | Status | Tried in practice |
+|---|---|---|
+| **Docker with published images** (`install.sh`) | v0.7.7 published. 0.7.8: **no images published**, neither on GitHub nor on Docker Hub. `nuorb-sandbox` and `nuorb-egress` do not exist there yet | 0.7.8 installed and updated from a **local** registry, with a copy of the release server and the origin check switched off for this test only. Without it, unverified files and images were rejected. The real check was tested with v0.7.7 (GitHub and Docker Hub). **Not tested:** downloading 0.7.8 images |
+| **Docker, built from source** (`install.sh --build`) | Implemented (0.7.8) | New installation, restart, new containers, update and one manual rollback |
+| **Docker Compose by hand** | Implemented, without coding | Not with 0.7.8 as a new installation |
+| **Proxmox LXC** (script and template, amd64) | Implemented, adapted for 0.7.8 | **No.** The 0.7.8 scripts only ran against imitated Proxmox commands. The template was not built |
+
+- **arm64:** the base images exist and v0.7.7 is published for arm64. The 0.7.8 images were **not built or started** on arm64.
+- **Going back (`--rollback`):** worked once by hand between two builds from source, after an update that had failed. **Not
+  verified:** the automatic way back of the update helper, going back to v0.7.7 and between published images. Projects are
+  never rolled back.
+- **Deleting all data with coding:** only tested with an imitation of Docker.
+- **Restarting the whole computer** was not tested with coding.
+
+## Test results
+
+The table shows different kinds of checks. **Please do not add the numbers up.** Repeated runs of the same checks count once.
+
+| Kind of check | Result (local, amd64, 1 December 2026) |
+|---|---|
+| **Automated tests** (unit tests and tests with imitated services) | 2,090 run, of which 15 were skipped, 0 failed. They include the tests of the installer |
+| **Deliberate errors** | 36 of 36 errors put into the installation were found by these tests. This checks the tests, it is not 36 more product tests |
+| **Security run of the sandbox** in a separate test setup (mock model) | 601 checks passed (164 sandbox, 206 files, 231 tool rules), 0 failed, 0 skipped |
+| **The same sandbox checks** on a system installed with `install.sh` | 156 passed, 0 failed, 1 skipped (covered by the run above). A repeat on another system, not additional checks |
+| **New installation with real use** (local Qwen model) | The same 14 checks on two new installations (from source and release-like), all passed |
+| **Restart, new containers, updates, rollback** | The same 6 checks each time. All passed with the final code. Restart and new containers were tested with a slightly earlier build, before the last fix of the file permissions |
+| **Proxmox scripts** (imitated Proxmox) | 73 passed |
+| **Linters** (ruff, mypy, shellcheck) | No findings |
+
+One update test failed at first: some files in an image could not be executed. The image build now sets and checks these
+permissions, and the repeated update passed. The test results of the public repository are on the
+[Actions page](https://github.com/Anarki-LNX/nuorb/actions?query=branch%3Awork-next). A push to `work-next` runs the automated
+tests, the linters and a check for known vulnerabilities in the Python packages. It does **not** run the Docker end-to-end
+test or the migration test.
+
+## Known limits
+
+- NuOrb is a young project and mostly written by AI ([AI declaration](AI_DECLARATION.md)). Before 0.7.8 is released, the
+  maintainer still has to go through the open security points.
+- In the extended tool mode, shell and file tools run in the NuOrb container. This mode does not separate paired devices
+  from each other. It is off by default.
+- Search in past conversations only works in the admin panel chat. It is not filtered by owner there, so it also covers
+  conversations from devices. It is blocked for paired devices and tasks until it can filter.
+- Several agents working together is not a goal at the moment. NuOrb relies on **one dependable agent**.
+
+## Roadmap
+
+The order can change, and there are no dates. Security, privacy and local models come first.
+
+1. **Before a release of 0.7.8:** published test images, new installations with them (also in an LXC), open security points,
+   updates and going back
+2. **Premium Orb** and a simpler conversation view
+3. **Secure voice control in the browser.** Until then the microphone stays off in the admin panel
+4. **Sign in with ChatGPT**, only if OpenAI officially supports it for an app like NuOrb
+5. **Android:** control tasks reliably and use less battery
+6. **Better reports:** complete and easy-to-read changes, test results with a clear source
+7. **Work on your own projects:** copy them into the sandbox safely and take over changes only after you approve them
+8. **Authorized Linux computers:** run tasks only on computers you approve, with fixed host keys, a separate user and few
+   permissions
+
+Earlier plans for many agents working together are **not** part of this roadmap.

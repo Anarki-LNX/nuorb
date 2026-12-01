@@ -1,5 +1,8 @@
 # NuOrb auf Proxmox VE (LXC)
 
+> **Entwicklungs-Branch `work-next` (0.7.8-dev.1), kein Release.** Die Befehle und das Template unten installieren **v0.7.7**. Der LXC-Weg
+> wurde mit 0.7.8 **nicht auf einem echten Proxmox-Host geprüft**, siehe [STATUS.de.md](../STATUS.de.md#installationswege).
+
 [English](proxmox.md) · [Installationsanleitung](../INSTALL.de.md)
 
 Wer [Proxmox VE](https://www.proxmox.com/de/proxmox-virtual-environment) betreibt, kann NuOrb in einen eigenen
