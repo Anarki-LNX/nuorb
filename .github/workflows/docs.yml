@@ -1,0 +1,20 @@
+# Checks the public documentation: links, anchors, images, private data and the dash rule
+# (.github/scripts/check_docs.py). Runs for every change of Markdown files or of this check itself.
+# Product changes are checked by tests.yml, which skips its product checks only for documentation-only changes.
+name: docs
+on:
+  push:
+    paths: ["**.md", "docs/**", ".github/scripts/check_docs.py", ".github/workflows/docs.yml"]
+  pull_request:
+    paths: ["**.md", "docs/**", ".github/scripts/check_docs.py", ".github/workflows/docs.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Links, anchors, private data, dashes
+        run: python3 .github/scripts/check_docs.py

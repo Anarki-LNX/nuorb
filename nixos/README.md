@@ -1,5 +1,8 @@
 # nixos/: phone configuration (Xiaomi Mi 11 Lite 4G, `courbet`)
 
+> **Not part of the current NuOrb.** This folder is from an earlier hardware experiment (NuOrb on a phone with NixOS).
+> It is kept for reference and is not maintained. The current product: [README](../README.md).
+
 NixOS on top of [ElXreno/nixos-courbet](https://github.com/ElXreno/nixos-courbet) (device module, boot image)
 and ElXreno's mainline kernel branch `courbet-7.3`.
 

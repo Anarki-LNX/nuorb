@@ -1,7 +1,8 @@
 # NuOrb on Proxmox VE (LXC)
 
-> **Development branch `work-next` (0.7.8-dev.2), not a release.** The commands and the template below install **v0.7.7**. The LXC way
-> was **not verified on a real Proxmox host** with 0.7.8, see [STATUS.md](../STATUS.md#ways-to-install).
+> **For the Development Preview 0.7.8-dev.2** use an LXC that you create yourself and install the preview inside it, as described in
+> [INSTALL.md](../INSTALL.md#in-an-existing-lxc). That way was tried in practice. The script and the template on this page install the
+> **older release v0.7.7**. Their versions for the new generation were not tried on a real Proxmox host.
 
 [Deutsch](proxmox.de.md) · [Install guide](../INSTALL.md)
 
@@ -174,7 +175,7 @@ The template starts in English; you choose the language in the setup wizard.
    ```
    (only available until a password is set).
 4. Choose a password and follow the setup: name, language, voice, **brain**. How to prepare Ollama, llama.cpp,
-   vLLM, LM Studio or Claude is described in the [install guide, section 4](../INSTALL.md#4-brain).
+   vLLM, LM Studio or Claude is described in the [user guide](guide.md#local-models).
 
 **Give the CT a fixed address** (DHCP reservation in your router, or a static IP). NuOrb creates its certificate for
 the address it has on the first start, and paired phones remember it.
@@ -206,7 +207,7 @@ An update also keeps coding and the chosen source of the images.
 
 **Switch coding on later** (from v0.7.8, **images only as a test version, not tried in an LXC**): run `update --coding` in the CT, or `… _ update 120 --coding`
 from the host. This also works for the template. It needs about 1 GB more disk and up to 2 GB more RAM (recommended:
-8 GB). The CT stays unprivileged and needs no more features. Details: [INSTALL.md, coding](../INSTALL.md#coding-optional).
+8 GB). The CT stays unprivileged and needs no more features. Details: [user guide, coding](guide.md#coding-sandbox).
 
 In CTs from before v0.7.8, `nuorb-setup-code` and `nuorb-reset-password` no longer find the data after the update. Then
 run the update **once from the host**, this renews both commands.
@@ -262,7 +263,7 @@ need it.
 | Setup: speech models stuck, *no internet connection* | The CT has no internet: gateway and DNS of the CT (*Network*, *DNS* tab), Proxmox firewall rules for the CT. |
 | Setup code not shown | NuOrb is still starting (1 to 2 minutes). Try `pct exec 120 -- nuorb-setup-code` again. Once a password is set there is no code any more. |
 | Forgot the admin password | `pct exec 120 -- nuorb-reset-password` (asks y/N, `--yes` without asking) shows a new setup code; the old password stops working (a copy of the old login data is kept as `auth.json.bak-<time>`). Settings, memory and paired phones stay. |
-| Ollama *not reachable* | Ollama must listen on the network and allow the CT's IP in its firewall. The setup shows the exact commands. Details: [INSTALL.md, troubleshooting](../INSTALL.md#8-troubleshooting). |
+| Ollama *not reachable* | Ollama must listen on the network and allow the CT's IP in its firewall. The setup shows the exact commands. Details: [INSTALL.md, troubleshooting](../INSTALL.md#12-troubleshooting). |
 | CT killed or very slow, *out of memory* in the host log | Too little RAM. Give the CT at least 6 GB: `pct set 120 -memory 6144`. |
 | *IP changed*: app shows a certificate error | Best: give the CT its old address back (DHCP reservation). Otherwise add the new IP to `NUORB_HOSTS` in `/root/nuorb/.env` inside the CT, run `cd /root/nuorb && docker compose up -d` there and pair the phones again. |
 | `vzdump` snapshot mode fails | Storage without snapshots. Use `--mode stop` or `--mode suspend`. |
