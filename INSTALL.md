@@ -1,242 +1,255 @@
 # Installing NuOrb
 
-**▶ Prefer video?** Watch the 3-minute install tutorial: https://youtu.be/NO66dwKtCvg
+[Deutsch](INSTALL.de.md) · [README](README.md) · [User guide](docs/guide.md)
 
-[Deutsch](INSTALL.de.md)
+This guide installs the **Development Preview 0.7.8-dev.2**. It is a public test version for **amd64**, not a release. Which
+ways were tried in practice: [docs/quality.md](docs/quality.md#practical-installations).
 
-NuOrb is a private voice assistant you run yourself: **one Docker container** on a home server, a Proxmox VM/LXC or
-your PC. Your phone (NuOrb app) or any browser in your home network talks to it.
-
-## Which way?
-
-| Way | For whom | How |
-|---|---|---|
-| **Installer** (Docker) | most people: any Linux machine, home server, VM or PC, amd64 or arm64 | one command, see below |
-| **Docker Compose** (manual) | people who manage their containers with Compose themselves | `compose.yaml` + `.env`, see section 6 |
-| **Proxmox LXC** | Proxmox VE users (amd64) who want NuOrb as its own container with `vzdump` backups | one command in the host shell or a ready-made template: **[docs/proxmox.md](docs/proxmox.md)** |
-
-### Proxmox LXC
-
-On a Proxmox VE host, run this in the **host** shell (node → *Shell*):
-
-```bash
-bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/nuorb-lxc.sh)"
-```
-
-A dialog asks for the settings (defaults: Debian 12, unprivileged, 4 cores, 6 GB RAM, 24 GB disk, DHCP on `vmbr0`),
-creates the container and shows the admin address and setup code at the end. Prefer a ready-made template? It is on
-the [release page](https://github.com/Anarki-LNX/nuorb/releases/latest). Everything else (template, update, backup,
-uninstall, troubleshooting): **[docs/proxmox.md](docs/proxmox.md)**. Sections 3 to 5 of this guide apply to the LXC as well.
+**Contents:** [1. Requirements](#1-requirements) · [2. Which way](#2-which-way) ·
+[3. Check the origin of the images](#3-check-the-origin-of-the-images) · [4. Install the preview](#4-install-the-preview) ·
+[5. Proxmox VE](#5-proxmox-ve) · [6. Build from source](#6-build-from-source) · [7. First setup](#7-first-setup) ·
+[8. Network and firewall](#8-network-and-firewall) · [9. Updates](#9-updates) · [10. Backups](#10-backups) ·
+[11. Uninstall](#11-uninstall) · [12. Troubleshooting](#12-troubleshooting)
 
 ## 1. Requirements
 
-| | Minimum |
+| | Needed |
 |---|---|
-| Machine | Linux, amd64 or arm64, 4 CPU cores, 4 GB free RAM, 8 GB disk |
-| Software | Docker with Compose v2 (the installer tells you the exact command if it is missing) |
-| Internet | once, for the image (~1.2 GB) and the speech models (~530 MB) |
-| Brain | an [Ollama](https://ollama.com) server or any OpenAI-compatible server (llama.cpp, vLLM, LM Studio) **or** an [Anthropic API key](https://console.anthropic.com) (Claude), or both |
-| Network | phone and server in the same home network, or connected by VPN (WireGuard, Tailscale) |
+| **Computer** | Linux on **amd64**: a home server, a PC, a VM or a Proxmox LXC. The preview images exist for amd64 only |
+| **CPU and memory** | 4 cores, about **6 GB RAM**. NuOrb itself may use up to 4 GB, the coding sandbox up to 2 GB more |
+| **Disk** | about **8 GB free**. A new installation with coding used about 6.4 GB (images 5.6 GB, data and speech models 0.8 GB) |
+| **Docker** | Docker Engine **28 or newer** with Compose v2. Coding also needs seccomp, which Docker has on by default |
+| **GitHub CLI** | `gh`, a current version, for the cryptographic origin check, see [section 3](#3-check-the-origin-of-the-images) |
+| **Language model** | a server for language models in your network: [Ollama](https://ollama.com), llama.cpp, vLLM, LM Studio or another OpenAI-compatible server, with at least **64k context** and tool calling. A cloud model with your own API key is optional |
+| **Internet** | once for the images (about 1.2 GB download for NuOrb) and the speech models (about 530 MB) |
+| **Network** | your devices in the same home network as the server, or connected by a VPN. Never open the ports to the internet |
 
-Docker in your own Proxmox LXC: enable nesting and keyctl first. On the Proxmox host: `pct set <ID> -features nesting=1,keyctl=1`.
-Or skip that and use the ready-made [Proxmox LXC](docs/proxmox.md).
+The installer checks Docker, Compose, your Docker permissions and the container network and prints the exact fix for your
+distribution if something is missing.
 
-## 2. One-command install
+## 2. Which way
+
+| Way | Installs | Tried in practice |
+|---|---|---|
+| **[Preview from Docker Hub](#4-install-the-preview)** (recommended) | `anarkilnx/nuorb*:0.7.8-dev.2` | Yes: new installations on a PC and in an existing Proxmox LXC |
+| **[Preview from GitHub Container Registry](#from-the-github-container-registry)** | `ghcr.io/anarki-lnx/nuorb*:0.7.8-dev.2`, the same images with the same digests | The images were checked, an installation from there was not tried separately |
+| **[In an existing Proxmox LXC](#in-an-existing-lxc)** | the preview, inside a Debian LXC you create | Yes |
+| **[Build from source](#6-build-from-source)** | your own images from the branch `work-next` | Yes, with an earlier development version |
+| **[Proxmox script and template](#5-proxmox-ve)** | the older release **v0.7.7**, not the preview | Not with the preview |
+
+The one-line installer `releases/latest/download/install.sh` and the image tag `latest` install the older release v0.7.7.
+They do not contain the new generation of NuOrb. Use the commands below for the preview.
+
+## 3. Check the origin of the images
+
+Every published NuOrb image has a signed proof of origin from GitHub (build provenance). It says which workflow built the image
+from which commit. With a current GitHub CLI, the installer checks this proof for each image **before it starts anything** and
+pins the image to its digest. No GitHub account and no login are needed for this.
+
+**Install the GitHub CLI** from its official source. Packages of some distributions are too old for this check.
+
+Debian, Ubuntu (as root, the commands from [cli.github.com](https://github.com/cli/cli/blob/trunk/docs/install_linux.md)):
 
 ```bash
-curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/install.sh | bash
+install -d -m 755 /etc/apt/keyrings
+curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
+chmod 644 /etc/apt/keyrings/githubcli-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list
+apt-get update && apt-get install -y gh
 ```
 
-Works from any shell (also fish/zsh, the script runs in bash). German: append `-s -- --lang de`.
+Fedora: `sudo dnf install gh` · Arch, CachyOS: `sudo pacman -S github-cli` · other systems: [cli.github.com](https://cli.github.com).
 
-The installer:
+**Check that your gh is suitable.** This must print three lines:
 
-1. checks curl, Docker, Docker Compose, your Docker permissions and Docker's network settings and prints the exact fix
-   for your distribution (Debian/Ubuntu, Fedora, Arch/CachyOS, openSUSE, Alpine);
-2. asks only what it cannot detect: language, this server's IP address (detected, Enter confirms), Ollama (detected
-   if it runs on this machine);
-3. checks the firewall (ufw/firewalld) and shows the rules needed for the home network. It runs them **only if you
-   say yes** and never opens anything to the internet;
-4. downloads and starts NuOrb, waits until it is ready and then shows **the admin address and the setup code**.
-
-Options: `--dir DIR` (default `~/nuorb`), `--ports 8443,8444`, `--lang de|en`, `--ip 192.168.1.50`,
-`--ollama http://192.168.1.50:11434|none`, `--yes` (no questions; never runs sudo), `--no-firewall`, `--uninstall`.
-Example: `curl -fsSL …/install.sh | bash -s -- --lang en --ports 9443,9444`.
-
-Running the same command again **updates or repairs** the installation. Your settings and data stay.
-
-## 3. First steps
-
-1. Open `https://<server-ip>:8444` (e.g. `https://192.168.1.50:8444`). The browser warns about the certificate:
-   expected, NuOrb creates its own. Continue.
-2. Enter the **setup code** shown by the installer, choose a password.
-3. Follow the setup: name, language, voice, **brain** (Ollama and/or Claude).
-4. **Pair your phone:** admin panel → *Pair device* → scan the QR code with the NuOrb app. The code is valid for
-   10 minutes and only once. A browser can be paired the same way (`https://<server-ip>:8443`).
-
-Forgot the setup code? `docker compose -f ~/nuorb/compose.yaml logs nuorb | grep -i "setup code"`
-(only shown until a password is set).
-
-## 4. Brain
-
-### Ollama (local, free, nothing leaves your home)
-
-On the computer running Ollama:
-
-- let it listen on the network: `sudo systemctl edit ollama` → add
-  ```
-  [Service]
-  Environment="OLLAMA_HOST=0.0.0.0"
-  Environment="OLLAMA_CONTEXT_LENGTH=65536"
-  ```
-  then `sudo systemctl restart ollama`. **NuOrb needs at least 64k context.**
-- firewall on that computer: allow port 11434 from your home network only, e.g. `sudo ufw allow from 192.168.1.0/24 to any port 11434 proto tcp`.
-  If Ollama runs **on the same machine** as NuOrb, also allow Docker: `sudo ufw allow from 172.16.0.0/12 to any port 11434 proto tcp`.
-- in the setup, enter the **IP address** of that computer, e.g. `http://192.168.1.50:11434`, also when it is the
-  same machine. Names like `pc.local` often do not resolve inside the container.
-- good models: ones with tool use, e.g. Gemma, Qwen, Llama 3.x (8B+).
-
-### llama.cpp, vLLM, LM Studio instead of Ollama
-
-NuOrb works with **any server that speaks the OpenAI chat API**. In the setup choose
-**“OpenAI-compatible”**, enter the address (with port, without `/v1`) and, if the server needs one, the API key.
-The installer detects such servers on the same machine (ports 8080, 8000, 1234) on its own.
-
-Requirements for every server: **tool calling** must work, **context ≥ 64k (65536)**, it must **listen on the network**
-(not only 127.0.0.1), and its port must be open in the firewall of that computer (from Docker: `172.16.0.0/12`).
-
-**llama.cpp** (`llama-server`, port 8080):
 ```bash
-llama-server -m Qwen3-8B-Q4_K_M.gguf --alias qwen3-8b --host 0.0.0.0 --port 8080 -c 65536 -ngl 99 --jinja \
-  -ctk q8_0 -ctv q8_0 --api-key YOUR_KEY        # --api-key is optional
+gh attestation verify --help | grep -oE -- '--(source-ref|deny-self-hosted-runners|signer-workflow)' | sort -u
 ```
-- `--alias` gives the model a short name (otherwise it is called like the file path).
-- Model with a native 32k window (e.g. Qwen3 ≤ 32B): add `--rope-scaling yarn --rope-scale 2 --yarn-orig-ctx 32768`.
-- Context does not fit into VRAM: keep `-ctk q8_0 -ctv q8_0` (half the KV cache) or use a smaller model.
-- Tested: Qwen3-4B Q4_K_M with 64k context: knowledge questions, clock and notes via tools work.
 
-**vLLM** (port 8000):
+**During the installation** you see one line per image, for example:
+
+```text
+✓ Image sha256:a3243403… is attested by the NuOrb image workflow for 0.7.8-dev.2 (nuorb) (verified)
+```
+
+If the check is not possible (no suitable gh, GitHub not reachable), the installer warns. In a terminal it asks whether to
+continue without the check, and the default answer is **no**. With `--yes` or without a terminal it stops and changes nothing.
+If an image has **no valid** proof of origin, the installer never starts it. Please do not skip this check.
+
+**Check an image yourself** (here `gh` needs a login with `gh auth login`):
+
 ```bash
-vllm serve Qwen/Qwen3-8B --host 0.0.0.0 --port 8000 --max-model-len 65536 \
-  --enable-auto-tool-choice --tool-call-parser hermes
+gh attestation verify oci://docker.io/anarkilnx/nuorb:0.7.8-dev.2 --repo Anarki-LNX/nuorb \
+  --signer-workflow Anarki-LNX/nuorb/.github/workflows/docker.yml
 ```
-- Tool parser per model family: Qwen2.5/3 → `hermes`, Llama 3.1+ → `llama3_json`, Mistral → `mistral`, gpt-oss → `openai`.
-- Without `--enable-auto-tool-choice` vLLM rejects requests with tools (HTTP 400) and NuOrb does not answer.
-- Model with a native 32k window (e.g. Qwen2.5): stretch it with YaRN:
-  `--hf-overrides '{"rope_parameters":{"rope_type":"yarn","factor":2.0,"original_max_position_embeddings":32768,"rope_theta":1000000.0},"max_position_embeddings":65536}'`
-  (`rope_theta` from the model's `config.json`; without it vLLM 0.34 fails at start).
-- Optional `--api-key YOUR_KEY`; NuOrb then reports a missing or wrong key in the connection test.
-- Without an NVIDIA GPU there is the official CPU image `vllm/vllm-openai-cpu` (slow, only for small models): add
-  `--shm-size 512m` to `docker run` and `-e VLLM_CPU_KVCACHE_SPACE=2` (GB for the context).
-- Tested: vLLM 0.34.0 (CPU image) with Qwen2.5-0.5B-Instruct and 64k context (YaRN): detection, version,
-  context, API key errors, tool calls and the confirmation card work. The 0.5B model itself answers poorly;
-  for everyday use take 8B or larger on a GPU.
 
-**LM Studio** (port 1234): Developer tab → start the server, switch on *Serve on Local Network*. When loading the
-model set **Context Length ≥ 65536** (the default is often 4096). Headless (`llmster`, installer from lmstudio.ai):
+The digests of the preview are listed in [docs/quality.md](docs/quality.md#published-images).
+
+## 4. Install the preview
+
 ```bash
-lms daemon up
-lms server start --port 1234 --bind 0.0.0.0
-lms load qwen3-4b-instruct-2507 --context-length 65536 --gpu max --identifier qwen3-4b
+git clone https://github.com/Anarki-LNX/nuorb.git nuorb-src
+cd nuorb-src
+git checkout ad4f916
+./install.sh --source docker --image-version 0.7.8-dev.2 --registry dockerhub --coding
 ```
-- **Load the model before NuOrb asks.** A model LM Studio loads on demand gets the default context and already the
-  first question fails (“conversation has grown too long”). The connection test shows the loaded context and warns
-  when no model is loaded or the context is below 64k.
-- Embedding models from LM Studio are not offered as brain.
-- API tokens: switch on *Require Authentication* in the app (Developer → Server Settings) and enter the token in NuOrb.
-  `lms` (llmster 0.1.2) has no option for it. Without it LM Studio accepts any key.
-- Tested: LM Studio llmster 0.1.2 (llama.cpp Vulkan runtime 2.83.0) with Qwen3-4B-Instruct-2507 Q4_K_M and 64k context:
-  knowledge questions, clock via tool and the confirmation card work.
 
-**LocalAI** (port 8080): in the model YAML set `context_size: 65536` and enable the function template.
+- `git checkout ad4f916` takes the installer and compose files of exactly the commit the preview images were built from.
+  Newer commits on `work-next` are not part of these images.
+- `--source docker` takes the compose files from this checkout, `--image-version` chooses the preview images.
+- `--coding` also installs the coding sandbox and its proxy. Leave it out if you do not want coding, see the
+  [guide](docs/guide.md#coding-sandbox).
+- German: add `--lang de`.
 
-Not every server is tested equally: llama.cpp, Ollama, vLLM (CPU image) and LM Studio were tested with NuOrb;
-LocalAI follows its documentation. Existing Ollama installations keep working unchanged.
+The installer asks only what it cannot detect: language, the address of this server, and your language model server (it finds
+Ollama and other servers on the same machine itself). It checks the firewall and shows the rules it needs, and it runs them only
+if you say yes. At the end it shows **the address of the admin panel and the setup code**.
 
-### Claude (no own GPU needed, costs per question)
+**Options:** `--dir DIR` (default `~/nuorb`), `--ports 8443,8444`, `--lang en|de`, `--ip 192.168.1.50`,
+`--llm http://192.168.1.50:11434`, `--name NAME` and different ports for a second installation, `--no-firewall`, `--yes` (no
+questions). All options: `./install.sh --help`.
 
-Create a key at [console.anthropic.com](https://console.anthropic.com), enter it in the setup. Set a spending limit
-there. A short voice question costs about 0.1-0.5 cents with Haiku. Conversation text goes to Anthropic (USA); audio
-always stays local. *Both (automatic)* uses Ollama and falls back to Claude when the PC is off.
+### From the GitHub Container Registry
 
-## 5. Firewall and ports
+Replace `--registry dockerhub` with `--registry ghcr`. The images there have the same digests as on Docker Hub.
+
+### What the installer sets up
+
+| Container | Image | Purpose |
+|---|---|---|
+| `nuorb` | `nuorb` | assistant, voice UI (port 8443), admin panel (port 8444), speech recognition and output |
+| `nuorb-sandbox` | `nuorb-sandbox` | with `--coding`: the isolated workspace of project tasks |
+| `nuorb-egress` | `nuorb-egress` | with `--coding`: the proxy, the only way out of the sandbox |
+
+All three images always have the same version. Before it says "ready", the installer checks that NuOrb stays healthy and that
+the sandbox has no way into your network. If the isolation is not right, it stops the sandbox and **coding stays off**.
+
+## 5. Proxmox VE
+
+### In an existing LXC
+
+This is the way the preview was tried on Proxmox: a Debian 12 LXC that you create yourself, with Docker inside.
+
+1. Create an **unprivileged** Debian 12 LXC with 4 cores, 6 GB RAM and 24 GB disk.
+2. On the Proxmox host, allow Docker in it: `pct set <ID> -features nesting=1,keyctl=1`, then restart the LXC.
+3. Inside the LXC, install Docker from [docs.docker.com](https://docs.docker.com/engine/install/debian/), then `git` and the
+   GitHub CLI ([section 3](#3-check-the-origin-of-the-images)).
+4. Run the commands from [section 4](#4-install-the-preview) inside the LXC.
+
+Do not make the LXC privileged and do not loosen its AppArmor profile to get Docker running.
+
+### Proxmox script and template
+
+The script `nuorb-lxc.sh` and the ready-made template on the release page create a complete LXC, but they install the **older
+release v0.7.7**. Versions of both for the new generation exist in the source code, but were not tried on a real Proxmox host.
+Details: [docs/proxmox.md](docs/proxmox.md).
+
+## 6. Build from source
+
+```bash
+git clone --branch work-next https://github.com/Anarki-LNX/nuorb.git nuorb-src
+cd nuorb-src
+./install.sh --build --coding
+```
+
+This builds all images from the current development branch and installs them as above. It needs about 10 minutes and about
+10 GB more free disk. The images are called `localhost/nuorb…`, so nothing with that name is ever downloaded. `work-next` can
+contain changes that are newer than the preview and less tested.
+
+## 7. First setup
+
+1. Open the address the installer showed, for example `https://192.168.1.50:8444`. The browser warns about the certificate:
+   NuOrb creates its own. Continue, or import `https://<server>:8443/nuorb-ca.crt` as a trusted certificate.
+2. Enter the **setup code** and choose a password.
+3. Follow the setup: name, language, voice and **the language model**.
+
+Everything after that, from models to tasks: [docs/guide.md](docs/guide.md).
+
+Lost the setup code? It is only shown until a password is set:
+`docker compose -f ~/nuorb/compose.yaml logs nuorb | grep -i "setup code"`.
+
+## 8. Network and firewall
 
 | Port | What | Who needs it |
 |---|---|---|
-| 8443 | app/UI | phones and browsers in your home network |
+| 8443 | voice UI and app interface | paired phones and browsers in your home network |
 | 8444 | admin panel | your browser in the home network |
 
-Never forward these ports on your router. When away, use a VPN into your home network.
+**Never forward these ports on your router.** When you are away, use a VPN into your home network (WireGuard, Tailscale).
+By default both ports only answer requests from private networks.
 
-**ufw** (Ubuntu, CachyOS, Arch …):
+**ufw** (Ubuntu, Debian, Arch, CachyOS):
+
 ```bash
 sudo ufw default allow routed                                             # containers may reach the internet
 sudo ufw allow from 192.168.1.0/24 to any port 8443,8444 proto tcp        # your home network only
 sudo ufw reload
 ```
+
 **firewalld** (Fedora, openSUSE):
+
 ```bash
 sudo firewall-cmd --permanent --add-rich-rule='rule family=ipv4 source address=192.168.1.0/24 port port=8443 protocol=tcp accept'
 sudo firewall-cmd --permanent --add-rich-rule='rule family=ipv4 source address=192.168.1.0/24 port port=8444 protocol=tcp accept'
 sudo firewall-cmd --reload
 ```
+
 Replace `192.168.1.0/24` with your home network.
 
-## 6. Manual installation (alternative)
+## 9. Updates
+
+- **Run the same install command again** from the same checkout. Settings, data, paired devices and coding stay. Before every
+  update the installer saves the settings and the data volumes to `~/nuorb/backups/` (the last five are kept) and writes each
+  step to `~/nuorb/update.log`.
+- **A newer preview:** `git fetch`, check out the commit named for it, and use its `--image-version`.
+- **The admin panel** only looks for releases. A preview installation is updated with the install command, not from the panel.
+- **Going back:** `./install.sh --rollback` restores the backup made before the last update. Projects in the sandbox are never
+  rolled back. Going back was tried by hand between two builds from source. The automatic way back of the update helper and
+  going back between published images are not verified, see [docs/quality.md](docs/quality.md#gaps-and-known-errors).
+
+## 10. Backups
+
+The installer makes a backup before every update. For a backup of your own, stop NuOrb first. These volumes belong together:
+
+| Volume | Content |
+|---|---|
+| `nuorb_data` | conversations, memory, settings of the assistant |
+| `nuorb_state` | admin access, paired devices, certificates, tool rules |
+| `nuorb_coding`, `nuorb_sandbox_work` | with coding: coding data and your projects in the sandbox |
+| `nuorb_models` | speech models, can be downloaded again |
 
 ```bash
-mkdir -p ~/nuorb && cd ~/nuorb
-curl -fsSLO https://github.com/Anarki-LNX/nuorb/releases/latest/download/compose.yaml
-curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/SHA256SUMS | grep " compose.yaml$" | sha256sum -c   # optional: check against the release checksums
-curl -fsSL  https://github.com/Anarki-LNX/nuorb/releases/latest/download/env.example -o .env
-nano .env                       # at least NUORB_HOSTS=192.168.1.50 (this server's IP), NUORB_LANG, TZ
-docker compose up -d
-docker compose logs -f nuorb    # wait for "setup code", Ctrl+C
+cd ~/nuorb && docker compose stop
+docker run --rm -v nuorb_data:/d -v "$PWD":/b debian tar czf /b/nuorb-data.tgz --numeric-owner -C /d .
+docker run --rm -v nuorb_state:/s -v "$PWD":/b debian tar czf /b/nuorb-state.tgz --numeric-owner -C /s .
+docker compose start
 ```
-The settings names start with `NUORB_` for historical reasons; they are explained in `.env`.
 
-The image is published on GitHub (`ghcr.io/anarki-lnx/nuorb`) and, with the same content, on
-[Docker Hub](https://hub.docker.com/r/anarkilnx/nuorb) (`anarkilnx/nuorb`, from version 0.6.6). To use Docker Hub, change
-the `image:` line in `compose.yaml` to `anarkilnx/nuorb:${NUORB_VERSION:-latest}`.
+The backups contain secrets (keys, password hashes). Keep them as private as the server.
 
-## 7. Update, backup, uninstall
+## 11. Uninstall
 
-- **Update:** run the install command again, or `cd ~/nuorb && docker compose pull && docker compose up -d`.
-  From v0.7.2 the install command first saves `.env`, the compose files and the data volume to
-  `~/nuorb/backups/` (the last five are kept) and writes every step to `~/nuorb/update.log`.
-- **Back to the previous version:** `curl -fsSL …/install.sh | bash -s -- --rollback` restores the backup made before
-  the last update, including the data.
-- **Manual backup:** `docker run --rm -v nuorb_data:/d -v "$PWD":/b debian tar czf /b/nuorb-data.tgz -C /d .`
-- **Check a release yourself:** from v0.7.2 every release is attested by GitHub. With the GitHub CLI:
-  `gh attestation verify SHA256SUMS --repo Anarki-LNX/nuorb` (the installer does this on its own when `gh` is logged in)
-  and `gh attestation verify oci://ghcr.io/anarki-lnx/nuorb:<version> --repo Anarki-LNX/nuorb` for the image.
-- **Uninstall:** `curl -fsSL …/install.sh | bash -s -- --uninstall`: asks before removing; data is only deleted
-  after typing `DELETE`.
-- **From v0.3.x or older** (container `nuorb`): just run the install command, it finds the old
-  installation, takes over its settings and keeps the data. Manually: `docker compose -p nuorb down`
-  (**without** `-v`), then the new `compose.yaml` and `docker compose up -d`.
+```bash
+./install.sh --uninstall
+```
 
-## 8. Troubleshooting
+It asks before it removes anything. Data is only deleted after you type `DELETE`, or with `--delete-data`.
+
+## 12. Troubleshooting
 
 | Problem | Cause and fix |
 |---|---|
-| `curl … \| bash` in fish shows an error | Use exactly the command above; fish passes the script to bash. Other commands from this guide: run `bash` first. |
-| `permission denied … docker.sock` | `sudo usermod -aG docker $USER`, log out and in again (or use sudo). |
-| Setup code not in the log yet | NuOrb is still starting (first start ~1-2 min). Wait, or: `docker compose exec nuorb cat /opt/data/nuorb/admin/setup-code.txt`. |
-| Setup: *“The container has no internet connection”*, speech models stuck | Host firewall drops container traffic: ufw `sudo ufw default allow routed && sudo ufw reload`; firewalld: `sudo firewall-cmd --permanent --zone=trusted --add-interface=docker0 && sudo firewall-cmd --reload`. |
-| Containers have no network at all | `/etc/docker/daemon.json` contains `"iptables": false` or `"bridge": "none"`. Remove both, `sudo systemctl restart docker`. |
-| `unable to derive the IP value for host-gateway` | Your Docker has no default bridge; do not use `host.docker.internal`, use the machine's IP. |
-| Ollama *not reachable* / ConnectTimeout | Ollama listens only on 127.0.0.1 → `OLLAMA_HOST=0.0.0.0`; firewall on the Ollama machine → allow 11434 (from Docker `172.16.0.0/12` if it is the same machine); use the IP, not `.local`. The setup shows the exact firewall commands for that computer. |
-| *context window … below 64,000* | Context too small → Ollama `OLLAMA_CONTEXT_LENGTH=65536`, llama.cpp `-c 65536`, vLLM `--max-model-len 65536`, LM Studio Context Length 65536; restart the server. |
-| llama.cpp/vLLM/LM Studio *not reachable* (Timeout) | The server listens only on 127.0.0.1 → `--host 0.0.0.0` / *Serve on Local Network*; open its port in the PC firewall (`sudo ufw allow from 172.16.0.0/12 to any port 8080 proto tcp`). |
-| *The server requires an API key* | The server was started with `--api-key` → enter the same key in the setup. |
-| vLLM: NuOrb does not answer, server log shows HTTP 400 | Start vLLM with `--enable-auto-tool-choice --tool-call-parser …`. |
-| Browser: *connection not private* | Expected with NuOrb's own certificate: continue, or import `https://<server-ip>:8443/nuorb-ca.crt`. |
-| App: certificate error after changing the IP | The IP is missing in `NUORB_HOSTS` in `~/nuorb/.env` → add it, `docker compose up -d`, pair again. |
-| Phone cannot connect | Same network/VPN? Firewall rule for 8443 (see 5)? Address in the app = `https://<server-ip>:8443`. |
-| *Port 8443 is already in use* | Install with other ports: `… \| bash -s -- --ports 9443,9444`. |
-| Old version still running (port conflict after update) | `docker compose -p nuorb down` (without `-v`), then run the installer again. |
-| Proxmox LXC: Docker does not start | On the host: `pct set <ID> -features nesting=1,keyctl=1`, restart the LXC. |
-| Smart home does not switch | See [docker/README.md](docker/README.md#smart-home-optional): works reliably with Claude; with a local model switch off the tool search. |
+| `permission denied … docker.sock` | `sudo usermod -aG docker $USER`, then log out and in again. |
+| The installer stops at the origin check | Install a current `gh` ([section 3](#3-check-the-origin-of-the-images)) and check that github.com is reachable. Then run the same command again. |
+| *Coding stays OFF* | The installer names the reason. Usually Docker is older than 28. Update Docker and run the installer again. Do not loosen the protection. |
+| Setup code not shown yet | NuOrb is still starting (1 to 2 minutes on the first start). `docker compose -f ~/nuorb/compose.yaml logs nuorb` shows the progress. |
+| *NuOrb is NOT ready* | The installer names the reason. `cd ~/nuorb && docker compose logs --tail 80 nuorb` shows more. |
+| Language model not reachable | The model server listens only on 127.0.0.1: for Ollama set `OLLAMA_HOST=0.0.0.0`. Open its port on that computer for your home network, and for Docker (`172.16.0.0/12`) if it runs on the same machine. Use the IP address, not a `.local` name. See the [guide](docs/guide.md#local-models). |
+| *context window … below 64,000* | Raise the context of the model server to 65536 and restart it. |
+| No internet in the container, speech models stuck | The firewall drops container traffic. ufw: `sudo ufw default allow routed && sudo ufw reload`. firewalld: `sudo firewall-cmd --permanent --zone=trusted --add-interface=docker0 && sudo firewall-cmd --reload`. |
+| *Port 8443 is already in use* | Install with other ports: `--ports 9443,9444`. |
+| Browser: *connection not private* | Expected with NuOrb's own certificate. Continue, or import `https://<server>:8443/nuorb-ca.crt`. |
+| Phone cannot connect | Same network or VPN? Port 8443 open for your home network? The address in the app is `https://<server>:8443`. |
+| Proxmox LXC: Docker does not start | On the host: `pct set <ID> -features nesting=1,keyctl=1`, then restart the LXC. |
 
-More details: [docker/README.md](docker/README.md).
+More technical details about the container: [docker/README.md](docker/README.md) (German, with an English summary).

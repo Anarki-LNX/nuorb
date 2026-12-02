@@ -1,0 +1,114 @@
+<p align="center">
+  <img src="docs/media/orb-hero.png" width="760" alt="Der Living Intelligence Orb von NuOrb im Admin-Panel beim Sprechen">
+</p>
+
+<h1 align="center">NuOrb</h1>
+
+<p align="center"><strong>Deine KI. Deine Hardware. Deine Regeln.</strong><br>
+Ein persönlicher Open-Source-KI-Assistent, den du selbst betreibst.</p>
+
+<p align="center">
+  <a href="INSTALL.de.md">Installation</a> ·
+  <a href="docs/guide.de.md">Anleitung</a> ·
+  <a href="docs/architecture.de.md">Architektur</a> ·
+  <a href="docs/quality.de.md">Qualität</a> ·
+  <a href="STATUS.de.md">Stand und Roadmap</a> ·
+  <a href="README.md">English</a>
+</p>
+
+> **Development Preview 0.7.8-dev.2.** Öffentliche Testversion für amd64, kein Release. Sie ist die hier gezeigte Version, und
+> die Installationsbefehle unten verwenden sie. Ältere Releases bleiben auf der [Release-Seite](https://github.com/Anarki-LNX/nuorb/releases).
+
+## Ein neuer Ansatz für persönliche Intelligenz
+
+NuOrb vereint Gespräche mit KI, Sprachbedienung, intelligente Aufgabensteuerung und abgeschottete Coding-Fähigkeiten in einer
+selbst gehosteten Open-Source-Plattform.
+
+Im Mittelpunkt steht der **Living Intelligence Orb**: eine ausdrucksstarke, interaktive Oberfläche, die auf die abgespielte
+Sprache, auf deine Bedienung und auf die Aktivität des Assistenten reagiert.
+
+NuOrb ist für lokale Intelligenz, Privatsphäre und deine Kontrolle gebaut. Du wählst deine Hardware, deine Sprachmodelle und
+wie deine KI arbeitet.
+
+Mehr als ein Chatbot. Mehr als ein Sprachassistent. Deine persönliche KI, nach deinen Regeln.
+
+<p align="center">
+  <a href="docs/media/orb-speaking-de.mp4"><img src="docs/media/orb-speaking.webp" width="720" alt="Der Orb, während NuOrb eine Antwort vorliest"></a><br>
+  <sub>Der Orb folgt der Stimme, die wirklich abgespielt wird. <a href="docs/media/orb-speaking-de.mp4">Die Aufnahme mit Ton ansehen</a>,
+  entstanden auf einer echten Installation der Preview mit einem lokalen Sprachmodell, in Echtzeit.</sub>
+</p>
+
+| | |
+|---|---|
+| <img src="docs/media/panel-large-de.png" alt="Die große Orb-Ansicht, während NuOrb eine Antwort spricht" width="420"> | <img src="docs/media/project-task-de.png" alt="Eine Projektaufgabe läuft in der Coding-Sandbox, der Orb ist angedockt" width="420"> |
+| **Gespräch** mit vorgelesener Antwort | **Projektaufgabe** in der abgeschotteten Coding-Sandbox |
+| <img src="docs/media/overview-de.png" alt="Die Übersicht des Admin-Panels mit den letzten Ergebnissen" width="420"> | <img src="docs/media/mobile-de.png" alt="Die große Orb-Ansicht auf einem Handy" width="200"> |
+| **Übersicht** mit den letzten Ergebnissen | **Auf dem Handy** |
+
+## Was NuOrb kann
+
+| | |
+|---|---|
+| **Gespräche** | Sprechen oder schreiben. Antworten liest eine Stimme vor, die auf deinem Server läuft. |
+| **Aufgaben** | Allgemeine Aufgaben laufen im Hintergrund. Projektaufgaben arbeiten in einer abgeschotteten Sandbox an einem Projekt. Du wählst immer selbst, was du startest. |
+| **Coding-Sandbox** | Optional. Ein eigener Container ohne root und ohne Linux-Fähigkeiten, kein Weg ins Heimnetz, Internet nur über einen Proxy mit fester Liste. |
+| **Lokal zuerst** | Ollama, llama.cpp, vLLM, LM Studio oder ein anderer OpenAI-kompatibler Server. Cloud-Modelle sind optional, mit eigenem Schlüssel, und werden erst nach deiner Freigabe genutzt. |
+| **Sprache** | Spracherkennung und Sprachausgabe auf deinem eigenen Server, auf Deutsch und Englisch. |
+| **Der Orb** | Eigener WebGL-Renderer ohne Bibliotheken. Er folgt der wirklich abgespielten Sprache, der Maus und dem Zustand des Assistenten. |
+| **Kontrolle** | Bestätigungskarten vor Aktionen mit Wirkung, Passwort für das Admin-Panel, Kopplung für Geräte, keine Telemetrie. |
+| **Smart Home** | Optional mit Home Assistant oder ioBroker. Schalten fragt immer zuerst nach. |
+
+Was davon praktisch erprobt, was experimentell und was geplant ist: [STATUS.de.md](STATUS.de.md).
+
+## Die Preview installieren
+
+Du brauchst einen Linux-Rechner (amd64) mit Docker 28 oder neuer, etwa 8 GB freien Speicher und einen Server für
+Sprachmodelle, zum Beispiel [Ollama](https://ollama.com). Alle Voraussetzungen und weiteren Wege: [INSTALL.de.md](INSTALL.de.md).
+
+```bash
+git clone https://github.com/Anarki-LNX/nuorb.git nuorb-src
+cd nuorb-src
+git checkout ad4f916
+./install.sh --source docker --image-version 0.7.8-dev.2 --registry dockerhub --coding --lang de
+```
+
+`ad4f916` ist der Commit, aus dem die Preview-Images gebaut wurden. Der Befehl installiert die veröffentlichten Images
+`anarkilnx/nuorb*:0.7.8-dev.2` und nie das ältere `latest`. Mit einer aktuellen [GitHub-CLI](INSTALL.de.md#3-herkunft-der-images-prüfen)
+prüft der Installer die kryptografische Herkunft jedes Images. Am Ende zeigt er die Adresse des Admin-Panels und einen Einrichtungscode.
+
+## Belegt, mit Quellen
+
+Die Preview-Images hat [dieser Lauf](https://github.com/Anarki-LNX/nuorb/actions/runs/46795985621) aus Commit `ad4f916` gebaut
+und veröffentlicht. Bei jeder Neuinstallation unten hat der Installer ihre Herkunft geprüft.
+
+| Prüfung | Ergebnis |
+|---|---|
+| Automatisierte Tests ([Referenzlauf](https://github.com/Anarki-LNX/nuorb/actions/runs/46734845505), `ad4f916`) | 2111 bestanden |
+| Sandbox- und Sicherheitsprüfungen (lokaler Testaufbau, `25fee00`) | 601 bestanden |
+| Veröffentlichte Images von außen geprüft (Digests, Plattform, Herkunft) | 64 von 64 Prüfungen |
+| Neuinstallation der Preview mit echtem lokalem Modell | Einrichtung, eine Coding-Aufgabe in der Sandbox, ein Abbruch, der Orb im Browser |
+| Neuinstallation in einem bestehenden Proxmox-LXC | installiert und in Betrieb |
+
+Was diese Zahlen umfassen, was nicht, und die bekannten Fehler: [docs/quality.de.md](docs/quality.de.md).
+
+## Dokumentation
+
+| | |
+|---|---|
+| [INSTALL.de.md](INSTALL.de.md) | Voraussetzungen, alle Installationswege, Herkunftsprüfung, Updates, Sicherung, Fehlerbehebung |
+| [docs/guide.de.md](docs/guide.de.md) | Ersteinrichtung, Modelle und Routing, Sprache, Aufgaben, Coding, Android-Kopplung, Smart Home |
+| [docs/architecture.de.md](docs/architecture.de.md) | Wie die Teile zusammenspielen |
+| [SECURITY.md](SECURITY.md) | Sicherheitsmodell und Meldung von Problemen |
+| [docs/quality.de.md](docs/quality.de.md) | Testergebnisse mit Version, Commit und Grenzen |
+| [STATUS.de.md](STATUS.de.md) | Was es gibt, was experimentell ist, was geplant ist |
+| [docs/proxmox.de.md](docs/proxmox.de.md) | Proxmox VE |
+
+## Open Source
+
+NuOrbs eigener Code steht unter [MIT](LICENSE) © 2026 Anarki-LNX. NuOrb baut auf [Hermes Agent](https://github.com/NousResearch/hermes-agent)
+von Nous Research auf. Die Sprachausgabe nutzt [Piper](https://github.com/OHF-Voice/piper1-gpl) (GPL-3.0) mit den Stimmen Thorsten
+und Joe (beide CC0), die Spracherkennung [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) mit NVIDIA Parakeet-TDT v3 (CC-BY-4.0).
+Alle Bestandteile und Lizenzen: [NOTICE.md](NOTICE.md), [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) und [SOURCES.md](SOURCES.md).
+
+NuOrb entsteht zum großen Teil mit KI-Unterstützung, siehe die [KI-Erklärung](AI_DECLARATION.md). Mitmachen:
+[CONTRIBUTING.md](CONTRIBUTING.md). Claude, Gemma, Qwen und andere Namen sind Marken ihrer jeweiligen Inhaber.
