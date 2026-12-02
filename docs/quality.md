@@ -100,8 +100,9 @@ with **169 automated tests** of their own. They were **not** tested on a phone a
 **A unit test that fails in CI: `test_abgekoppelter_prozess_im_container`.** It starts a detached process and expects to find it
 within 10 seconds. In the [run for commit `e91a3a7`](https://github.com/Anarki-LNX/nuorb/actions/runs/46800023750), a change of
 documentation only, it failed in **both attempts** (2,110 passed, 1 failed). The same test passed in both runs for `ad4f916` and
-10 of 10 times locally. Both failing attempts ran on an older runner image than the passing run. That is a clue, **not a proven
-cause**. The error is being investigated separately, and a later successful repeat will not count as a fix.
+10 of 10 times locally. It also passed in the later runs for `e4c270c` and `8bc57a9`, one of them on the same older runner
+image as the failing attempts, so the runner image does not explain it. The cause is **not proven**. The error is being
+investigated separately, and these successful runs do not count as a fix.
 
 **Other known errors and gaps:**
 
