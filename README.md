@@ -7,6 +7,18 @@
 <p align="center"><strong>Your AI. Your Hardware. Your Rules.</strong><br>
 A personal open-source AI assistant that you host yourself.</p>
 
+<p align="center"><strong><em>Built with ambition. Tested with rigor.</em></strong></p>
+
+<p align="center">
+  <a href="docs/quality.md#automated-tests"><img src="https://img.shields.io/badge/Unit_Tests-2%2C111_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2,111 unit tests passed"></a>
+  <a href="docs/quality.md#sandbox-and-security-run"><img src="https://img.shields.io/badge/Sandbox_%26_Security-601_checks_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="601 sandbox and security checks passed"></a>
+  <a href="docs/quality.md#published-images"><img src="https://img.shields.io/badge/Image_Verification-64%2F64_checks-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="64 of 64 image verification checks"></a>
+  <a href="INSTALL.md#3-check-the-origin-of-the-images"><img src="https://img.shields.io/badge/Image_Provenance-verified-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="Verified image provenance"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="MIT license"></a>
+</p>
+
+<p align="center"><sub>Development Preview 0.7.8-dev.2, commit <code>ad4f916</code>. Sources, test runs and known limits: <a href="docs/quality.md">quality report</a>.</sub></p>
+
 <p align="center">
   <a href="INSTALL.md">Install</a> ·
   <a href="docs/guide.md">User guide</a> ·
