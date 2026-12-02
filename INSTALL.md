@@ -1,8 +1,8 @@
 # Installing NuOrb
 
-> **Development branch `work-next` (0.7.8-dev.1), not a release.** The one-liners below install **v0.7.7**. Everything marked
-> "from v0.7.8" only exists when you [build this branch from source](#6-build-from-source-or-install-manually). **No images are
-> published** for 0.7.8. Which ways were tested: [STATUS.md](STATUS.md#ways-to-install).
+> **Development branch `work-next` (0.7.8-dev.2), not a release.** The one-liners below install **v0.7.7**. Everything marked
+> "from v0.7.8" only exists when you [build this branch from source](#6-build-from-source-or-install-manually). For 0.7.8 there are
+> only **test images for amd64** (section 6). Which ways were tested: [STATUS.md](STATUS.md#ways-to-install).
 
 **▶ Prefer video?** Watch the 3-minute install tutorial: https://youtu.be/NO66dwKtCvg
 
@@ -87,11 +87,11 @@ checks the origin of each image and pins its digest in `.env`.
 | Image (GitHub `ghcr.io/anarki-lnx/…`, Docker Hub `anarkilnx/…`) | For | Status |
 |---|---|---|
 | `nuorb` | always | published |
-| `nuorb-sandbox`, `nuorb-egress` | only with `--coding` | no release yet, only the test version `0.7.8-dev.1` (amd64) |
+| `nuorb-sandbox`, `nuorb-egress` | only with `--coding` | no release yet, only the test versions `0.7.8-dev.1` and `0.7.8-dev.2` (amd64) |
 
 Until v0.7.8 is out, `--coding` and `--registry` only exist in `install.sh` from the source code, and coding only works
 with `--build` or a test version (section 6). Test versions are named `X.Y.Z-dev.N` and never get the tag `latest`.
-So far there is `0.7.8-dev.1`, **for amd64 only**.
+So far there are `0.7.8-dev.1` and `0.7.8-dev.2` (with the new Orb), **for amd64 only**.
 
 ### Coding (optional)
 
@@ -246,9 +246,10 @@ This builds all the images you need and installs them as above. `--coding` works
   `--switch-to-release`.
 - The build needs internet, about 10 minutes and about 10 GB more free disk. Delete old `localhost/nuorb…` images yourself
   when you need the space. Going back needs the image of the previous version.
-- The published test images (**amd64 only**, not a release) need the matching source code. For `0.7.8-dev.1` that is commit
-  `7c3fb87`, so run `git checkout 7c3fb87` first. Newer changes on `work-next` are not in these images:
-  `./install.sh --source docker --image-version 0.7.8-dev.1 --registry dockerhub --coding`
+- The published test images (**amd64 only**, not a release) need the matching source code. For `0.7.8-dev.2` that is commit
+  `ad4f916`, so run `git checkout ad4f916` first. Newer changes on `work-next` are not in these images:
+  `./install.sh --source docker --image-version 0.7.8-dev.2 --registry dockerhub --coding`
+  For `0.7.8-dev.1` (without the new Orb) it is commit `7c3fb87` and `--image-version 0.7.8-dev.1`.
 
 ### Manually (without coding)
 
