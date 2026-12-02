@@ -2,7 +2,7 @@
 
 [English](STATUS.md) · [README](README.md) · [Installationsanleitung](INSTALL.de.md)
 
-**Entwicklungsversion 0.7.8-dev.1, Branch `work-next`, 1. Dezember 2026. Das ist kein Release.** Das neueste Release ist
+**Entwicklungsversion 0.7.8-dev.2, Branch `work-next`, 2. Dezember 2026. Das ist kein Release.** Das neueste Release ist
 v0.7.7. Die Einzeiler und die Images mit dem Tag `latest` installieren diese Version, ohne die unten mit **0.7.8** markierten Funktionen.
 
 ## Was die Wörter bedeuten
@@ -26,7 +26,7 @@ Praktische Prüfungen gab es bisher **nur auf amd64**, mit Docker 29 und einem l
 | **Lokale KI** (Ollama, llama.cpp, vLLM, LM Studio, andere OpenAI-kompatible Server) | Umgesetzt | 0.7.8 mit Ollama und einem Qwen-Modell, auf beiden Systemen | Die anderen Server wurden nur mit früheren Versionen geprüft, siehe [INSTALL.de.md](INSTALL.de.md#4-gehirn). Nötig sind mindestens 64k Kontext |
 | **Externe Modelle** (Claude, OpenAI, OpenRouter, DeepSeek, Gemini, Mistral, eigene Endpunkte) | Umgesetzt, optional, mit eigenem API-Schlüssel | Nicht mit 0.7.8 | Für andere Anbieter als Claude ist kein Lauf mit einem echten Schlüssel dokumentiert. Kosten berechnet der Anbieter. Für Coding wird ein Cloud-Modell nur genutzt, wenn du es erlaubst |
 | **Verwaltung mit Standard- und Expertenmodus (0.7.8)** | Umgesetzt. Der Modus ändert nur die Anzeige, nie die Rechte | Vom Maintainer im Browser auf dem Testserver, ohne eigenes Ergebnis für jeden Schritt. Außerdem in einem echten Browser mit Beispieldaten | Auf den neuen Installationen nicht im Browser bedient |
-| **Orb in drei Größen (0.7.8)**: Knopf, angedockt, groß | Umgesetzt. **Neuer Orb seit `0.7.8-dev.1`** (in diesen Images nicht enthalten), siehe [unten](#neuer-orb) | Nur die Version davor, vom Maintainer auf dem Testserver. Der neue Orb: siehe [unten](#neuer-orb) | Der Maintainer hat das neue Aussehen noch nicht abgenommen. Der Kontrast wurde nicht gemessen |
+| **Orb in drei Größen (0.7.8)**: Knopf, angedockt, groß | Umgesetzt. **Neuer Orb** in den Testimages `0.7.8-dev.2`, siehe [unten](#neuer-orb) | Nur die Version davor, vom Maintainer auf dem Testserver. Der neue Orb: siehe [unten](#neuer-orb) | Der Maintainer hat das neue Aussehen abgenommen. Der Kontrast wurde nicht gemessen |
 | **Gespräche** | Umgesetzt, es entsteht keine Aufgabe | Der Start auf den neuen Installationen. War auch Teil des Browsertests des Maintainers | Ein Gespräch im Panel ist nach dem Neuladen weg |
 | **Allgemeine Aufgaben (0.7.8)** | Umgesetzt, ohne Projekt und ohne Sandbox | Auf beiden Systemen | |
 | **Projektaufgaben (Coding, 0.7.8)** | Umgesetzt. Sie brauchen ein Sandbox-Projekt, sonst werden sie abgelehnt. Coding ist optional (`--coding`) | Kleine Aufgaben auf beiden Systemen: eine Datei lesen oder schreiben | Wie zuverlässig größere Aufgaben laufen, ist nicht bekannt. **Noch gibt es keinen unterstützten Weg**, ein eigenes Projekt in die Sandbox zu kopieren oder Änderungen daraus zu übernehmen. Nach Shell-Befehlen kann die Liste der Änderungen unvollständig sein. Testergebnisse, die das Modell nennt, prüft NuOrb nicht |
@@ -39,7 +39,7 @@ Praktische Prüfungen gab es bisher **nur auf amd64**, mit Docker 29 und einem l
 
 | Weg | Stand | Praktisch geprüft |
 |---|---|---|
-| **Docker mit fertigen Images** (`install.sh`) | v0.7.7 ist freigegeben. Für 0.7.8 gibt es **nur Testimages** `0.7.8-dev.1` für **amd64**: `nuorb`, `nuorb-sandbox` und `nuorb-egress` auf GitHub und Docker Hub, mit Herkunftsnachweis. `latest` ist weiter v0.7.7. Kein Release | `0.7.8-dev.1` von **Docker Hub** neu installiert, mit Coding und **eingeschalteter** Herkunftsprüfung. Siehe [Testimages](#testimages-078-dev1). **Nicht geprüft:** die Installation von GitHub, im LXC und das Update von v0.7.7 mit diesen Images. Updates von 0.7.8 liefen nur aus einer **lokalen** Registry, mit nachgebautem Release-Server und nur dafür abgeschalteter Herkunftsprüfung |
+| **Docker mit fertigen Images** (`install.sh`) | v0.7.7 ist freigegeben. Für 0.7.8 gibt es **nur Testimages** `0.7.8-dev.1` und `0.7.8-dev.2` (mit dem neuen Orb) für **amd64**: `nuorb`, `nuorb-sandbox` und `nuorb-egress` auf GitHub und Docker Hub, mit Herkunftsnachweis. `latest` ist weiter v0.7.7. Kein Release | `0.7.8-dev.1` und `0.7.8-dev.2` von **Docker Hub** jeweils neu installiert, mit Coding und **eingeschalteter** Herkunftsprüfung. Siehe [dev.2](#testimages-078-dev2) und [dev.1](#testimages-078-dev1). **Nicht geprüft:** die Installation von GitHub, im LXC und das Update von v0.7.7 mit diesen Images. Updates von 0.7.8 liefen nur aus einer **lokalen** Registry, mit nachgebautem Release-Server und nur dafür abgeschalteter Herkunftsprüfung |
 | **Docker, aus dem Quellcode gebaut** (`install.sh --build`) | Umgesetzt (0.7.8) | Neuinstallation, Neustart, neue Container, Update und ein Rollback von Hand |
 | **Docker Compose von Hand** | Umgesetzt, ohne Coding | Mit 0.7.8 nicht als Neuinstallation |
 | **Proxmox-LXC** (Skript und Template, amd64) | Umgesetzt, für 0.7.8 angepasst | **Nein.** Die Skripte von 0.7.8 liefen nur mit nachgebauten Proxmox-Befehlen. Das Template wurde nicht gebaut |
@@ -123,6 +123,29 @@ hatte der Migrationstest keine Fehler, war aber unvollständig (ohne 5c, 5d und 
 17 übersprungen, 0 fehlgeschlagen, dazu alle anderen Jobs. Ende-zu-Ende- und Migrationstest hatten keine Fehler, waren aber
 unvollständig (ohne 5c, 5d und 13).
 
+## Testimages 0.7.8-dev.2
+
+Die zweite Testversion enthält den [neuen Orb](#neuer-orb). Sie ist aus Commit `ad4f916` gebaut, nachdem der Maintainer das neue
+Aussehen abgenommen hat. Wie `0.7.8-dev.1` gibt es sie **nur für amd64**, sie ist kein Release, und `latest` zeigt weiter auf v0.7.7.
+
+- **Build:** Im [Veröffentlichungslauf](https://github.com/Anarki-LNX/nuorb/actions/runs/46795985621) haben alle Jobs bestanden. 2111 Unit-Tests haben bestanden, 17 wurden
+  übersprungen. Die End-to-End- und Migrationstests hatten keine Fehler, 5c, 5d und 13 fehlen aber wieder. Der Image-Scan lief
+  mit unveränderten Regeln.
+- **Ohne Anmeldung geprüft:** Jedes Image ist auf GitHub und Docker Hub gleich, nur für amd64 und hat die richtige Version und den
+  richtigen Commit. Der Herkunftsnachweis nennt diesen Lauf. Ein falscher Workflow und ein falscher Commit wurden abgelehnt.
+  `0.7.8-dev.1`, `latest`, `0.7.7`, Tags und Releases sind unverändert.
+- **Neuinstallation von Docker Hub** (PC, lokales Qwen-Modell, Herkunftsprüfung an): Der Installer hat die Herkunft aller drei
+  Images geprüft. Bestanden haben 8 Prüfungen der Einrichtung und 6 mit Aufgaben (eine echte Aufgabe in der Sandbox und ein
+  Abbruch während der Ausführung). In Chromium gegen diese Installation haben 9 von 9 Prüfungen des neuen Orbs bestanden, mit
+  echter Piper-Stimme und ohne Verstoß gegen die Content Security Policy. Das ist **nicht** der volle Sicherheitslauf mit 601
+  Prüfungen, und Neustart und Abschottung wurden mit diesen Images nicht erneut geprüft.
+
+| Image | Digest |
+|---|---|
+| `nuorb` | `sha256:a3243403e1e67d72a757cd226bd58e10d9754b6ad480d7bb211cd31aafc72ea6` |
+| `nuorb-sandbox` | `sha256:0c2a1e40a3dc2962a293d53489e339e15268f54072eab7a167dfd70dad0aae73` |
+| `nuorb-egress` | `sha256:fdd0891fa3812495c013e754f93f3bb9c9428b0ebf2695eff55732f917c63cdf` |
+
 ## Testimages 0.7.8-dev.1
 
 - **Erster Versuch:** Der [erste Veröffentlichungslauf](https://github.com/Anarki-LNX/nuorb/actions/runs/46718391171) hat angehalten und **nichts veröffentlicht**. Der Image-Scan
@@ -147,8 +170,8 @@ unvollständig (ohne 5c, 5d und 13).
 
 ## Neuer Orb
 
-Die Verwaltung (Übersicht, angedockt und groß) hat einen neuen Orb, und die große Ansicht ist neu geordnet. Er ist **nicht in den
-Images `0.7.8-dev.1` enthalten**. Bisher braucht er einen [Build aus dem Quellcode](INSTALL.de.md#6-aus-dem-quellcode-bauen-oder-von-hand-installieren).
+Die Verwaltung (Übersicht, angedockt und groß) hat einen neuen Orb, und die große Ansicht ist neu geordnet. Er ist in den
+[Testimages `0.7.8-dev.2`](#testimages-078-dev2) enthalten, nicht in `0.7.8-dev.1`. Ein [Build aus dem Quellcode](INSTALL.de.md#6-aus-dem-quellcode-bauen-oder-von-hand-installieren) geht auch.
 Der Orb der Sprachoberfläche, der App und des Geräts ist unverändert.
 
 - **Darstellung:** eigener WebGL-Code ohne Bibliotheken, geladen vom eigenen Server. Eine Glaskugel mit Lichtnebel, Schleiern,
@@ -171,6 +194,7 @@ Ausprobiert auf einem PC (AMD RX 7800 XT, Linux, kurze Läufe). Für die Prüfun
 | Ohne Grafikkarte (Software) | Etwa 31 Bilder pro Sekunde in der niedrigsten Stufe. Reduzierte Bewegung: 12. Nach dem Verlust des Grafikkontexts zeichnet er weiter |
 | 14 Fenstergrößen von 320 x 568 bis 3440 x 1440 | Der Orb war nie abgeschnitten. Auf sehr kleinen Handys scrollt die Seite als Ganzes |
 | **Echter Server:** Wegwerf-Installation von `0.7.8-dev.1` mit den neuen Dateien, Chromium, echte Piper-Stimme und lokales Qwen-Modell | 9 von 9 Prüfungen bestanden, auch die Content Security Policy |
+| **Veröffentlichte Images:** Neuinstallation von `0.7.8-dev.2` von Docker Hub, dieselben Prüfungen | 9 von 9 Prüfungen bestanden |
 
 **Nicht geprüft:** echte Handys und Tablets (nur deren Fenstergrößen), Safari, schwächere Grafikkarten, stundenlange Läufe, die
 Verzögerung von Bluetooth-Lautsprechern, Vorleseprogramme und die Lautsprecher selbst: Die Wiedergabe lief ohne Tonausgabe.

@@ -1,8 +1,8 @@
 # NuOrb installieren
 
-> **Entwicklungs-Branch `work-next` (0.7.8-dev.1), kein Release.** Die Einzeiler unten installieren **v0.7.7**. Alles mit „ab v0.7.8“ gibt
-> es nur, wenn du diesen Branch [aus dem Quellcode baust](#6-aus-dem-quellcode-bauen-oder-von-hand-installieren). Für 0.7.8 sind **keine
-> Images veröffentlicht**. Welche Wege geprüft sind: [STATUS.de.md](STATUS.de.md#installationswege).
+> **Entwicklungs-Branch `work-next` (0.7.8-dev.2), kein Release.** Die Einzeiler unten installieren **v0.7.7**. Alles mit „ab v0.7.8“ gibt
+> es nur, wenn du diesen Branch [aus dem Quellcode baust](#6-aus-dem-quellcode-bauen-oder-von-hand-installieren). Für 0.7.8 gibt es nur
+> **Testimages für amd64** (Abschnitt 6). Welche Wege geprüft sind: [STATUS.de.md](STATUS.de.md#installationswege).
 
 **▶ Lieber als Video?** Hier ist die 3-minütige Installations-Anleitung: https://youtu.be/xUsvfRHpvc8
 
@@ -89,11 +89,11 @@ prüft die Herkunft jedes Images und legt seinen Digest in der `.env` fest.
 | Image (GitHub `ghcr.io/anarki-lnx/…`, Docker Hub `anarkilnx/…`) | Wofür | Stand |
 |---|---|---|
 | `nuorb` | immer | veröffentlicht |
-| `nuorb-sandbox`, `nuorb-egress` | nur mit `--coding` | noch kein Release, nur die Testversion `0.7.8-dev.1` (amd64) |
+| `nuorb-sandbox`, `nuorb-egress` | nur mit `--coding` | noch kein Release, nur die Testversionen `0.7.8-dev.1` und `0.7.8-dev.2` (amd64) |
 
 Solange v0.7.8 nicht erschienen ist, gibt es `--coding` und `--registry` nur mit `install.sh` aus dem Quellcode, Coding nur
 mit `--build` oder einer Testversion (Abschnitt 6). Testversionen heißen `X.Y.Z-dev.N` und bekommen nie das Tag `latest`.
-Bisher gibt es `0.7.8-dev.1`, **nur für amd64**.
+Bisher gibt es `0.7.8-dev.1` und `0.7.8-dev.2` (mit dem neuen Orb), **nur für amd64**.
 
 ### Coding (optional)
 
@@ -249,9 +249,10 @@ Das baut alle nötigen Images und installiert sie wie oben. `--coding` geht mit 
   Build nur mit `--switch-to-release`.
 - Der Build braucht Internet, etwa 10 Minuten und zusätzlich etwa 10 GB freie Platte. Alte `localhost/nuorb…`-Images löschst du
   bei Bedarf selbst. Für eine Rückkehr wird das Image der vorigen Version gebraucht.
-- Die veröffentlichten Testimages (**nur amd64**, kein Release) brauchen den passenden Quellcode. Für `0.7.8-dev.1` ist das der
-  Commit `7c3fb87`, also vorher `git checkout 7c3fb87` ausführen. Neuere Änderungen auf `work-next` sind darin nicht enthalten:
-  `./install.sh --source docker --image-version 0.7.8-dev.1 --registry dockerhub --coding`
+- Die veröffentlichten Testimages (**nur amd64**, kein Release) brauchen den passenden Quellcode. Für `0.7.8-dev.2` ist das der
+  Commit `ad4f916`, also vorher `git checkout ad4f916` ausführen. Neuere Änderungen auf `work-next` sind darin nicht enthalten:
+  `./install.sh --source docker --image-version 0.7.8-dev.2 --registry dockerhub --coding`
+  Für `0.7.8-dev.1` (ohne den neuen Orb) ist es Commit `7c3fb87` und `--image-version 0.7.8-dev.1`.
 
 ### Von Hand (ohne Coding)
 

@@ -2,7 +2,7 @@
 
 [Deutsch](STATUS.de.md) · [README](README.md) · [Install guide](INSTALL.md)
 
-**Development version 0.7.8-dev.1, branch `work-next`, 1 December 2026. This is not a release.** The newest release is
+**Development version 0.7.8-dev.2, branch `work-next`, 2 December 2026. This is not a release.** The newest release is
 v0.7.7. The one-line installers and the images tagged `latest` install that version, without the features marked **0.7.8** below.
 
 ## What the words mean
@@ -26,7 +26,7 @@ Practical tests so far: **amd64 only**, Docker 29, a local Qwen model with Ollam
 | **Local AI** (Ollama, llama.cpp, vLLM, LM Studio, other OpenAI-compatible servers) | Implemented | 0.7.8 with Ollama and a Qwen model, on both systems | The other servers were only tried with earlier versions, see [INSTALL.md](INSTALL.md#4-brain). At least 64k context is needed |
 | **External models** (Claude, OpenAI, OpenRouter, DeepSeek, Gemini, Mistral, own endpoints) | Implemented, optional, with your own API key | Not with 0.7.8 | For providers other than Claude there is no documented run with a real key. Costs are charged by the provider. For coding, a cloud model is only used after you allow it |
 | **Admin panel with Standard and Expert mode (0.7.8)** | Implemented. The mode only changes what is shown, never permissions | Maintainer in the browser on the test server, without separate results for each step. Also a real browser with sample data | The panel was not used in a browser on the new installations |
-| **Orb in three sizes (0.7.8)**: button, docked, large | Implemented. **New Orb since `0.7.8-dev.1`** (not in those images), see [below](#new-orb) | Only the version before it, by the maintainer on the test server. The new Orb: see [below](#new-orb) | The maintainer has not approved the new look yet. Contrast was not measured |
+| **Orb in three sizes (0.7.8)**: button, docked, large | Implemented. **New Orb** in the test images `0.7.8-dev.2`, see [below](#new-orb) | Only the version before it, by the maintainer on the test server. The new Orb: see [below](#new-orb) | The maintainer approved the new look. Contrast was not measured |
 | **Conversations** | Implemented, create no task | Starting one on the new installations. Also part of the maintainer's browser test | A conversation in the panel is gone after a reload |
 | **General tasks (0.7.8)** | Implemented, without a project and without the sandbox | On both systems | |
 | **Project tasks (coding, 0.7.8)** | Implemented. Need a sandbox project, otherwise they are rejected. Coding is optional (`--coding`) | Small tasks on both systems: reading a file or writing one | Reliability with larger tasks is not known. **There is no supported way yet** to copy your own project into the sandbox or to take over its changes. A change list can be incomplete after shell commands. NuOrb does not check test results named by the model |
@@ -39,7 +39,7 @@ Practical tests so far: **amd64 only**, Docker 29, a local Qwen model with Ollam
 
 | Way | Status | Tried in practice |
 |---|---|---|
-| **Docker with published images** (`install.sh`) | v0.7.7 released. 0.7.8: **only test images** `0.7.8-dev.1` for **amd64**: `nuorb`, `nuorb-sandbox` and `nuorb-egress` on GitHub and Docker Hub, with proof of origin. `latest` is still v0.7.7. Not a release | `0.7.8-dev.1` from **Docker Hub** on a new installation with coding, with the origin check **on**. See [the test images](#test-images-078-dev1). **Not tested:** installing it from GitHub, in an LXC, and updating from v0.7.7 with these images. Updates of 0.7.8 were only tried from a **local** registry, with a copy of the release server and the origin check switched off for that test only |
+| **Docker with published images** (`install.sh`) | v0.7.7 released. 0.7.8: **only test images** `0.7.8-dev.1` and `0.7.8-dev.2` (with the new Orb) for **amd64**: `nuorb`, `nuorb-sandbox` and `nuorb-egress` on GitHub and Docker Hub, with proof of origin. `latest` is still v0.7.7. Not a release | `0.7.8-dev.1` and `0.7.8-dev.2` from **Docker Hub**, each on a new installation with coding, with the origin check **on**. See [dev.2](#test-images-078-dev2) and [dev.1](#test-images-078-dev1). **Not tested:** installing it from GitHub, in an LXC, and updating from v0.7.7 with these images. Updates of 0.7.8 were only tried from a **local** registry, with a copy of the release server and the origin check switched off for that test only |
 | **Docker, built from source** (`install.sh --build`) | Implemented (0.7.8) | New installation, restart, new containers, update and one manual rollback |
 | **Docker Compose by hand** | Implemented, without coding | Not with 0.7.8 as a new installation |
 | **Proxmox LXC** (script and template, amd64) | Implemented, adapted for 0.7.8 | **No.** The 0.7.8 scripts only ran against imitated Proxmox commands. The template was not built |
@@ -117,6 +117,28 @@ the migration test had no errors but was incomplete (without 5c, 5d and 13). Two
 **Third full run:** The [full run for commit `5c8fbc9`](https://github.com/Anarki-LNX/nuorb/actions/runs/46712485786) passed: 2,100 unit tests, 17 skipped, 0 failed, and all other
 jobs. Its end-to-end and migration tests had no errors but were incomplete (without 5c, 5d and 13).
 
+## Test images 0.7.8-dev.2
+
+The second test version contains the [new Orb](#new-orb). It was built from commit `ad4f916` after the maintainer approved the
+new look. Like `0.7.8-dev.1`, it is **for amd64 only**, not a release, and `latest` still points to v0.7.7.
+
+- **Build:** The [publication run](https://github.com/Anarki-LNX/nuorb/actions/runs/46795985621) passed every job. 2,111 unit tests passed and 17 were skipped. The end-to-end and
+  migration tests had no errors but left out 5c, 5d and 13 again. The image scan ran with unchanged rules.
+- **Checked without an account:** Each image is the same on GitHub and Docker Hub, for amd64 only, and has the right version and
+  commit. The proof of origin names this run. A wrong workflow and a wrong commit were rejected. `0.7.8-dev.1`, `latest`,
+  `0.7.7`, tags and releases did not change.
+- **New installation from Docker Hub** (PC, local Qwen model, origin check on): The installer checked the origin of all three
+  images. 8 setup checks and 6 checks with tasks (one real task in the sandbox and one cancelled while running) passed. In
+  Chromium against this installation, 9 of 9 checks of the new Orb passed, with a real Piper voice and no Content Security
+  Policy violations. This is **not** the full security run with 601 checks, and restart and isolation were not tested again
+  with these images.
+
+| Image | Digest |
+|---|---|
+| `nuorb` | `sha256:a3243403e1e67d72a757cd226bd58e10d9754b6ad480d7bb211cd31aafc72ea6` |
+| `nuorb-sandbox` | `sha256:0c2a1e40a3dc2962a293d53489e339e15268f54072eab7a167dfd70dad0aae73` |
+| `nuorb-egress` | `sha256:fdd0891fa3812495c013e754f93f3bb9c9428b0ebf2695eff55732f917c63cdf` |
+
 ## Test images 0.7.8-dev.1
 
 - **First attempt:** The [first publication run](https://github.com/Anarki-LNX/nuorb/actions/runs/46718391171) stopped and **published nothing**. The image scan had found a
@@ -140,8 +162,8 @@ jobs. Its end-to-end and migration tests had no errors but were incomplete (with
 
 ## New Orb
 
-The admin panel (overview, docked and large view) has a new Orb, and the large view has been rearranged. It is **not part of the
-images `0.7.8-dev.1`**. For now it needs a [build from source](INSTALL.md#6-build-from-source-or-install-manually). The Orb of the
+The admin panel (overview, docked and large view) has a new Orb, and the large view has been rearranged. It is part of the
+[test images `0.7.8-dev.2`](#test-images-078-dev2), not of `0.7.8-dev.1`. A [build from source](INSTALL.md#6-build-from-source-or-install-manually) works too. The Orb of the
 voice UI, the app and the device has not changed.
 
 - **Rendering:** its own WebGL code without any libraries, loaded from your server. A glass ball with a light mist, veils,
@@ -163,6 +185,7 @@ Tried on one PC (AMD RX 7800 XT, Linux, short runs). The tests with sample data 
 | Without a graphics card (software) | About 31 frames per second at the lowest quality. Reduced motion: 12. Losing the graphics context: drawing continued afterwards |
 | 14 window sizes from 320 x 568 to 3440 x 1440 | The Orb was never cut off. On very small phones, the page scrolls as a whole |
 | **Real server:** a throwaway installation of `0.7.8-dev.1` with the new files, Chromium, a real Piper voice and a local Qwen model | 9 of 9 checks passed, including the Content Security Policy |
+| **Published images:** a new installation of `0.7.8-dev.2` from Docker Hub, same checks | 9 of 9 checks passed |
 
 **Not checked:** real phones and tablets (only their window sizes), Safari, weaker graphics cards, long runs over hours, the delay
 of Bluetooth speakers, screen readers, and the speakers themselves: the playback ran without sound output.
