@@ -7,6 +7,18 @@
 <p align="center"><strong>Deine KI. Deine Hardware. Deine Regeln.</strong><br>
 Ein persönlicher Open-Source-KI-Assistent, den du selbst betreibst.</p>
 
+<p align="center"><strong><em>Mit Anspruch gebaut. Mit Sorgfalt geprüft.</em></strong></p>
+
+<p align="center">
+  <a href="docs/quality.de.md#automatisierte-tests"><img src="https://img.shields.io/badge/Unit--Tests-2111_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2111 Unit-Tests bestanden"></a>
+  <a href="docs/quality.de.md#sandbox--und-sicherheitslauf"><img src="https://img.shields.io/badge/Sandbox_%26_Sicherheit-601_Pr%C3%BCfungen_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="601 Sandbox- und Sicherheitsprüfungen bestanden"></a>
+  <a href="docs/quality.de.md#veröffentlichte-images"><img src="https://img.shields.io/badge/Image--Pr%C3%BCfung-64%2F64-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="64 von 64 Image-Prüfungen"></a>
+  <a href="INSTALL.de.md#3-herkunft-der-images-prüfen"><img src="https://img.shields.io/badge/Image--Herkunft-verifiziert-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="Image-Herkunft verifiziert"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Lizenz-MIT-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="MIT-Lizenz"></a>
+</p>
+
+<p align="center"><sub>Development Preview 0.7.8-dev.2, Commit <code>ad4f916</code>. Quellen, Testläufe und bekannte Grenzen: <a href="docs/quality.de.md">Qualitätsbericht</a>.</sub></p>
+
 <p align="center">
   <a href="INSTALL.de.md">Installation</a> ·
   <a href="docs/guide.de.md">Anleitung</a> ·
