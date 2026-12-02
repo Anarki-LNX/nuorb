@@ -1,5 +1,8 @@
 # Eigene Stimme für NuOrb: Vorbereitung (Stand 2026-11-24)
 
+> **Nicht Teil des aktuellen NuOrb.** Dieser Ordner stammt aus einem früheren Experiment für eine eigene Stimme. Er bleibt
+> zum Nachlesen erhalten und wird nicht gepflegt. Das aktuelle Produkt: [README](../README.de.md).
+
 Status: vorbereitet, **noch nichts installiert oder trainiert**.
 - Das früher genutzte Projekt ist nicht erreichbar (liegt auf einem entfernten PC).
 - Die Auswahl unten ist daher eine eigene Entscheidung anhand des Vergleichs.

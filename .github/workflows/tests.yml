@@ -1,5 +1,9 @@
 # Unit tests, linters and the end-to-end test of the Docker image.
 # The end-to-end test also runs before every image release (docker.yml calls this workflow).
+# A push or pull request that changes only documentation (*.md in the top folder and in nixos/ and voice/, docs/,
+# website/, issue templates)
+# skips the product checks below. Tags, releases, docker.yml and runs started by hand always check everything,
+# see .github/scripts/doc-only.sh. Documentation itself is checked by docs.yml.
 name: tests
 on:
   push:
@@ -9,7 +13,30 @@ on:
 permissions:
   contents: read
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      product: ${{ steps.check.outputs.product }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          fetch-depth: 0   # the commit before the push is needed for the list of changed files
+      - name: Product or documentation only?
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          HEAD: ${{ github.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/doc-only.sh
+
   unit:
+    needs: changes
+    if: needs.changes.outputs.product == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45   # the full suite needs about 14 min locally, more on the runner
     steps:
@@ -25,6 +52,8 @@ jobs:
         run: cd docker/tests && python -m pytest -q
 
   lint:
+    needs: changes
+    if: needs.changes.outputs.product == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -43,9 +72,11 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -S warning -x install.sh docker/nuorb-update-run proxmox/*.sh proxmox/tests/*.sh docker/tools/*.sh \
-            docker/rootfs/opt/nuorb/bin/nuorb-env docker/rootfs/opt/nuorb/bin/nuorb-init
+            docker/rootfs/opt/nuorb/bin/nuorb-env docker/rootfs/opt/nuorb/bin/nuorb-init .github/scripts/*.sh
 
   audit:
+    needs: changes
+    if: needs.changes.outputs.product == 'true'
     # Known vulnerabilities in the Python packages of the image. Fails the run (and with it every release,
     # docker.yml calls this workflow) when a package has a published vulnerability.
     runs-on: ubuntu-24.04
@@ -62,7 +93,8 @@ jobs:
           inputs: docker/requirements.txt
 
   e2e:
-    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
+    needs: changes
+    if: needs.changes.outputs.product == 'true' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     # Image build and model download (~530 MB) plus e2e take about 25 to 35 minutes; the runtime checks
     # (sec-e2e-files.sh, sec-e2e-policy.sh, both restart the test container) add about 5 to 10 minutes.
@@ -77,9 +109,11 @@ jobs:
     # Needs the published 0.7.7 image (docker pull) and the tag v0.7.7, so only on main, on tags and by hand.
     # By hand, a failure fails the run. docker.yml calls this workflow, so it also stops the publication of test images.
     # On main and on tags, a failure is only reported and does not fail the run.
+    needs: changes
     if: >-
+      needs.changes.outputs.product == 'true' && (
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}

@@ -1,7 +1,8 @@
 # NuOrb auf Proxmox VE (LXC)
 
-> **Entwicklungs-Branch `work-next` (0.7.8-dev.2), kein Release.** Die Befehle und das Template unten installieren **v0.7.7**. Der LXC-Weg
-> wurde mit 0.7.8 **nicht auf einem echten Proxmox-Host geprüft**, siehe [STATUS.de.md](../STATUS.de.md#installationswege).
+> **Für die Development Preview 0.7.8-dev.2** ein selbst angelegtes LXC verwenden und die Preview darin installieren, wie in
+> [INSTALL.de.md](../INSTALL.de.md#in-einem-bestehenden-lxc) beschrieben. Dieser Weg wurde praktisch erprobt. Skript und Template auf dieser
+> Seite installieren das **ältere Release v0.7.7**. Ihre Fassungen für die neue Generation wurden nicht auf einem echten Proxmox-Host erprobt.
 
 [English](proxmox.md) · [Installationsanleitung](../INSTALL.de.md)
 
@@ -179,7 +180,7 @@ Das Template startet auf Englisch; die Sprache wählst du im Einrichtungsassiste
    ```
    (nur verfügbar, bis ein Passwort gesetzt ist).
 4. Passwort wählen und der Einrichtung folgen: Name, Sprache, Stimme, **Gehirn**. Wie du Ollama, llama.cpp, vLLM,
-   LM Studio oder Claude vorbereitest, steht in der [Installationsanleitung, Abschnitt 4](../INSTALL.de.md#4-gehirn).
+   LM Studio oder Claude vorbereitest, steht in der [Anleitung](guide.de.md#lokale-modelle).
 
 **Gib dem CT eine feste Adresse** (DHCP-Reservierung im Router oder feste IP). NuOrb stellt sein Zertifikat für die
 Adresse beim ersten Start aus, und gekoppelte Smartphones merken sie sich.
@@ -211,7 +212,7 @@ Ein Update behält auch Coding und die gewählte Quelle der Images.
 **Coding nachträglich einschalten** (ab v0.7.8, **Images nur als Testversion, im LXC nicht ausprobiert**): im CT `update --coding` ausführen, oder
 vom Host `… _ update 120 --coding`. Das gilt auch für das Template. Es braucht etwa 1 GB mehr Platte und bis zu 2 GB mehr RAM
 (empfohlen: 8 GB). Der CT bleibt unprivilegiert, mehr Features braucht er nicht. Näheres:
-[INSTALL.de.md, Coding](../INSTALL.de.md#coding-optional).
+[Anleitung, Coding](guide.de.md#coding-sandbox).
 
 Bei CTs von vor v0.7.8 finden `nuorb-setup-code` und `nuorb-reset-password` nach dem Update die Daten nicht mehr. Führe das
 Update dann **einmal vom Host** aus, das erneuert beide Befehle.
@@ -270,7 +271,7 @@ du es nicht mehr brauchst.
 | Einrichtung: Sprachmodelle hängen, *keine Internetverbindung* | Der CT hat kein Internet: Gateway und DNS des CT (Reiter *Netzwerk*, *DNS*), Regeln der Proxmox-Firewall für den CT. |
 | Einrichtungscode wird nicht angezeigt | NuOrb startet noch (1 bis 2 Minuten). `pct exec 120 -- nuorb-setup-code` erneut versuchen. Sobald ein Passwort gesetzt ist, gibt es keinen Code mehr. |
 | Passwort der Verwaltung vergessen | `pct exec 120 -- nuorb-reset-password` (fragt j/N, `--yes` ohne Frage) zeigt einen neuen Einrichtungscode; das alte Passwort gilt dann nicht mehr (die alten Anmeldedaten bleiben als `auth.json.bak-<Zeit>` erhalten). Einstellungen, Gedächtnis und gekoppelte Smartphones bleiben. |
-| Ollama *nicht erreichbar* | Ollama muss im Netz lauschen und die IP des CT in seiner Firewall erlauben. Die Einrichtung zeigt die genauen Befehle. Details: [INSTALL.de.md, Fehlersuche](../INSTALL.de.md#8-fehlersuche). |
+| Ollama *nicht erreichbar* | Ollama muss im Netz lauschen und die IP des CT in seiner Firewall erlauben. Die Einrichtung zeigt die genauen Befehle. Details: [INSTALL.de.md, Fehlerbehebung](../INSTALL.de.md#12-fehlerbehebung). |
 | CT wird beendet oder ist sehr langsam, *out of memory* im Host-Protokoll | Zu wenig RAM. Dem CT mindestens 6 GB geben: `pct set 120 -memory 6144`. |
 | *IP geändert*: App meldet Zertifikatsfehler | Am besten: dem CT die alte Adresse zurückgeben (DHCP-Reservierung). Sonst im CT die neue IP in `NUORB_HOSTS` in `/root/nuorb/.env` eintragen, dort `cd /root/nuorb && docker compose up -d` ausführen und die Smartphones neu koppeln. |
 | `vzdump` im Snapshot-Modus schlägt fehl | Speicher ohne Snapshots. `--mode stop` oder `--mode suspend` nehmen. |
