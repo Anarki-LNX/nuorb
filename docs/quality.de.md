@@ -106,9 +106,9 @@ unabhängig geprüft.
 **Ein Unit-Test, der in der CI scheitert: `test_abgekoppelter_prozess_im_container`.** Er startet einen abgekoppelten Prozess und
 erwartet, ihn innerhalb von 10 Sekunden zu finden. Im [Lauf zu Commit `e91a3a7`](https://github.com/Anarki-LNX/nuorb/actions/runs/46800023750),
 einer reinen Doku-Änderung, scheiterte er in **beiden Versuchen** (2110 bestanden, 1 fehlgeschlagen). Derselbe Test bestand in beiden
-Läufen zu `ad4f916` und lokal 10 von 10 Mal. Beide gescheiterten Versuche liefen auf einem älteren Runner-Image als der bestandene
-Lauf. Das ist ein Hinweis, **keine belegte Ursache**. Der Fehler wird gesondert untersucht, und eine spätere erfolgreiche
-Wiederholung gilt nicht als Behebung.
+Läufen zu `ad4f916` und lokal 10 von 10 Mal. Er bestand auch in den späteren Läufen zu `e4c270c` und `8bc57a9`, einer davon auf
+demselben älteren Runner-Image wie die gescheiterten Versuche. Das Runner-Image erklärt ihn also nicht. Die Ursache ist **nicht
+belegt**. Der Fehler wird gesondert untersucht, und diese erfolgreichen Läufe gelten nicht als Behebung.
 
 **Weitere bekannte Fehler und Lücken:**
 
