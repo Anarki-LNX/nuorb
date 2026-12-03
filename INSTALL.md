@@ -40,8 +40,8 @@ distribution if something is missing.
 
 Which ways were tried in practice: [docs/quality.md](docs/quality.md#practical-installations).
 
-The commands name the version (`releases/download/v0.7.8/…`). The image tag `latest` deliberately still points to v0.7.7, so
-that older installations never pull v0.7.8 by themselves. The installer pins the version and the digest of every image itself.
+The commands name the version (`releases/download/v0.7.8/…`). `releases/latest/…` and the image tag `latest` point to v0.7.8 as
+well (amd64 only). The installer pins the version and the digest of every image itself.
 
 ## 3. Check the origin of the images
 
