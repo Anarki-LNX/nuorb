@@ -137,9 +137,8 @@ Sandbox keinen Weg in dein Netz hat. Stimmt die Abschottung nicht, stoppt er die
 
 ### Proxmox-Skript
 
-> **Noch nicht auf einem echten Proxmox-Host getestet.** Skript und Template sind mit nachgebildeten Proxmox-Befehlen
-> geprüft, und das Template wurde gebaut und geprüft. Wer es jetzt nutzt, testet mit. Erprobt ist die neue Generation in einem
-> [bestehenden LXC](#in-einem-bestehenden-lxc) mit dem Docker-Befehl.
+> **Auf einem echten Proxmox-Host getestet** (Proxmox VE 9.2): Skript mit `--coding` und Template von v0.7.8, je in einem neuen
+> LXC, siehe [docs/quality.de.md](docs/quality.de.md#praktische-installationen).
 
 In der Shell des Proxmox-**Hosts** (als root):
 
@@ -164,8 +163,8 @@ Das LXC nicht privilegiert machen und sein AppArmor-Profil nicht lockern, um Doc
 ### Proxmox-Template
 
 Auf der Release-Seite liegt `nuorb-lxc-0.7.8-amd64.tar.zst` mit Prüfsumme. Ein LXC aus diesem Template installiert beim ersten
-Start genau v0.7.8. Auch das Template ist noch nicht auf einem echten
-Proxmox-Host getestet. Ablauf: [docs/proxmox.de.md](docs/proxmox.de.md#3-weg-b-template-herunterladen).
+Start genau v0.7.8, ohne Coding. Auf einem echten Proxmox-Host getestet. Coding danach im Container:
+`update --coding`. Ablauf: [docs/proxmox.de.md](docs/proxmox.de.md#3-weg-b-template-herunterladen).
 
 ## 6. Aus dem Quellcode bauen
 

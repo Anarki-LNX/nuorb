@@ -1,6 +1,6 @@
 # NuOrb on Proxmox VE (LXC)
 
-> **NuOrb v0.7.8, not yet tested on a real Proxmox host.** New installation only and amd64 only. On the Proxmox host:
+> **NuOrb v0.7.8, tested on a real Proxmox host** (script and template). New installation only and amd64 only. On the Proxmox host:
 >
 > ```bash
 > bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8/nuorb-lxc.sh)" _ --coding

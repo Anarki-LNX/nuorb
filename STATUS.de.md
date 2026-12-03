@@ -44,8 +44,8 @@ Was genau erprobt wurde und mit welchen Ergebnissen: [docs/quality.de.md](docs/q
 | **Android-App** | Experimentell | Nicht öffentlich erschienen. Kopplung, Gespräche und Diktat. Aufgabenfunktionen gibt es in einer Entwicklungsversion, sie wurden nicht auf einem Handy getestet |
 | **Smart Home** (Home Assistant, ioBroker) | Experimentell | Standardmäßig aus. Schalten fragt immer zuerst nach. Lokale Modelle machen hier mehr Fehler |
 | **Kryptografische Herkunftsprüfung der Images** | Vorhanden | Macht der Installer mit einer aktuellen GitHub-CLI |
-| **Installation mit einem Befehl** | Vorhanden | Nur Neuinstallation, nur amd64, aus der GitHub Container Registry oder von Docker Hub. Erprobt auf einem PC: Neuinstallation von beiden und Update von 0.7.8-dev.2 mit allen Daten. Eine frühere Preview lief auch in einem bestehenden Proxmox-LXC |
-| **Proxmox-Skript und -Template** | Experimentell | Mit v0.7.8 veröffentlicht. **Noch nicht auf einem echten Proxmox-Host getestet**, nur mit nachgebildeten Proxmox-Befehlen. Ein CT mit einem älteren NuOrb wird nicht aktualisiert |
+| **Installation mit einem Befehl** | Vorhanden | Nur Neuinstallation, nur amd64, aus der GitHub Container Registry oder von Docker Hub. Mit v0.7.8 erprobt: Neuinstallation von beiden auf einem PC, dazu Proxmox-Skript und -Template auf einem echten Proxmox-Host |
+| **Proxmox-Skript und -Template** | Vorhanden | Auf einem echten Proxmox-Host getestet (Proxmox VE 9.2, neue LXC): Skript mit Coding und Template. Das Template installiert ohne Coding. Ein CT mit einem älteren NuOrb wird nicht aktualisiert |
 | **arm64** | Geplant | Die Images von v0.7.8 gibt es nur für amd64 |
 | **Gedächtnis und Gesprächssuche** | Experimentell | Die Suche in früheren Gesprächen geht nur im Chat des Admin-Panels und ist nicht nach Besitzer gefiltert. Für gekoppelte Geräte und Aufgaben ist sie gesperrt |
 
@@ -90,7 +90,7 @@ Die Reihenfolge kann sich ändern, und es gibt keine Termine.
 | 7 | **Eigene Projekte** | Eigene Projekte sicher in die Sandbox kopieren |
 | 8 | **Kontrollierte Übernahme** | Änderungen aus der Sandbox erst übernehmen, wenn du sie geprüft und freigegeben hast |
 | 9 | **Autorisierte Remote-Linux-Worker** | Aufgaben nur auf Linux-Rechnern ausführen, die du freigibst, mit festen Host-Schlüsseln, eigenem Benutzer und wenigen Rechten |
-| | **Nach v0.7.8** | arm64, Proxmox auf einem echten Host, Netzregeln und Plattengrenze für die Coding-Sandbox (S5, S6) |
+| | **Nach v0.7.8** | arm64, Netzregeln und Plattengrenze für die Coding-Sandbox (S5, S6) |
 
 ## Versionen
 

@@ -139,9 +139,8 @@ the sandbox has no way into your network. If the isolation is not right, it stop
 
 ### Proxmox script
 
-> **Not yet tested on a real Proxmox host.** Script and template are checked with imitated Proxmox commands, and the
-> template was built and checked. If you use it now, you are testing it with us. The new generation is tried in an
-> [existing LXC](#in-an-existing-lxc) with the Docker command.
+> **Tested on a real Proxmox host** (Proxmox VE 9.2): the v0.7.8 script with `--coding` and the v0.7.8 template, each in a new
+> LXC, see [docs/quality.md](docs/quality.md#practical-installations).
 
 In the shell of the Proxmox **host** (as root):
 
@@ -166,7 +165,8 @@ Do not make the LXC privileged and do not loosen its AppArmor profile to get Doc
 ### Proxmox template
 
 The release page has `nuorb-lxc-0.7.8-amd64.tar.zst` with its checksum. An LXC made from this template installs exactly v0.7.8
-at its first start. The template is not yet tested on a real Proxmox host either. Steps: [docs/proxmox.md](docs/proxmox.md#3-way-b-download-the-template).
+at its first start, without coding. Tested on a real Proxmox host. Coding afterwards inside the container: `update --coding`.
+Steps: [docs/proxmox.md](docs/proxmox.md#3-way-b-download-the-template).
 
 ## 6. Build from source
 
