@@ -2,8 +2,8 @@
 
 [English](STATUS.md) · [README](README.de.md) · [Qualität](docs/quality.de.md)
 
-**Development Preview 0.7.8-dev.3**, 3. Dezember 2026. Eine öffentliche Testversion für amd64, kein Release, auf GitHub eine
-[Vorabversion](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3). Installation mit einem Befehl: [INSTALL.de.md](INSTALL.de.md).
+**[NuOrb v0.7.8](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8)**, Dezember 2026. Das erste stabile Release der neuen Generation: **nur als Neuinstallation** und
+**nur für amd64**. Ältere Installationen werden nicht aktualisiert. Installation mit einem Befehl: [INSTALL.de.md](INSTALL.de.md).
 
 ## Wohin NuOrb geht
 
@@ -18,7 +18,7 @@ abgeschotteten Sandbox.
 
 | Wort | Bedeutung |
 |---|---|
-| **Vorhanden** | Umgesetzt, durch automatisierte Tests abgedeckt und mit der Preview praktisch erprobt |
+| **Vorhanden** | Umgesetzt, durch automatisierte Tests abgedeckt und mit der neuen Generation praktisch erprobt |
 | **Experimentell** | Umgesetzt und automatisch getestet, aber mit klaren Grenzen oder noch nicht praktisch erprobt |
 | **Geplant** | Noch nicht da, siehe [Roadmap](#roadmap) |
 
@@ -34,19 +34,19 @@ Was genau erprobt wurde und mit welchen Ergebnissen: [docs/quality.de.md](docs/q
 | **Projektaufgaben in der Coding-Sandbox** | Vorhanden | Kleine echte Aufgaben wurden erprobt. Wie zuverlässig größere Aufgaben laufen, ist noch nicht bekannt |
 | **Aufgaben abbrechen** | Vorhanden | Beendet auch den laufenden Befehl. Manche Prozesse lassen sich nicht erkennen, siehe [bekannte Grenzen](#bekannte-grenzen) |
 | **Coding-Sandbox und Netzkontrolle** | Vorhanden | Eigener Container, ohne root, ohne Fähigkeiten, kein Weg ins Heimnetz, Internet nur über einen Proxy mit fester Liste. Braucht Docker 28 oder neuer |
-| **Lokale Modelle** (Ollama, llama.cpp, vLLM, LM Studio, OpenAI-kompatible Server) | Vorhanden | Mit der Preview erprobt: Ollama mit einem Qwen-Modell. Die anderen mit früheren Versionen. Mindestens 64k Kontext |
+| **Lokale Modelle** (Ollama, llama.cpp, vLLM, LM Studio, OpenAI-kompatible Server) | Vorhanden | Mit der neuen Generation erprobt: Ollama mit einem Qwen-Modell. Die anderen mit früheren Versionen. Mindestens 64k Kontext |
 | **Modellrouting** je Rolle, Gehirn-Modi, Fallback-Kette | Vorhanden | Cloud-Ziele nur nach deiner Bestätigung. Manche Rollen sind für später gespeichert und wirken noch nicht, das Panel zeigt welche |
 | **Externe Modelle** (Claude, OpenAI, OpenRouter, DeepSeek, Gemini, Mistral, eigene Endpunkte) | Experimentell | Mit eigenem API-Schlüssel. Einen dokumentierten Lauf mit echtem Schlüssel gibt es nur für Claude |
-| **Spracherkennung und Sprachausgabe** auf dem Server, Deutsch und Englisch | Vorhanden | Die Erkennung wurde mit der Preview auf dem Server geprüft. Die Aufnahme in der Sprachoberfläche wurde nicht erneut erprobt |
+| **Spracherkennung und Sprachausgabe** auf dem Server, Deutsch und Englisch | Vorhanden | Die Erkennung wurde mit der neuen Generation auf dem Server geprüft. Die Aufnahme in der Sprachoberfläche wurde nicht erneut erprobt |
 | **Spracheingabe im Admin-Panel** | Experimentell | Im Orb-Panel nach einem Klick, nur lokale Spracherkennung, jede Aufnahme wird auf dem Server geprüft und nicht aufbewahrt. Mit echtem Server und Browser getestet, noch nicht mit einem echten Mikrofon |
 | **Admin-Panel mit Standard- und Expertenmodus** | Vorhanden | Der Modus ändert nur die Anzeige, nie Berechtigungen |
 | **Kopplung von Handys und Browsern** | Vorhanden | Einmalcode mit Zertifikats-Fingerabdruck |
 | **Android-App** | Experimentell | Nicht öffentlich erschienen. Kopplung, Gespräche und Diktat. Aufgabenfunktionen gibt es in einer Entwicklungsversion, sie wurden nicht auf einem Handy getestet |
 | **Smart Home** (Home Assistant, ioBroker) | Experimentell | Standardmäßig aus. Schalten fragt immer zuerst nach. Lokale Modelle machen hier mehr Fehler |
 | **Kryptografische Herkunftsprüfung der Images** | Vorhanden | Macht der Installer mit einer aktuellen GitHub-CLI |
-| **Installation mit einem Befehl** | Vorhanden | amd64, aus der GitHub Container Registry oder von Docker Hub. Erprobt auf einem PC: Neuinstallation von beiden und Update von 0.7.8-dev.2 mit allen Daten. Eine frühere Preview lief auch in einem bestehenden Proxmox-LXC |
-| **Proxmox-Skript und -Template** der Preview | Experimentell | Mit der Vorabversion veröffentlicht. **Noch nicht auf einem echten Proxmox-Host getestet**, nur mit nachgebildeten Proxmox-Befehlen. Skript und Template unter `releases/latest` installieren weiter v0.7.7 |
-| **arm64** | Geplant | Die Preview-Images gibt es nur für amd64 |
+| **Installation mit einem Befehl** | Vorhanden | Nur Neuinstallation, nur amd64, aus der GitHub Container Registry oder von Docker Hub. Mit v0.7.8 erprobt: Neuinstallation von beiden auf einem PC, dazu Proxmox-Skript und -Template auf einem echten Proxmox-Host |
+| **Proxmox-Skript und -Template** | Vorhanden | Auf einem echten Proxmox-Host getestet (Proxmox VE 9.2, neue LXC): Skript mit Coding und Template. Das Template installiert ohne Coding. Ein CT mit einem älteren NuOrb wird nicht aktualisiert |
+| **arm64** | Geplant | Die Images von v0.7.8 gibt es nur für amd64 |
 | **Gedächtnis und Gesprächssuche** | Experimentell | Die Suche in früheren Gesprächen geht nur im Chat des Admin-Panels und ist nicht nach Besitzer gefiltert. Für gekoppelte Geräte und Aufgaben ist sie gesperrt |
 
 ## Bekannte Grenzen
@@ -61,14 +61,19 @@ Was genau erprobt wurde und mit welchen Ergebnissen: [docs/quality.de.md](docs/q
 - Im erweiterten Werkzeugmodus laufen Shell- und Dateiwerkzeuge im NuOrb-Container. Dieser Modus trennt gekoppelte Geräte nicht
   voneinander. Er ist standardmäßig aus.
 - Nach einem Neustart nur des Coding-Gateways kann Coding gesperrt bleiben, bis der ganze Container neu startet.
-- **Zurückgehen** mit `--rollback` ist zwischen den veröffentlichten Previews 0.7.8-dev.3 und 0.7.8-dev.2 belegt, auf v0.7.7 nur in
-  einem lokalen Nachbau. Der automatische Rückweg der Update-Hilfe im Panel ist nicht geprüft.
-- **Den stabilen Einzeiler nicht über eine Preview laufen lassen:** Der Installer von v0.7.7 kennt Vorabversionen nicht und startet
-  NuOrb ohne das Zustands-Volume (Anmeldung, Geräte, Heim-CA fehlen dann). `--rollback` mit dem Befehl der Preview holt alles zurück.
+- **Nur Neuinstallation:** v0.7.8 aktualisiert keine ältere Installation (bis v0.7.7). Der Installer bricht dort ab und ändert
+  nichts. Ältere Panels zeigen v0.7.8 trotzdem als Update an, der Knopf scheitert dann ohne Änderung.
+- **Zurückgehen** mit `--rollback` ist zwischen veröffentlichten Versionen der neuen Generation belegt (0.7.8-dev.3 und 0.7.8-dev.2).
+  Der automatische Rückweg der Update-Hilfe im Panel ist nicht geprüft.
+- **Coding-Sandbox, Restrisiken** (nur mit `--coding`): Der Egress-Proxy hat keine eigenen Netzregeln (S5), das Sandbox-Volume
+  keine Plattengrenze (S6), der Rückweg `sync_back` kann kurz Speicher im NuOrb-Container belegen (S7). Einstufung und Gründe:
+  [{SB.split('#')[0]}]({SB}).
+- **Erweiterter Werkzeugmodus** (Vorgabe aus): Dort sind Plugins, MCP-Server, Hooks und Skills bewusst erlaubt, auch Ausführung
+  ohne Werkzeugaufruf. Die Bestätigungskarte ist dort keine Sicherheitsgrenze.
 - Lehnt der Installer ein Image ohne gültigen Herkunftsnachweis ab, startet er es nie, die Einstellungen nennen aber schon die neue
   Version. Dann `--rollback` ausführen, wie er es meldet.
-- NuOrb ist ein junges Projekt und entsteht zum großen Teil mit KI-Unterstützung ([KI-Erklärung](AI_DECLARATION.md)). Vor einem
-  Release von 0.7.8 müssen die offenen Sicherheitspunkte noch geschlossen werden.
+- NuOrb ist ein junges Projekt und entsteht zum großen Teil mit KI-Unterstützung ([KI-Erklärung](AI_DECLARATION.md)). Offene
+  Sicherheitsbefunde mit ihrer Einstufung stehen in [docs/quality.de.md](docs/quality.de.md#lücken-und-bekannte-fehler).
 
 ## Roadmap
 
@@ -76,7 +81,7 @@ Die Reihenfolge kann sich ändern, und es gibt keine Termine.
 
 | | Thema | Was es bedeutet |
 |---|---|---|
-| 1 | **Sichere Spracheingabe im Browser** | Experimentell in 0.7.8-dev.3. Offen: Erprobung mit echten Mikrofonen |
+| 1 | **Sichere Spracheingabe im Browser** | Experimentell in v0.7.8. Offen: Erprobung mit echten Mikrofonen |
 | 2 | **Sicheres Gedächtnis im Admin-Panel** | Ansehen und verwalten, was der Assistent sich merkt, mit Zugriff nach Identität und Berechtigung. Eigene frühere Gespräche bleiben durchsuchbar |
 | 3 | **Offizielle ChatGPT-Anmeldung** | Nur wenn OpenAI sie offiziell für eine App wie NuOrb unterstützt |
 | 4 | **Android: Aufgabensteuerung** | Aufgaben vom Handy aus verlässlich starten, verfolgen und freigeben |
@@ -85,15 +90,16 @@ Die Reihenfolge kann sich ändern, und es gibt keine Termine.
 | 7 | **Eigene Projekte** | Eigene Projekte sicher in die Sandbox kopieren |
 | 8 | **Kontrollierte Übernahme** | Änderungen aus der Sandbox erst übernehmen, wenn du sie geprüft und freigegeben hast |
 | 9 | **Autorisierte Remote-Linux-Worker** | Aufgaben nur auf Linux-Rechnern ausführen, die du freigibst, mit festen Host-Schlüsseln, eigenem Benutzer und wenigen Rechten |
-| | **Vor dem Release 0.7.8** | Offene Sicherheitspunkte schließen, das Update von v0.7.7 mit veröffentlichten Images testen, den Proxmox-Weg auf einem echten Host prüfen |
+| | **Nach v0.7.8** | arm64, Netzregeln und Plattengrenze für die Coding-Sandbox (S5, S6) |
 
 ## Versionen
 
 | Version | Was sie ist |
 |---|---|
-| **[0.7.8-dev.3](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3)** | Aktuelle Development Preview: Installation mit einem Befehl, Spracheingabe im Panel. amd64, Docker Hub und GitHub Container Registry, gebaut aus `f3b5fa3` |
+| **[v0.7.8](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8)** | Erstes stabiles Release der neuen Generation. Nur Neuinstallation, nur amd64, Docker Hub und GitHub Container Registry |
+| [0.7.8-dev.3](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3) | Letzte Development Preview, gebaut aus `f3b5fa3` |
 | 0.7.8-dev.2 | Frühere Preview mit dem Living Intelligence Orb, gebaut aus `ad4f916` |
 | 0.7.8-dev.1 | Frühere Preview ohne den neuen Orb, gebaut aus `7c3fb87` |
-| v0.7.7 | Neuestes Release. Das Tag `latest` und der Einzeiler `releases/latest/…` zeigen noch darauf |
+| v0.7.7 | Letztes Release der älteren Generation. Das Image-Tag `latest` zeigt bewusst weiter darauf |
 
 Ältere Versionen und ihre Hinweise: [Releases](https://github.com/Anarki-LNX/nuorb/releases). Jede Änderung steht in der Git-Historie.

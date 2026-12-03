@@ -3,7 +3,7 @@
 [English](quality.md) · [README](../README.de.md) · [Stand](../STATUS.de.md)
 
 Diese Seite nennt, was geprüft wurde, mit Version, Commit und Quelle, und was **nicht** geprüft wurde. Sie beschreibt die
-**Development Preview 0.7.8-dev.3**, gebaut aus Commit `f3b5fa3` (Tag `v0.7.8-dev.3`).
+**NuOrb v0.7.8**, gebaut aus Commit `5649b8e` (Tag `v0.7.8`).
 
 **So liest du sie:** Die Zeilen sind verschiedene Arten von Prüfungen. Bitte die Zahlen nicht addieren. Ein wiederholter Lauf
 derselben Prüfungen zählt einmal. Praktische Tests liefen auf amd64 mit Docker 29 und einem lokalen Qwen-Modell über Ollama auf
@@ -19,25 +19,25 @@ einem PC (AMD RX 7800 XT, Linux). Bestandene Prüfungen heißen nicht, dass jede
 
 | Prüfung | Quelle | Ergebnis |
 |---|---|---|
-| Unit-Tests und Tests mit nachgebildeten Diensten | [Lauf zu `f3b5fa3`](https://github.com/Anarki-LNX/nuorb/actions/runs/47065619241) | **2125 bestanden**, 22 übersprungen, 0 fehlgeschlagen |
-| Dieselben Tests vor der Veröffentlichung der Preview | [Veröffentlichungslauf](https://github.com/Anarki-LNX/nuorb/actions/runs/47067968441), Tag `v0.7.8-dev.3` | 2125 bestanden, 22 übersprungen, 0 fehlgeschlagen |
+| Unit-Tests und Tests mit nachgebildeten Diensten | [Lauf zu `5649b8e`](https://github.com/Anarki-LNX/nuorb/actions/runs/47103125033) | **2129 bestanden**, 22 übersprungen, 0 fehlgeschlagen |
+| Dieselben Tests vor der Veröffentlichung | [Veröffentlichungslauf](https://github.com/Anarki-LNX/nuorb/actions/runs/47106859740), Tag `v0.7.8` | 2129 bestanden, 22 übersprungen, 0 fehlgeschlagen |
 | Linter: ruff, mypy, shellcheck | beide Läufe | keine Befunde |
 | Bekannte Schwachstellen in den Python-Paketen des Images (pip-audit) | beide Läufe | keine |
-| End-to-End-Test des Docker-Images, Migrationstest von v0.7.7 | Veröffentlichungslauf | keine Fehler, aber **unvollständig**: Drei Abschnitte brauchen die Coding-Sandbox, die der CI-Runner nicht hat (5c, 5d, 13). Sie deckt der lokale Lauf unten ab |
+| End-to-End-Test des Docker-Images, Migrationstest | Veröffentlichungslauf | keine Fehler, aber **unvollständig**: Drei Abschnitte brauchen die Coding-Sandbox, die der CI-Runner nicht hat (5c, 5d, 13). Sie deckt der lokale Lauf unten ab |
 
-Die Unit-Tests umfassen Tests des Installers (auch Updates zwischen Vorabversionen und den Rückweg), des Aufgabensystems, der
-Regeln der Coding-Sandbox, des Abbruchs, der Spracheingabe im Panel und des Orbs.
+Die Unit-Tests umfassen Tests des Installers (auch: ältere Installationen bleiben unverändert, nur amd64), des Aufgabensystems,
+der Regeln der Coding-Sandbox, des Abbruchs, der Spracheingabe im Panel und des Orbs.
 
 ## Sandbox- und Sicherheitslauf
 
 | Prüfung | Quelle | Ergebnis |
 |---|---|---|
-| Abschottung der Sandbox, Datei- und Werkzeugregeln, in einem eigenen lokalen Testaufbau mit Mock-Modell, Images lokal gebaut aus demselben Produktcode wie `f3b5fa3` | Stand der Preview vor dem Tag | **603 bestanden** (166 Sandbox, 206 Dateiregeln, 231 Werkzeugregeln), 0 fehlgeschlagen, 0 übersprungen, dazu Neustart mit erhaltenem SSH-Zugang |
-| Derselbe Lauf mit einem früheren Stand | `25fee00` | 601 bestanden, 0 fehlgeschlagen, 0 übersprungen |
+| Abschottung der Sandbox, Datei- und Werkzeugregeln, in einem eigenen lokalen Testaufbau mit Mock-Modell, Images lokal gebaut aus dem Release-Stand | Stand von v0.7.8 vor dem Tag | **603 bestanden** (166 Sandbox, 206 Dateiregeln, 231 Werkzeugregeln), 0 fehlgeschlagen, 0 übersprungen, dazu Neustart mit erhaltenem SSH-Zugang |
 | Absichtlich in die Installation eingebaute Fehler | früherer Entwicklungsstand | 36 von 36 von den Tests gefunden. Das prüft die Tests, es sind nicht 36 weitere Produkttests |
 
-Der Lauf mit 603 Prüfungen nutzte lokal gebaute Images, nicht die veröffentlichten. Abschottung und Bereitschaft der Sandbox mit
-den veröffentlichten Images prüft der Installer bei jeder Installation, siehe [Praktische Installationen](#praktische-installationen).
+Abschottung und Bereitschaft der Sandbox mit den veröffentlichten Images prüft der Installer bei jeder Installation, siehe
+[Praktische Installationen](#praktische-installationen). Bekannte Restrisiken der Sandbox (S5 bis S7) und warum sie den Release
+nicht sperren: [coding-sandbox.md, Abschnitt 14](../docker/sandbox/coding-sandbox.md#14-restrisiken-in-v078).
 
 ## Aufgaben abbrechen
 
@@ -60,53 +60,42 @@ Wettlauf in der Vorbedingung des Tests (eine Zwischenstufe beim Abspalten des Pr
 
 ## Veröffentlichte Images
 
-Die Preview-Images hat der [Veröffentlichungslauf](https://github.com/Anarki-LNX/nuorb/actions/runs/47067968441) aus dem Tag `v0.7.8-dev.3` (Commit `f3b5fa3`) gebaut und
-veröffentlicht, **nur für linux/amd64**. Der Image-Scan (Grype) lief mit unveränderten Regeln und ließ die Veröffentlichung zu.
+Die Images hat der [Veröffentlichungslauf](https://github.com/Anarki-LNX/nuorb/actions/runs/47106859740) aus dem Tag `v0.7.8` (Commit `5649b8e`) gebaut und veröffentlicht,
+**nur für linux/amd64**. Der Image-Scan (Grype) lief mit unveränderten Regeln und ließ die Veröffentlichung zu.
 
 | Image | Digest (gleich auf GitHub und Docker Hub) |
 |---|---|
-| `nuorb` | `sha256:d6652e1cfacbecdd96636b06df098675ae8f0bcb81ca905e9252332e03fe5174` |
-| `nuorb-sandbox` | `sha256:e1630e29c6668d65e5528f66f2e79cfa35c7efc4df0611ca792f22c31083aceb` |
-| `nuorb-egress` | `sha256:0335714e1a6300c23b2ec71b5bd88a6f9681eabde43fe22e0b8b07e5eb6a0c37` |
+| `nuorb` | `sha256:e5d9f18c3e771996bf43d354e0e3b36cb2faa8b628774124728f6ac896000310` |
+| `nuorb-sandbox` | `sha256:9b646a3c8bab3fa92fbafa29ed2ca04dfd5693217d7582d025ac6a551c8ae778` |
+| `nuorb-egress` | `sha256:bdcf43b51120c84808122e2d171b72057cc36b15752f493827a2fc05aa03d8d6` |
 
-**56 von 56 Prüfungen der Images** von außen, ohne Konto:
+**56 von 56 Prüfungen der Images** von außen, ohne Konto: ohne Anmeldung lesbar, Digest auf GitHub und Docker Hub gleich, einzige
+Plattform linux/amd64, Labels nennen `0.7.8` und `5649b8e`, der **kryptografische Herkunftsnachweis** nennt `docker.yml`, das Tag
+`v0.7.8`, den Commit und diesen Lauf. Ein falscher Workflow und ein falscher Commit werden abgelehnt.
 
-- jedes Image ist ohne Anmeldung lesbar, sein Digest ist auf GitHub und Docker Hub gleich, und seine einzige Plattform ist linux/amd64;
-- die Labels nennen Version `0.7.8-dev.3` und Commit `f3b5fa3`;
-- der **kryptografische Herkunftsnachweis** ist gültig. Sein Zertifikat nennt den Workflow `docker.yml`, das Tag `v0.7.8-dev.3`, den
-  Commit und diesen Lauf. Ein falscher Workflow und ein falscher Commit werden abgelehnt.
+**Release-Dateien:** Die 11 Dateien und das LXC-Template stimmen mit `SHA256SUMS` und dem Stand des Tags überein (bis auf die
+eingetragene Version). Der Herkunftsnachweis ist an das Tag gebunden, mit einem anderen Tag wird er abgelehnt.
 
-**Release-Dateien:** Die 11 Dateien und das LXC-Template stimmen mit `SHA256SUMS` überein und mit dem Stand des Tags (bis auf die
-eingetragene Version). Der Herkunftsnachweis von `SHA256SUMS`, `install.sh` und `nuorb-lxc.sh` ist an das Tag gebunden, mit dem Tag
-`v0.7.7` wird er abgelehnt.
-
-**Unverändert:** alle 30 vorher vorhandenen Image-Tags beider Registries (auch `latest` und `0.7.7`, `0.7.8-dev.1`, `0.7.8-dev.2`), alle
-Branches und Tags außer `work-next` und dem neuen Tag, das Release v0.7.7. Es bleibt „Latest“, `releases/latest/download/install.sh`
-installiert weiter v0.7.7.
+**Unverändert:** alle vorher vorhandenen Image-Tags beider Registries, auch **`latest`, das bewusst auf 0.7.7 bleibt**
+(`sha256:31750c0c…`), alle früheren Releases, Branches und Tags.
 
 ## Praktische Installationen
 
-Mit dem **veröffentlichten Einzeiler**, echten Images und echter Herkunftsprüfung, auf einem PC, Coding an:
+Mit den Release-Dateien und Images von **v0.7.8**, echter Herkunftsprüfung:
 
 | Installation | Was geprüft wurde | Ergebnis |
 |---|---|---|
-| **Neuinstallation aus der GitHub Container Registry** | Herkunft von `SHA256SUMS` und aller drei Images kryptografisch geprüft, Digests gleich den veröffentlichten, Sandbox gesund und abgeschottet, Admin eingerichtet, Gerät gekoppelt, derselbe Befehl noch einmal, alle Daten danach erhalten | 9 von 9 |
+| **Neuinstallation aus der GitHub Container Registry** auf einem PC, Coding an | Herkunft von `SHA256SUMS` und aller drei Images kryptografisch geprüft, Digests gleich den veröffentlichten, Sandbox gesund und abgeschottet, Admin eingerichtet, Gerät gekoppelt, derselbe Befehl noch einmal, alle Daten danach erhalten | 9 von 9 |
 | **Neuinstallation von Docker Hub** (`--registry dockerhub`) | dasselbe | 9 von 9 |
-| **Update von 0.7.8-dev.2 auf 0.7.8-dev.3** mit demselben Befehl, ohne weitere Option | Datenerhalt (Anmeldung mit altem Passwort, Gerät mit altem Token, Heim-CA, Daten und Zustand), Coding und Registry-Wahl bleiben, Sicherung vorher, `--rollback` zurück auf 0.7.8-dev.2 mit altem Digest und alten Daten, erneutes Update | 14 von 14 |
+| **Proxmox-Skript** auf einem echten Proxmox-Host (Proxmox VE 9.2), neuer LXC, `--coding` | Version 0.7.8 mit dem veröffentlichten Digest, alle drei Container gesund | bestanden, vom Maintainer |
+| **Proxmox-Template** auf demselben Host, neuer LXC | Prüfsumme des Templates, Erststart installiert genau v0.7.8, Herkunft des Images geprüft, NuOrb läuft, Einrichtungscode | bestanden, vom Maintainer |
+| **Eine ältere Installation** (echtes v0.7.7 mit Admin, Gerät und Daten) mit dem Installer von v0.7.8: Update-Knopf, `update` im LXC, Einzeiler, neuer Ordner mit altem Namen, `--coding`, `--rollback`, `--uninstall --delete-data` | Abbruch auf allen Wegen, Ordner, alle Volumes und Container per Prüfsumme unverändert, Anmeldung, Gerät und Heim-CA danach in Ordnung | bestanden |
 
-In einem **lokalen Nachbau des Releases** (eigene Registry und eigener Release-Server, Images lokal aus denselben Quellen, Herkunftsnachweise
-nachgebildet, nicht signiert):
+Die beiden Docker-Installationen liefen vor der Veröffentlichung: Die Release-Dateien kamen byte-gleich aus dem Entwurf über einen
+lokalen Server, Images, Registries und Herkunftsprüfung waren echt.
 
-| Installation | Ergebnis |
-|---|---|
-| Update von **v0.7.7** (echtes Release von GitHub) auf 0.7.8-dev.3 mit `--coding`, `--rollback` auf v0.7.7, erneutes Update | Anmeldung, Gerät, Token, Heim-CA und Daten erhalten, Coding an |
-| Gegenproben: ältere Vorabversion, v0.7.7 über der Preview, manipulierte Datei, Image ohne Herkunftsnachweis | alle abgelehnt, ein Image ohne Nachweis startet nie |
-| Stabiler Einzeiler von v0.7.7 über der Preview | startet NuOrb ohne Zustands-Volume (Anmeldung, Geräte und Heim-CA fehlen). `--rollback` mit dem Befehl der Preview holt alles zurück. Dieser Fehler im Rückweg wurde dabei gefunden und vor dem Tag behoben |
-
-Frühere Preview: `0.7.8-dev.2` lief als Neuinstallation in einem **bestehenden Proxmox-LXC** (Debian 12, unprivilegiert, `nesting`
-und `keyctl`) und wird dort genutzt. **Proxmox-Skript und -Template wurden noch nicht auf einem echten Proxmox-Host getestet**, nur
-mit nachgebildeten Proxmox-Befehlen (73 von 73). Das Template wurde gebaut und geprüft: Es enthält das Tag der Preview und installiert
-beim ersten Start genau diese.
+Mit der Vorabversion **0.7.8-dev.3** (gleicher Produktcode, ohne die Prüfung auf ältere Installationen): Update von 0.7.8-dev.2 mit
+allen Daten, Rückweg und erneutes Update (14 von 14), Proxmox-Skript auf einem echten Host mit Wiederaufnahme nach Unterbrechung.
 
 ## Browser und Orb
 
@@ -131,21 +120,20 @@ unabhängig geprüft.
 
 ## Lücken und bekannte Fehler
 
-- **Proxmox:** Skript und Template der Preview sind **nicht auf einem echten Proxmox-Host getestet**.
-- **Nicht getestet:** arm64, das Update von v0.7.7 mit veröffentlichten Images (nur im lokalen Nachbau), die Spracheingabe mit
-  einem echten Mikrofon, der Lauf mit 603 Prüfungen mit den veröffentlichten Images.
-- **Zurückgehen:** zwischen den veröffentlichten Previews belegt, auf v0.7.7 nur im lokalen Nachbau. Der automatische Rückweg der
-  Update-Hilfe im Panel ist nicht geprüft, der größere Rollback-Test ist nicht bestanden.
-- **Stabiler Einzeiler über einer Preview:** siehe oben. v0.7.7 lässt sich nicht mehr ändern, darum warnen die Anleitungen davor.
-- Lehnt der Installer ein Image ohne gültigen Herkunftsnachweis ab, startet er es nie, die Einstellungen nennen aber schon die neue
-  Version, bis `--rollback` läuft.
+- **Nur Neuinstallation:** v0.7.8 aktualisiert keine älteren Installationen. Ältere Panels zeigen v0.7.8 als Update an, der Knopf
+  scheitert dann ohne Änderung. Das alte `update` in einem LXC aktualisiert vorher noch Debian und Docker.
+- **Coding-Sandbox (S5 bis S7):** Egress-Proxy ohne eigene Netzregeln, keine Plattengrenze, kurzer Speicherdruck beim Rückweg
+  `sync_back`. Einstufung als Nicht-Blocker mit Gründen: [coding-sandbox.md, Abschnitt 14](../docker/sandbox/coding-sandbox.md#14-restrisiken-in-v078).
+- **Erweiterter Werkzeugmodus** (Vorgabe aus): Plugins, MCP-Server, Hooks und Ausführung ohne Werkzeugaufruf sind dort erlaubt.
+- **Nicht getestet:** arm64 (es gibt keine Images), Coding nachträglich im Template-LXC (`update --coding`), die Spracheingabe mit
+  einem echten Mikrofon, der automatische Rückweg der Update-Hilfe im Panel (der größere Rollback-Test ist nicht bestanden).
 - In einem lokalen Migrationslauf scheiterte eine Prüfung einmal, weil ein Prozess des Benutzers `hermes` nicht lesbar war. Im
-  End-to-End-Test scheiterte Abschnitt 6 der Dateiregeln einmal. Beide Ursachen sind nicht belegt. Die Prüfungen wurden nicht
-  gelockert, diese Fehler können also wiederkommen.
+  End-to-End-Test scheiterte Abschnitt 6 der Dateiregeln einmal. Ein Unit-Test der Diff-Kürzung scheiterte einmal unter Last und
+  bestand danach. Die Ursachen sind nicht belegt, die Prüfungen wurden nicht gelockert.
 - End-to-End- und Migrationstests in der CI sind unvollständig (5c, 5d, 13), siehe oben.
 - **Der Orb wurde nicht geprüft** auf echten Handys und Tablets (nur ihre Fenstergrößen), in Safari, mit schwächeren Grafikkarten,
   in langen Läufen, mit Bluetooth-Lautsprechern, mit Vorleseprogrammen, und sein Kontrast wurde nicht gemessen.
 - Die Grenzen des Produkts selbst (zum Beispiel beim Abbruch und in der Coding-Sandbox) stehen in
-  [STATUS.de.md](../STATUS.de.md#bekannte-grenzen). Vor einem Release von 0.7.8 müssen die offenen Sicherheitspunkte noch geschlossen werden.
+  [STATUS.de.md](../STATUS.de.md#bekannte-grenzen).
 
 Testergebnisse jedes Laufs: [Actions](https://github.com/Anarki-LNX/nuorb/actions).

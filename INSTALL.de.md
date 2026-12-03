@@ -2,11 +2,11 @@
 
 [English](INSTALL.md) · [README](README.de.md) · [Anleitung](docs/guide.de.md)
 
-Diese Anleitung installiert die **Development Preview 0.7.8-dev.3**. Sie ist eine öffentliche Testversion für **amd64**, kein
-Release: Auf GitHub erscheint sie als Vorabversion (Pre-release), nie als „Latest“. Welche Wege praktisch erprobt sind: [docs/quality.de.md](docs/quality.de.md#praktische-installationen).
+Diese Anleitung installiert **NuOrb v0.7.8**, das erste stabile Release der neuen Generation. v0.7.8 gibt es **nur als
+Neuinstallation** und **nur für amd64**. Ältere Installationen (bis v0.7.7) werden nicht aktualisiert, siehe [Updates](#9-updates). Welche Wege praktisch erprobt sind: [docs/quality.de.md](docs/quality.de.md#praktische-installationen).
 
 **Inhalt:** [1. Voraussetzungen](#1-voraussetzungen) · [2. Welcher Weg](#2-welcher-weg) ·
-[3. Herkunft der Images prüfen](#3-herkunft-der-images-prüfen) · [4. Preview installieren](#4-preview-installieren) ·
+[3. Herkunft der Images prüfen](#3-herkunft-der-images-prüfen) · [4. Installieren](#4-installieren) ·
 [5. Proxmox VE](#5-proxmox-ve) · [6. Aus dem Quellcode bauen](#6-aus-dem-quellcode-bauen) · [7. Ersteinrichtung](#7-ersteinrichtung) ·
 [8. Netz und Firewall](#8-netz-und-firewall) · [9. Updates](#9-updates) · [10. Datensicherung](#10-datensicherung) ·
 [11. Deinstallieren](#11-deinstallieren) · [12. Fehlerbehebung](#12-fehlerbehebung)
@@ -15,7 +15,7 @@ Release: Auf GitHub erscheint sie als Vorabversion (Pre-release), nie als „Lat
 
 | | Benötigt |
 |---|---|
-| **Rechner** | Linux auf **amd64**: Heimserver, PC, VM oder Proxmox-LXC. Die Preview-Images gibt es nur für amd64 |
+| **Rechner** | Linux auf **amd64**: Heimserver, PC, VM oder Proxmox-LXC. Die Images gibt es nur für amd64 |
 | **CPU und Speicher** | 4 Kerne, etwa **6 GB RAM**. NuOrb selbst darf bis zu 4 GB nutzen, die Coding-Sandbox bis zu 2 GB mehr |
 | **Platte** | etwa **8 GB frei**. Eine Neuinstallation mit Coding belegte etwa 6,4 GB (Images 5,6 GB, Daten und Sprachmodelle 0,8 GB) |
 | **Docker** | Docker Engine **28 oder neuer** mit Compose v2. Coding braucht außerdem seccomp, das bei Docker standardmäßig an ist |
@@ -31,16 +31,16 @@ Distribution, wenn etwas fehlt.
 
 | Weg | Installiert | Befehl |
 |---|---|---|
-| **[Ein Befehl mit Docker](#4-preview-installieren)** (empfohlen) | die Preview, Images aus der GitHub Container Registry oder von Docker Hub | ein Befehl auf einem Linux-Rechner mit Docker |
-| **[Proxmox-Skript](#proxmox-skript)** | ein neues LXC mit Docker und der Preview darin | ein Befehl in der Shell des Proxmox-Hosts |
-| **[In einem bestehenden LXC](#in-einem-bestehenden-lxc)** | die Preview, in einem Debian-LXC, das du selbst anlegst | derselbe Befehl wie mit Docker, im LXC |
-| **[Proxmox-Template](#proxmox-template)** | ein fertiges LXC-Template, das die Preview beim ersten Start installiert | Download auf dem Proxmox-Host |
+| **[Ein Befehl mit Docker](#4-installieren)** (empfohlen) | NuOrb v0.7.8, Images aus der GitHub Container Registry oder von Docker Hub | ein Befehl auf einem Linux-Rechner mit Docker |
+| **[Proxmox-Skript](#proxmox-skript)** | ein neues LXC mit Docker und NuOrb darin | ein Befehl in der Shell des Proxmox-Hosts |
+| **[In einem bestehenden LXC](#in-einem-bestehenden-lxc)** | NuOrb, in einem Debian-LXC, das du selbst anlegst | derselbe Befehl wie mit Docker, im LXC |
+| **[Proxmox-Template](#proxmox-template)** | ein fertiges LXC-Template, das NuOrb v0.7.8 beim ersten Start installiert | Download auf dem Proxmox-Host |
 | **[Aus dem Quellcode bauen](#6-aus-dem-quellcode-bauen)** | eigene Images aus dem Branch `work-next` | Checkout und `./install.sh --build` |
 
 Welche Wege praktisch erprobt sind: [docs/quality.de.md](docs/quality.de.md#praktische-installationen).
 
-**Die Adresse enthält immer die Version** (`releases/download/v0.7.8-dev.3/…`). Der Einzeiler `releases/latest/download/install.sh`
-und das Image-Tag `latest` installieren weiter das ältere Release **v0.7.7**, ohne die neue Generation von NuOrb.
+Die Befehle nennen die Version (`releases/download/v0.7.8/…`). Das Image-Tag `latest` zeigt bewusst weiter auf v0.7.7, damit
+ältere Installationen v0.7.8 nie von selbst ziehen. Der Installer legt die Version und den Digest jedes Images selbst fest.
 
 ## 3. Herkunft der Images prüfen
 
@@ -71,7 +71,7 @@ gh attestation verify --help | grep -oE -- '--(source-ref|deny-self-hosted-runne
 **Bei der Installation** erscheint je Image eine Zeile, zum Beispiel:
 
 ```text
-✓ Image sha256:… ist vom NuOrb-Image-Workflow für v0.7.8-dev.3 (nuorb) attestiert (geprüft)
+✓ Image sha256:… ist vom NuOrb-Image-Workflow für v0.7.8 (nuorb) attestiert (geprüft)
 ```
 
 Ist die Prüfung nicht möglich (kein geeignetes gh, GitHub nicht erreichbar), warnt der Installer. Im Terminal fragt er, ob er
@@ -81,20 +81,20 @@ Image **keinen gültigen** Herkunftsnachweis, startet der Installer es nie. Bitt
 **Ein Image selbst prüfen** (dafür braucht `gh` eine Anmeldung mit `gh auth login`):
 
 ```bash
-gh attestation verify oci://ghcr.io/anarki-lnx/nuorb:0.7.8-dev.3 --repo Anarki-LNX/nuorb \
-  --signer-workflow Anarki-LNX/nuorb/.github/workflows/docker.yml --source-ref refs/tags/v0.7.8-dev.3
+gh attestation verify oci://ghcr.io/anarki-lnx/nuorb:0.7.8 --repo Anarki-LNX/nuorb \
+  --signer-workflow Anarki-LNX/nuorb/.github/workflows/docker.yml --source-ref refs/tags/v0.7.8
 ```
 
-Die Digests der Preview stehen in [docs/quality.de.md](docs/quality.de.md#veröffentlichte-images).
+Die Digests stehen in [docs/quality.de.md](docs/quality.de.md#veröffentlichte-images).
 
-## 4. Preview installieren
+## 4. Installieren
 
 ```bash
-curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/install.sh | bash -s -- --coding --lang de
+curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8/install.sh | bash -s -- --coding --lang de
 ```
 
-- Der Installer lädt nur Dateien **dieser** Vorabversion, prüft sie gegen ihre `SHA256SUMS` und deren signierten Herkunftsnachweis
-  und installiert die Images `0.7.8-dev.3`. Jedes Image prüft er vor dem Start ([Abschnitt 3](#3-herkunft-der-images-prüfen)) und legt
+- Der Installer lädt nur Dateien **dieses** Releases, prüft sie gegen ihre `SHA256SUMS` und deren signierten Herkunftsnachweis
+  und installiert die Images `0.7.8`. Jedes Image prüft er vor dem Start ([Abschnitt 3](#3-herkunft-der-images-prüfen)) und legt
   es auf seinen Digest fest.
 - `--coding` installiert auch die Coding-Sandbox und ihren Proxy. Ohne Coding einfach weglassen, siehe die
   [Anleitung](docs/guide.de.md#coding-sandbox).
@@ -113,11 +113,6 @@ nur nach deinem Ja aus. Am Ende zeigt er **die Adresse des Admin-Panels und den 
 Beide haben dieselben Images mit denselben Digests: `ghcr.io/anarki-lnx/nuorb*` (Vorgabe) und `anarkilnx/nuorb*` (`--registry dockerhub`).
 Ein Update behält die gewählte Registry.
 
-### Aus einem Checkout
-
-Wer Installer und Compose-Dateien lieber aus dem Quellcode nimmt: `git clone https://github.com/Anarki-LNX/nuorb.git nuorb-src`,
-`cd nuorb-src`, `git checkout v0.7.8-dev.3`, dann `./install.sh --source docker --image-version 0.7.8-dev.3 --coding`.
-
 ### Was der Installer einrichtet
 
 | Container | Image | Zweck |
@@ -129,10 +124,12 @@ Wer Installer und Compose-Dateien lieber aus dem Quellcode nimmt: `git clone htt
 Alle drei Images haben immer dieselbe Version. Bevor er „bereit“ meldet, prüft der Installer, dass NuOrb stabil läuft und die
 Sandbox keinen Weg in dein Netz hat. Stimmt die Abschottung nicht, stoppt er die Sandbox, und **Coding bleibt aus**.
 
-### Bekannte Einschränkungen der Preview
+### Bekannte Einschränkungen
 
-- Nur amd64. Die Herkunftsprüfung braucht eine aktuelle GitHub-CLI, sonst fragt der Installer (Vorgabe Nein).
-- Den Einzeiler `releases/latest/…` nicht über eine Preview laufen lassen, siehe [Updates](#9-updates).
+- Nur Neuinstallation und nur amd64. Findet der Installer eine ältere Installation (bis v0.7.7), bricht er ab und ändert nichts.
+- Die Herkunftsprüfung braucht eine aktuelle GitHub-CLI, sonst fragt der Installer (Vorgabe Nein).
+- Mit `--coding`: bekannte Restrisiken der Sandbox (Proxy ohne eigene Netzregeln, keine Plattengrenze, kurzer Speicherdruck beim
+  Rückweg), beschrieben in [docker/sandbox/coding-sandbox.md](docker/sandbox/coding-sandbox.md#14-restrisiken-in-v078).
 - Lehnt der Installer ein Image ohne gültigen Herkunftsnachweis ab, startet er es nie. Danach `--rollback`, wie er es meldet.
 - Weitere Grenzen und was nicht getestet ist: [STATUS.de.md](STATUS.de.md#bekannte-grenzen), [docs/quality.de.md](docs/quality.de.md#lücken-und-bekannte-fehler).
 
@@ -140,18 +137,17 @@ Sandbox keinen Weg in dein Netz hat. Stimmt die Abschottung nicht, stoppt er die
 
 ### Proxmox-Skript
 
-> **Noch nicht auf einem echten Proxmox-Host getestet.** Skript und Template der Preview sind mit nachgebildeten Proxmox-Befehlen
-> geprüft, und das Template wurde gebaut und geprüft. Wer es jetzt nutzt, testet mit. Erprobt ist die Preview in einem
-> [bestehenden LXC](#in-einem-bestehenden-lxc) mit dem Docker-Befehl.
+> **Auf einem echten Proxmox-Host getestet** (Proxmox VE 9.2): Skript mit `--coding` und Template von v0.7.8, je in einem neuen
+> LXC, siehe [docs/quality.de.md](docs/quality.de.md#praktische-installationen).
 
 In der Shell des Proxmox-**Hosts** (als root):
 
 ```bash
-bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/nuorb-lxc.sh)" _ --coding --lang de
+bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8/nuorb-lxc.sh)" _ --coding --lang de
 ```
 
 Das Skript legt ein **unprivilegiertes** Debian-12-LXC an (4 Kerne, 6 GB RAM, 24 GB Platte, `nesting` und `keyctl`), installiert
-darin Docker und die GitHub-CLI aus ihren offiziellen Quellen und dann die Preview mit demselben Installer wie oben. Am Ende zeigt
+darin Docker und die GitHub-CLI aus ihren offiziellen Quellen und dann NuOrb mit demselben Installer wie oben. Am Ende zeigt
 es die Adresse des Admin-Panels und den Einrichtungscode. Alle Optionen und das Template: [docs/proxmox.de.md](docs/proxmox.de.md).
 
 ### In einem bestehenden LXC
@@ -160,15 +156,15 @@ es die Adresse des Admin-Panels und den Einrichtungscode. Alle Optionen und das 
 2. Auf dem Proxmox-Host Docker darin erlauben: `pct set <ID> -features nesting=1,keyctl=1`, danach das LXC neu starten.
 3. Im LXC Docker nach [docs.docker.com](https://docs.docker.com/engine/install/debian/) installieren, dazu die GitHub-CLI
    ([Abschnitt 3](#3-herkunft-der-images-prüfen)).
-4. Den Befehl aus [Abschnitt 4](#4-preview-installieren) im LXC ausführen.
+4. Den Befehl aus [Abschnitt 4](#4-installieren) im LXC ausführen.
 
 Das LXC nicht privilegiert machen und sein AppArmor-Profil nicht lockern, um Docker zum Laufen zu bringen.
 
 ### Proxmox-Template
 
-Auf der Seite der Vorabversion liegt `nuorb-lxc-0.7.8-dev.3-amd64.tar.zst` mit Prüfsumme. Ein LXC aus diesem Template installiert
-beim ersten Start genau die Preview 0.7.8-dev.3, nicht das neueste Release. Auch das Template ist noch nicht auf einem echten
-Proxmox-Host getestet. Ablauf: [docs/proxmox.de.md](docs/proxmox.de.md#3-weg-b-template-herunterladen).
+Auf der Release-Seite liegt `nuorb-lxc-0.7.8-amd64.tar.zst` mit Prüfsumme. Ein LXC aus diesem Template installiert beim ersten
+Start genau v0.7.8, ohne Coding. Auf einem echten Proxmox-Host getestet. Coding danach im Container:
+`update --coding`. Ablauf: [docs/proxmox.de.md](docs/proxmox.de.md#3-weg-b-template-herunterladen).
 
 ## 6. Aus dem Quellcode bauen
 
@@ -180,7 +176,7 @@ cd nuorb-src
 
 Das baut alle Images aus dem aktuellen Entwicklungsbranch und installiert sie wie oben. Es braucht etwa 10 Minuten und zusätzlich
 etwa 10 GB freie Platte. Die Images heißen `localhost/nuorb…`, darum wird unter diesem Namen nie etwas heruntergeladen. `work-next`
-kann Änderungen enthalten, die neuer als die Preview und weniger geprüft sind.
+kann Änderungen enthalten, die neuer als v0.7.8 und weniger geprüft sind.
 
 ## 7. Ersteinrichtung
 
@@ -224,22 +220,19 @@ sudo firewall-cmd --reload
 
 ## 9. Updates
 
-- **Auf eine neuere Preview:** ihren Befehl ausführen, also die Adresse mit der neuen Version, zum Beispiel
-  `curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.4/install.sh | bash`. Einstellungen, Daten,
-  gekoppelte Geräte, Coding und die Registry bleiben. Vor jedem Update sichert der Installer Einstellungen und Daten-Volumes nach
-  `~/nuorb/backups/` (die letzten fünf bleiben) und schreibt jeden Schritt nach `~/nuorb/update.log`.
-- **Von v0.7.7 oder von 0.7.8-dev.2:** genauso, mit dem Befehl aus [Abschnitt 4](#4-preview-installieren). `--coding` schaltet
-  Coding dabei dazu.
-- **Eine Preview wechselt nie von selbst:** Der Installer nimmt nur die ausdrücklich genannte Vorabversion, und nur, wenn sie gleich
-  oder neuer ist. Auf ein Release geht es nur mit `--switch-to-release`.
-- **Nicht den Einzeiler `releases/latest/…` über eine Preview laufen lassen.** Er gehört zum älteren Release v0.7.7, dessen
-  Installer Vorabversionen noch nicht kennt.
-- **Im Proxmox-LXC:** `update --release v0.7.8-dev.4` im Container, oder auf dem Host das Skript der neuen Preview mit `update`.
-  Ein `update` ohne Version bleibt auf der installierten Preview (Debian, Docker, Optionen wie `--coding`).
-- **Das Admin-Panel** sucht nur nach Releases. Eine Preview wird mit dem Installationsbefehl aktualisiert, nicht im Panel.
-- **Zurück:** `bash install.sh --rollback` (der Installer liegt nach der Installation nicht im Ordner: denselben `curl`-Befehl mit
-  `bash -s -- --rollback` ausführen) stellt die Sicherung vor dem letzten Update wieder her: Version, Einstellungen und Daten.
-  Projekte in der Sandbox werden nie zurückgesetzt.
+- **Ältere Installationen (bis v0.7.7) werden nicht auf v0.7.8 aktualisiert.** Der Installer von v0.7.8 bricht dort ab und ändert
+  nichts, auch über den Update-Knopf im Panel. Das alte `update` im LXC aktualisiert vorher noch Debian und Docker, NuOrb und seine
+  Daten bleiben unverändert. Eine ältere Installation aktualisierst du weiter mit ihrem
+  eigenen Installer (`releases/download/v0.7.7/install.sh`). v0.7.8 installierst du daneben neu, mit eigenem Ordner, Namen und Ports
+  (`--dir`, `--name`, `--ports`), oder nach dem Entfernen der alten.
+- **Eine Installation von v0.7.8 aktualisieren:** denselben Befehl noch einmal ausführen, später den Befehl eines neueren Releases
+  oder den Update-Knopf im Panel. Einstellungen, Daten, gekoppelte Geräte, Coding und die Registry bleiben. Vor jedem Update sichert
+  der Installer Einstellungen und Daten-Volumes nach `~/nuorb/backups/` (die letzten fünf bleiben) und schreibt jeden Schritt nach
+  `~/nuorb/update.log`.
+- **Von einer Vorabversion (0.7.8-dev.N):** mit `--switch-to-release`, zum Beispiel
+  `curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8/install.sh | bash -s -- --switch-to-release`.
+- **Zurück:** `--rollback` mit demselben Befehl stellt die Sicherung vor dem letzten Update wieder her: Version, Einstellungen und
+  Daten. Projekte in der Sandbox werden nie zurückgesetzt.
 
 ## 10. Datensicherung
 
