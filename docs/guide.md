@@ -3,7 +3,7 @@
 [Deutsch](guide.de.md) · [README](../README.md) · [Install](../INSTALL.md)
 
 This guide starts where the installation ends: the admin panel is open and you have the setup code. It describes the
-**Development Preview 0.7.8-dev.2**. What is tried in practice and what is still experimental: [STATUS.md](../STATUS.md).
+**Development Preview 0.7.8-dev.3**. What is tried in practice and what is still experimental: [STATUS.md](../STATUS.md).
 
 **Contents:** [First setup](#first-setup) · [The admin panel](#the-admin-panel) · [Local models](#local-models) ·
 [External models](#external-models) · [Model routing](#model-routing) · [Voice](#voice) · [Conversations and tasks](#conversations-and-tasks) ·
@@ -30,8 +30,9 @@ saying so ("From now on you are Max").
 - The Orb shows real states only: listening, thinking, speaking, working, waiting for your approval, error or offline. While
   NuOrb reads an answer aloud, the Orb follows the audio that is really playing.
 
-The microphone is switched off in the admin panel on purpose. To speak, use the voice UI on port 8443 or the app. Secure voice
-input directly in the admin panel is on the [roadmap](../STATUS.md#roadmap).
+In the Orb panel of the admin panel you can speak after a click on the microphone (experimental). The microphone never turns on
+by itself, recognition runs only locally on your server, and the recording is not kept. The browser asks for permission the first
+time. Tried with a browser and a real server, not yet with a real microphone.
 
 ## Local models
 
@@ -109,7 +110,7 @@ for project tasks.
 - **Speech output** uses Piper with the voices Joe (English) and Thorsten (German), both CC0.
 - The speech models (about 530 MB) are downloaded once after the installation. The setup shows the progress.
 - **Read answers aloud** is a switch in the large Orb view. Answers are spoken by your server and played in the browser.
-- **Speaking to NuOrb** works in the voice UI (`https://<server>:8443`) and in the app. In the admin panel the microphone is off.
+- **Speaking to NuOrb** works in the voice UI (`https://<server>:8443`) and in the app. In the admin panel after a click on the microphone in the Orb panel (experimental).
   With the preview, speech recognition was checked on the server, but recording in the voice UI was not tried again.
 
 ## Conversations and tasks

@@ -9,15 +9,17 @@ A personal open-source AI assistant that you host yourself.</p>
 
 <p align="center"><strong><em>Built with ambition. Tested with rigor.</em></strong></p>
 
+<p align="center"><a href="https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3"><img src="https://img.shields.io/badge/New-v0.7.8--dev.3_Development_Preview-ff9f43?style=for-the-badge&labelColor=0d1b24" alt="New: v0.7.8-dev.3 Development Preview"></a></p>
+
 <p align="center">
-  <a href="docs/quality.md#automated-tests"><img src="https://img.shields.io/badge/Unit_Tests-2%2C111_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2,111 unit tests passed"></a>
-  <a href="docs/quality.md#sandbox-and-security-run"><img src="https://img.shields.io/badge/Sandbox_%26_Security-601_checks_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="601 sandbox and security checks passed"></a>
-  <a href="docs/quality.md#published-images"><img src="https://img.shields.io/badge/Image_Verification-64%2F64_checks-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="64 of 64 image verification checks"></a>
+  <a href="docs/quality.md#automated-tests"><img src="https://img.shields.io/badge/Unit_Tests-2%2C125_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2,125 unit tests passed"></a>
+  <a href="docs/quality.md#sandbox-and-security-run"><img src="https://img.shields.io/badge/Sandbox_%26_Security-603_checks_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="603 sandbox and security checks passed"></a>
+  <a href="docs/quality.md#published-images"><img src="https://img.shields.io/badge/Image_Verification-56%2F56_checks-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="56 of 56 image verification checks"></a>
   <a href="INSTALL.md#3-check-the-origin-of-the-images"><img src="https://img.shields.io/badge/Image_Provenance-verified-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="Verified image provenance"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="MIT license"></a>
 </p>
 
-<p align="center"><sub>Development Preview 0.7.8-dev.2, commit <code>ad4f916</code>. Sources, test runs and known limits: <a href="docs/quality.md">quality report</a>.</sub></p>
+<p align="center"><sub>Development Preview 0.7.8-dev.3, commit <code>f3b5fa3</code>. Sources, test runs and known limits: <a href="docs/quality.md">quality report</a>.</sub></p>
 
 <p align="center">
   <a href="INSTALL.md">Install</a> ·
@@ -28,8 +30,10 @@ A personal open-source AI assistant that you host yourself.</p>
   <a href="README.de.md">Deutsch</a>
 </p>
 
-> **Development Preview 0.7.8-dev.2.** Public test version for amd64, not a release. It is the version shown here and the one
-> the install commands below use. Older releases stay available on the [release page](https://github.com/Anarki-LNX/nuorb/releases).
+> **New: [Development Preview v0.7.8-dev.3](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3)**, installs with one command, with voice input in the admin panel.
+> Public test version for amd64, a pre-release on GitHub, not a release. It is the version shown here and the one the install
+> commands below use. The stable release stays v0.7.7, older releases stay available on the
+> [release page](https://github.com/Anarki-LNX/nuorb/releases).
 
 ## A new approach to personal intelligence
 
@@ -78,28 +82,27 @@ You need a Linux machine (amd64) with Docker 28 or newer, about 8 GB of free dis
 [Ollama](https://ollama.com). For the full list and all other ways, see [INSTALL.md](INSTALL.md).
 
 ```bash
-git clone https://github.com/Anarki-LNX/nuorb.git nuorb-src
-cd nuorb-src
-git checkout ad4f916
-./install.sh --source docker --image-version 0.7.8-dev.2 --registry dockerhub --coding
+curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/install.sh | bash -s -- --coding
 ```
 
-`ad4f916` is the commit the preview images were built from. The command installs the published images
-`anarkilnx/nuorb*:0.7.8-dev.2` and never the older `latest`. With a current [GitHub CLI](INSTALL.md#3-check-the-origin-of-the-images)
-the installer verifies the cryptographic origin of every image. At the end it shows the address of the admin panel and a setup code.
+The address names the version: the command installs the preview `0.7.8-dev.3` and never the older `latest`. It checks every
+file and, with a current [GitHub CLI](INSTALL.md#3-check-the-origin-of-the-images), the cryptographic origin of every image.
+At the end it shows the address of the admin panel and a setup code. On Proxmox VE one command on the host creates a complete
+LXC: [INSTALL.md](INSTALL.md#proxmox-script).
 
 ## Proven, with sources
 
-The preview images were built and published by [this run](https://github.com/Anarki-LNX/nuorb/actions/runs/46795985621) from
-commit `ad4f916`, and the installer checked their origin on every new installation below.
+The preview images were built and published by [this run](https://github.com/Anarki-LNX/nuorb/actions/runs/47067968441) from the tag `v0.7.8-dev.3` (commit `f3b5fa3`).
+The installer checked their origin cryptographically on every installation below.
 
 | Check | Result |
 |---|---|
-| Automated tests ([reference run](https://github.com/Anarki-LNX/nuorb/actions/runs/46734845505), `ad4f916`) | 2,111 passed |
-| Sandbox and security checks (local test setup, `25fee00`) | 601 passed |
-| Published images checked from outside (digests, platform, origin) | 64 of 64 checks |
-| New installation of the preview with a real local model | setup, a coding task in the sandbox, a cancelled task, the Orb in the browser |
-| New installation in an existing Proxmox LXC | installed and running |
+| Automated tests ([run](https://github.com/Anarki-LNX/nuorb/actions/runs/47065619241), `f3b5fa3`) | 2,125 passed |
+| Sandbox and security checks (local test setup, the same product code) | 603 passed |
+| Published images checked from outside (digests, platform, origin) | 56 of 56 checks |
+| New installation with the one-liner, from GitHub Container Registry and from Docker Hub | 9 of 9 each |
+| Update from 0.7.8-dev.2 with all data, going back and updating again | 14 of 14 |
+| Proxmox script and template | **not yet tested on a real Proxmox host** |
 
 What these numbers include, what they do not include, and the known errors: [docs/quality.md](docs/quality.md).
 

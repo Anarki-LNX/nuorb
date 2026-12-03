@@ -9,15 +9,17 @@ Ein persönlicher Open-Source-KI-Assistent, den du selbst betreibst.</p>
 
 <p align="center"><strong><em>Mit Anspruch gebaut. Mit Sorgfalt geprüft.</em></strong></p>
 
+<p align="center"><a href="https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3"><img src="https://img.shields.io/badge/Neu_ver%C3%B6ffentlicht-v0.7.8--dev.3_Development_Preview-ff9f43?style=for-the-badge&labelColor=0d1b24" alt="Neu veröffentlicht: v0.7.8-dev.3 Development Preview"></a></p>
+
 <p align="center">
-  <a href="docs/quality.de.md#automatisierte-tests"><img src="https://img.shields.io/badge/Unit--Tests-2111_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2111 Unit-Tests bestanden"></a>
-  <a href="docs/quality.de.md#sandbox--und-sicherheitslauf"><img src="https://img.shields.io/badge/Sandbox_%26_Sicherheit-601_Pr%C3%BCfungen_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="601 Sandbox- und Sicherheitsprüfungen bestanden"></a>
-  <a href="docs/quality.de.md#veröffentlichte-images"><img src="https://img.shields.io/badge/Image--Pr%C3%BCfung-64%2F64-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="64 von 64 Image-Prüfungen"></a>
+  <a href="docs/quality.de.md#automatisierte-tests"><img src="https://img.shields.io/badge/Unit--Tests-2125_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2125 Unit-Tests bestanden"></a>
+  <a href="docs/quality.de.md#sandbox--und-sicherheitslauf"><img src="https://img.shields.io/badge/Sandbox_%26_Sicherheit-603_Pr%C3%BCfungen_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="603 Sandbox- und Sicherheitsprüfungen bestanden"></a>
+  <a href="docs/quality.de.md#veröffentlichte-images"><img src="https://img.shields.io/badge/Image--Pr%C3%BCfung-56%2F56-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="56 von 56 Image-Prüfungen"></a>
   <a href="INSTALL.de.md#3-herkunft-der-images-prüfen"><img src="https://img.shields.io/badge/Image--Herkunft-verifiziert-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="Image-Herkunft verifiziert"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Lizenz-MIT-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="MIT-Lizenz"></a>
 </p>
 
-<p align="center"><sub>Development Preview 0.7.8-dev.2, Commit <code>ad4f916</code>. Quellen, Testläufe und bekannte Grenzen: <a href="docs/quality.de.md">Qualitätsbericht</a>.</sub></p>
+<p align="center"><sub>Development Preview 0.7.8-dev.3, Commit <code>f3b5fa3</code>. Quellen, Testläufe und bekannte Grenzen: <a href="docs/quality.de.md">Qualitätsbericht</a>.</sub></p>
 
 <p align="center">
   <a href="INSTALL.de.md">Installation</a> ·
@@ -28,8 +30,10 @@ Ein persönlicher Open-Source-KI-Assistent, den du selbst betreibst.</p>
   <a href="README.md">English</a>
 </p>
 
-> **Development Preview 0.7.8-dev.2.** Öffentliche Testversion für amd64, kein Release. Sie ist die hier gezeigte Version, und
-> die Installationsbefehle unten verwenden sie. Ältere Releases bleiben auf der [Release-Seite](https://github.com/Anarki-LNX/nuorb/releases).
+> **Neu: [Development Preview v0.7.8-dev.3](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3)**, mit einem Befehl installierbar, mit Spracheingabe im Admin-Panel.
+> Öffentliche Testversion für amd64, auf GitHub eine Vorabversion, kein Release. Sie ist die hier gezeigte Version, und die
+> Installationsbefehle unten verwenden sie. Das stabile Release bleibt v0.7.7, ältere Releases bleiben auf der
+> [Release-Seite](https://github.com/Anarki-LNX/nuorb/releases).
 
 ## Ein neuer Ansatz für persönliche Intelligenz
 
@@ -78,28 +82,27 @@ Du brauchst einen Linux-Rechner (amd64) mit Docker 28 oder neuer, etwa 8 GB frei
 Sprachmodelle, zum Beispiel [Ollama](https://ollama.com). Alle Voraussetzungen und weiteren Wege: [INSTALL.de.md](INSTALL.de.md).
 
 ```bash
-git clone https://github.com/Anarki-LNX/nuorb.git nuorb-src
-cd nuorb-src
-git checkout ad4f916
-./install.sh --source docker --image-version 0.7.8-dev.2 --registry dockerhub --coding --lang de
+curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/install.sh | bash -s -- --coding --lang de
 ```
 
-`ad4f916` ist der Commit, aus dem die Preview-Images gebaut wurden. Der Befehl installiert die veröffentlichten Images
-`anarkilnx/nuorb*:0.7.8-dev.2` und nie das ältere `latest`. Mit einer aktuellen [GitHub-CLI](INSTALL.de.md#3-herkunft-der-images-prüfen)
-prüft der Installer die kryptografische Herkunft jedes Images. Am Ende zeigt er die Adresse des Admin-Panels und einen Einrichtungscode.
+Die Adresse nennt die Version: Der Befehl installiert die Preview `0.7.8-dev.3` und nie das ältere `latest`. Er prüft jede Datei
+und mit einer aktuellen [GitHub-CLI](INSTALL.de.md#3-herkunft-der-images-prüfen) die kryptografische Herkunft jedes Images. Am
+Ende zeigt er die Adresse des Admin-Panels und einen Einrichtungscode. Auf Proxmox VE legt ein Befehl auf dem Host ein komplettes
+LXC an: [INSTALL.de.md](INSTALL.de.md#proxmox-skript).
 
 ## Belegt, mit Quellen
 
-Die Preview-Images hat [dieser Lauf](https://github.com/Anarki-LNX/nuorb/actions/runs/46795985621) aus Commit `ad4f916` gebaut
-und veröffentlicht. Bei jeder Neuinstallation unten hat der Installer ihre Herkunft geprüft.
+Die Preview-Images hat [dieser Lauf](https://github.com/Anarki-LNX/nuorb/actions/runs/47067968441) aus dem Tag `v0.7.8-dev.3` (Commit `f3b5fa3`) gebaut und veröffentlicht.
+Bei jeder Installation unten hat der Installer ihre Herkunft kryptografisch geprüft.
 
 | Prüfung | Ergebnis |
 |---|---|
-| Automatisierte Tests ([Referenzlauf](https://github.com/Anarki-LNX/nuorb/actions/runs/46734845505), `ad4f916`) | 2111 bestanden |
-| Sandbox- und Sicherheitsprüfungen (lokaler Testaufbau, `25fee00`) | 601 bestanden |
-| Veröffentlichte Images von außen geprüft (Digests, Plattform, Herkunft) | 64 von 64 Prüfungen |
-| Neuinstallation der Preview mit echtem lokalem Modell | Einrichtung, eine Coding-Aufgabe in der Sandbox, ein Abbruch, der Orb im Browser |
-| Neuinstallation in einem bestehenden Proxmox-LXC | installiert und in Betrieb |
+| Automatisierte Tests ([Lauf](https://github.com/Anarki-LNX/nuorb/actions/runs/47065619241), `f3b5fa3`) | 2125 bestanden |
+| Sandbox- und Sicherheitsprüfungen (lokaler Testaufbau, derselbe Produktcode) | 603 bestanden |
+| Veröffentlichte Images von außen geprüft (Digests, Plattform, Herkunft) | 56 von 56 Prüfungen |
+| Neuinstallation mit dem Einzeiler, aus der GitHub Container Registry und von Docker Hub | je 9 von 9 |
+| Update von 0.7.8-dev.2 mit allen Daten, Rückweg und erneutes Update | 14 von 14 |
+| Proxmox-Skript und -Template | **noch nicht auf einem echten Proxmox-Host getestet** |
 
 Was diese Zahlen umfassen, was nicht, und die bekannten Fehler: [docs/quality.de.md](docs/quality.de.md).
 
