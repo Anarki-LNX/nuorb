@@ -74,8 +74,9 @@ names `docker.yml`, the tag `v0.7.8`, the commit and this run. A wrong workflow 
 **Release files:** the 11 files and the LXC template match `SHA256SUMS` and the state of the tag (except for the version written
 in). Their provenance is bound to the tag; with another tag it is rejected.
 
-**Unchanged:** all image tags that existed before on both registries, also **`latest`, which deliberately stays on 0.7.7**
-(`sha256:31750c0c…`), all earlier releases, branches and tags.
+**Unchanged:** all version tags that existed before on both registries, all earlier releases, branches and tags.
+**`latest`** was set afterwards, without a rebuild, to exactly these three digests on both registries (before: `nuorb:latest` was
+0.7.7, `sha256:31750c0c…`) and checked from outside, including the provenance.
 
 ## Practical installations
 
