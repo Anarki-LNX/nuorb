@@ -9,6 +9,8 @@ Ein persönlicher Open-Source-KI-Assistent, den du selbst betreibst.</p>
 
 <p align="center"><strong><em>Mit Anspruch gebaut. Mit Sorgfalt geprüft.</em></strong></p>
 
+<p align="center"><a href="https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3"><img src="https://img.shields.io/badge/Neu_ver%C3%B6ffentlicht-v0.7.8--dev.3_Development_Preview-ff9f43?style=for-the-badge&labelColor=0d1b24" alt="Neu veröffentlicht: v0.7.8-dev.3 Development Preview"></a></p>
+
 <p align="center">
   <a href="docs/quality.de.md#automatisierte-tests"><img src="https://img.shields.io/badge/Unit--Tests-2125_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2125 Unit-Tests bestanden"></a>
   <a href="docs/quality.de.md#sandbox--und-sicherheitslauf"><img src="https://img.shields.io/badge/Sandbox_%26_Sicherheit-603_Pr%C3%BCfungen_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="603 Sandbox- und Sicherheitsprüfungen bestanden"></a>
@@ -28,8 +30,10 @@ Ein persönlicher Open-Source-KI-Assistent, den du selbst betreibst.</p>
   <a href="README.md">English</a>
 </p>
 
-> **Development Preview 0.7.8-dev.3** ([Vorabversion](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3)). Öffentliche Testversion für amd64, kein Release. Sie ist die hier gezeigte Version, und
-> die Installationsbefehle unten verwenden sie. Ältere Releases bleiben auf der [Release-Seite](https://github.com/Anarki-LNX/nuorb/releases).
+> **Neu: [Development Preview v0.7.8-dev.3](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3)**, mit einem Befehl installierbar, mit Spracheingabe im Admin-Panel.
+> Öffentliche Testversion für amd64, auf GitHub eine Vorabversion, kein Release. Sie ist die hier gezeigte Version, und die
+> Installationsbefehle unten verwenden sie. Das stabile Release bleibt v0.7.7, ältere Releases bleiben auf der
+> [Release-Seite](https://github.com/Anarki-LNX/nuorb/releases).
 
 ## Ein neuer Ansatz für persönliche Intelligenz
 

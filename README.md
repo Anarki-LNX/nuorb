@@ -9,6 +9,8 @@ A personal open-source AI assistant that you host yourself.</p>
 
 <p align="center"><strong><em>Built with ambition. Tested with rigor.</em></strong></p>
 
+<p align="center"><a href="https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3"><img src="https://img.shields.io/badge/New-v0.7.8--dev.3_Development_Preview-ff9f43?style=for-the-badge&labelColor=0d1b24" alt="New: v0.7.8-dev.3 Development Preview"></a></p>
+
 <p align="center">
   <a href="docs/quality.md#automated-tests"><img src="https://img.shields.io/badge/Unit_Tests-2%2C125_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2,125 unit tests passed"></a>
   <a href="docs/quality.md#sandbox-and-security-run"><img src="https://img.shields.io/badge/Sandbox_%26_Security-603_checks_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="603 sandbox and security checks passed"></a>
@@ -28,8 +30,10 @@ A personal open-source AI assistant that you host yourself.</p>
   <a href="README.de.md">Deutsch</a>
 </p>
 
-> **Development Preview 0.7.8-dev.3** ([pre-release](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3)). Public test version for amd64, not a release. It is the version shown here and the one
-> the install commands below use. Older releases stay available on the [release page](https://github.com/Anarki-LNX/nuorb/releases).
+> **New: [Development Preview v0.7.8-dev.3](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3)**, installs with one command, with voice input in the admin panel.
+> Public test version for amd64, a pre-release on GitHub, not a release. It is the version shown here and the one the install
+> commands below use. The stable release stays v0.7.7, older releases stay available on the
+> [release page](https://github.com/Anarki-LNX/nuorb/releases).
 
 ## A new approach to personal intelligence
 
