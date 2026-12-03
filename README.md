@@ -4,106 +4,140 @@
 
 <h1 align="center">NuOrb</h1>
 
-<p align="center"><strong>Your AI. Your Hardware. Your Rules.</strong><br>
-A personal open-source AI assistant that you host yourself.</p>
+<p align="center"><strong>Your AI. Your Hardware. Your Rules.</strong></p>
 
-<p align="center"><strong><em>Built with ambition. Tested with rigor.</em></strong></p>
-
-<p align="center"><a href="https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8"><img src="https://img.shields.io/badge/New-NuOrb_v0.7.8_stable-ff9f43?style=for-the-badge&labelColor=0d1b24" alt="New: NuOrb v0.7.8, stable"></a></p>
-
-<p align="center">
-  <a href="docs/quality.md#automated-tests"><img src="https://img.shields.io/badge/Unit_Tests-2%2C129_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2,129 unit tests passed"></a>
-  <a href="docs/quality.md#sandbox-and-security-run"><img src="https://img.shields.io/badge/Sandbox_%26_Security-603_checks_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="603 sandbox and security checks passed"></a>
-  <a href="docs/quality.md#published-images"><img src="https://img.shields.io/badge/Image_Verification-56%2F56_checks-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="56 of 56 image verification checks"></a>
-  <a href="INSTALL.md#3-check-the-origin-of-the-images"><img src="https://img.shields.io/badge/Image_Provenance-verified-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="Verified image provenance"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="MIT license"></a>
-</p>
-
-<p align="center"><sub>NuOrb v0.7.8, tag <code>v0.7.8</code>. Sources, test runs and known limits: <a href="docs/quality.md">quality report</a>.</sub></p>
+<p align="center">A self-hosted, open-source personal AI assistant.<br>
+Conversations, local voice, tasks and an optional isolated coding sandbox in one expressive experience.<br>
+Use your own local models or deliberately connect a cloud provider. You decide where your data goes and what NuOrb may do.</p>
 
 <p align="center">
-  <a href="INSTALL.md">Install</a> ·
-  <a href="docs/guide.md">User guide</a> ·
-  <a href="docs/architecture.md">Architecture</a> ·
-  <a href="docs/quality.md">Quality</a> ·
-  <a href="STATUS.md">Status and roadmap</a> ·
+  <a href="#install"><strong>Install</strong></a> ·
+  <a href="#experience-the-next-generation"><strong>Watch the film</strong></a> ·
+  <a href="#see-it-work"><strong>See it work</strong></a> ·
+  <a href="#verified-in-v078"><strong>Verified</strong></a> ·
   <a href="README.de.md">Deutsch</a>
 </p>
 
-> **New: [NuOrb v0.7.8](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8)**, the first stable release of the new generation, installs with one command.
-> New installation only and amd64 only. Older installations (up to v0.7.7) are not updated, earlier releases stay on the
-> [release page](https://github.com/Anarki-LNX/nuorb/releases).
+<p align="center">
+  <a href="https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8"><img src="https://img.shields.io/badge/Release-v0.7.8_stable-ff9f43?style=flat-square&labelColor=0d1b24" alt="Release v0.7.8, stable"></a>
+  <a href="docs/quality.md#automated-tests"><img src="https://img.shields.io/badge/Unit_tests-2%2C129_passed-22c6d8?style=flat-square&labelColor=0d1b24" alt="2,129 unit tests passed"></a>
+  <a href="docs/quality.md#sandbox-and-security-run"><img src="https://img.shields.io/badge/Sandbox_%26_security-603%2F603-22c6d8?style=flat-square&labelColor=0d1b24" alt="603 of 603 sandbox and security checks passed"></a>
+  <a href="docs/quality.md#published-images"><img src="https://img.shields.io/badge/Image_provenance-verified-22c6d8?style=flat-square&labelColor=0d1b24" alt="Image provenance verified"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c6d8?style=flat-square&labelColor=0d1b24" alt="MIT license"></a>
+</p>
 
-## A new approach to personal intelligence
+<p align="center"><em>Built with ambition. Tested with rigor.</em></p>
 
-NuOrb brings conversational AI, voice interaction, intelligent task execution and isolated coding capabilities together in one
-self-hosted, open-source platform.
-
-At its heart is the **Living Intelligence Orb**: an expressive, interactive interface that responds to speech playback, user
-interaction and the assistant's activity.
-
-Designed around local intelligence, privacy and user control, NuOrb gives you the freedom to choose your own hardware, your own
-language models and how your AI operates.
-
-More than a chatbot. More than a voice assistant. Your personal AI, on your terms.
+## Experience the Next Generation
 
 <p align="center">
-  <a href="docs/media/orb-speaking-en.mp4"><img src="docs/media/orb-speaking.webp" width="720" alt="The Orb while NuOrb reads an answer aloud"></a><br>
-  <sub>The Orb follows the voice that is really playing. <a href="docs/media/orb-speaking-en.mp4">Watch the 30-second recording with sound</a>,
-  made on a real installation of a 0.7.8 pre-release with a local language model, in real time.</sub>
+  <a href="https://youtu.be/Z_T-s6mDPzg"><img src="docs/media/film-thumbnail.webp" width="760" alt="Thumbnail of the NuOrb product film on YouTube"></a><br>
+  <a href="https://youtu.be/Z_T-s6mDPzg"><strong>▶ Watch the NuOrb product film on YouTube</strong></a><br>
+  <sub>The film shows the vision and the experience. The recordings below show what NuOrb really does.</sub>
+</p>
+
+## See it work
+
+<p align="center">
+  <a href="docs/media/orb-speaking-en.mp4"><img src="docs/media/orb-speaking.webp" width="720" alt="The Orb moving with the voice while NuOrb reads an answer aloud"></a><br>
+  <a href="docs/media/orb-speaking-en.mp4"><strong>▶ 30-second screen recording with sound (English)</strong></a> ·
+  <a href="docs/media/orb-speaking-de.mp4">German version</a><br>
+  <sub>Real screen recordings of a 0.7.8 pre-release with a local language model, in real time. The Orb follows the voice that is really playing.</sub>
 </p>
 
 | | |
 |---|---|
 | <img src="docs/media/panel-large-en.png" alt="The large Orb view while NuOrb speaks an answer" width="420"> | <img src="docs/media/project-task-en.png" alt="A project task running in the coding sandbox, with the Orb docked" width="420"> |
-| **Conversation** with an answer read aloud | **Project task** in the isolated coding sandbox |
-| <img src="docs/media/overview-en.png" alt="The overview of the admin panel with recent results" width="420"> | <img src="docs/media/mobile-en.png" alt="The large Orb view on a phone" width="200"> |
-| **Overview** with recent results | **On a phone** |
+| **Conversation.** Type or speak, and hear the answer from a voice that runs on your own server. | **Project task.** NuOrb works on a project in the isolated coding sandbox while the Orb stays docked. |
+| <img src="docs/media/overview-en.png" alt="The overview of the admin panel with recent results" width="420"> | <img src="docs/media/mobile-en.png" alt="The large Orb view in a narrow browser window" width="200"> |
+| **Overview.** Status, recent results and what comes next. | **Narrow window.** The panel in a phone sized browser window. |
 
 ## What NuOrb does
 
-| | |
-|---|---|
-| **Conversations** | Talk or type. Answers can be read aloud by a voice that runs on your server. |
-| **Tasks** | General tasks run in the background. Project tasks work on a project in an isolated sandbox. You always choose which one you start. |
-| **Coding sandbox** | Optional. Its own container without root and without Linux capabilities, no way into your home network, internet only through a proxy with a fixed list. |
-| **Local first** | Use Ollama, llama.cpp, vLLM, LM Studio or another OpenAI-compatible server. Cloud models are optional, with your own key, and are only used after you allow them. |
-| **Voice** | Speech recognition and speech output on your own server, in English and German. |
-| **The Orb** | Its own WebGL renderer without libraries. It follows the audio that is really playing, the mouse and the state of the assistant. |
-| **Control** | Confirmation cards before actions with an effect, a password for the admin panel, pairing for devices, no telemetry. |
-| **Smart home** | Optional connection to Home Assistant or ioBroker. Switching always asks first. |
+| | | |
+|---|---|---|
+| **Conversations** | Type or speak. Answers can be read aloud in English or German. | Available |
+| **Tasks** | General tasks run in the background. Project tasks work in the coding sandbox. You always choose which one you start, and you can cancel it. | Available |
+| **Coding sandbox** | Optional (`--coding`). Its own container without root and without Linux capabilities, read-only system, no way into your home network, internet only through a proxy with a fixed list. | Available |
+| **Living Intelligence Orb** | Its own WebGL renderer. It follows the audio that is really playing, the mouse and the real state of the assistant, with 2D and CSS fallbacks. | Available |
+| **Local voice** | Speech recognition with sherpa-onnx and NVIDIA Parakeet-TDT v3, speech output with Piper (voices Thorsten and Joe). Everything runs on your server. | Available |
+| **Voice in the admin panel** | Speak to the Orb after a click, local recognition only, nothing is kept. Tested with a real server and browser, not yet with a real microphone. | Experimental |
+| **Smart home** | Home Assistant or ioBroker. Off by default, switching always asks first. | Experimental |
+| **Android app** | Pairing, conversations and dictation. Not publicly released yet. | Experimental |
 
-Which of these are tried in practice, which are experimental and which are planned: [STATUS.md](STATUS.md).
+Every label with its details: [STATUS.md](STATUS.md).
+
+## Choose your model
+
+NuOrb is not tied to one model or one server. Local models come first. Cloud models are optional.
+
+| | Providers | Tried in practice |
+|---|---|---|
+| **Local model servers** | [Ollama](https://ollama.com), llama.cpp, vLLM, LM Studio, LocalAI and other servers with the OpenAI chat API | Ollama with a local Qwen model: with v0.7.8. llama.cpp, vLLM and LM Studio: with earlier versions. LocalAI: recognised, not tried separately |
+| **Cloud models** (optional) | Anthropic Claude, OpenAI API, OpenRouter, DeepSeek, Google Gemini, Mistral, your own compatible endpoint | Claude: a documented run with a real key. The others: experimental |
+
+- **What a model needs:** tool calling and at least 64k context (set the server to 65,536).
+- **Cloud only on purpose:** with your own API key, billed by the provider, used only after you confirm it. NuOrb never switches to the cloud by itself. A ChatGPT subscription is not API credit, and there is no ChatGPT sign-in.
+- **Routing:** local, automatic or remote, a model per role and a fallback chain. The panel shows which roles are active and which are only stored for later.
+
+Setup for each server: [docs/guide.md](docs/guide.md#local-models).
+
+## Security and control
+
+- **You approve actions.** Actions with an effect show a confirmation card first. The admin panel has a password, devices pair with a one-time code and the certificate fingerprint.
+- **Separate rights.** The parts of NuOrb run as separate users, and a separate policy service decides about tools. The extended tool mode is off by default; when it is on, the confirmation card is not a security boundary.
+- **Isolated coding.** The sandbox container has no network path except its proxy. The proxy itself filters with Squid only, see [the residual risks](docker/sandbox/coding-sandbox.md#14-restrisiken-in-v078).
+- **Verified images.** The installer checks the cryptographic origin of every image before it starts it and pins its digest.
+- **No telemetry.** NuOrb sends no usage data. It goes online for downloads, for the release check and for services you connect yourself.
+
+Security model and reporting: [SECURITY.md](SECURITY.md). Never open the ports to the internet, use a VPN when away.
 
 ## Install
 
-You need a Linux machine (amd64) with Docker 28 or newer, about 8 GB of free disk and a language model server such as
-[Ollama](https://ollama.com). For the full list and all other ways, see [INSTALL.md](INSTALL.md).
+Linux on **amd64**, Docker 28 or newer, 4 cores, about 6 GB RAM and 8 GB of free disk, and a model server (see above).
+v0.7.8 is a **new installation only**: older installations (up to v0.7.7) are not updated.
+
+| Way | Command |
+|---|---|
+| **Docker**, images from GitHub Container Registry | `curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8/install.sh \| bash -s -- --coding` |
+| **Docker**, images from Docker Hub | the same, with `--registry dockerhub` added |
+| **Proxmox VE**, the script creates a new LXC | `bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8/nuorb-lxc.sh)" _ --coding` |
+| **Proxmox VE**, ready-made LXC template | `nuorb-lxc-0.7.8-amd64.tar.zst` from the [release](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8), installs v0.7.8 at its first start, without coding |
 
 ```bash
 curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8/install.sh | bash -s -- --coding
 ```
 
-The address names the version: the command installs NuOrb `v0.7.8`. It checks every file and, with a current
-[GitHub CLI](INSTALL.md#3-check-the-origin-of-the-images), the cryptographic origin of every image. At the end it shows the
-address of the admin panel and a setup code. On Proxmox VE one command on the host creates a complete LXC
-([INSTALL.md](INSTALL.md#proxmox-script), tested on a real Proxmox host).
+Without coding: leave out `--coding`. In German: add `--lang de`. The installer checks every file and, with a current
+[GitHub CLI](INSTALL.md#3-check-the-origin-of-the-images), the origin of every image. At the end it shows the address of the
+admin panel and a setup code. All four ways were tried with v0.7.8. Everything else: [INSTALL.md](INSTALL.md).
 
-## Proven, with sources
+## Verified in v0.7.8
 
-The v0.7.8 images were built and published by [this run](https://github.com/Anarki-LNX/nuorb/actions/runs/47106859740) from the tag `v0.7.8` (commit `5649b8e`).
-The installer checked their origin cryptographically on every installation below.
+Each number belongs to its own kind of check. Please do not add them up.
 
-| Check | Result |
-|---|---|
-| Automated tests ([run](https://github.com/Anarki-LNX/nuorb/actions/runs/47103125033), `5649b8e`) | 2,129 passed |
-| Sandbox and security checks (local test setup, release state) | 603 passed |
-| Published images checked from outside (digests, platform, origin) | 56 of 56 checks |
-| New installation from GitHub Container Registry and from Docker Hub, with coding | 9 of 9 each |
-| Proxmox: script with coding and template, each in a new LXC on a real host | installed and ready |
-| An older installation (v0.7.7) on every way | stays unchanged |
+| Check | Result | Source |
+|---|---|---|
+| Unit tests and tests with imitated services | **2,129 passed**, 22 skipped, 0 failed | [run](https://github.com/Anarki-LNX/nuorb/actions/runs/47103125033), [publication run](https://github.com/Anarki-LNX/nuorb/actions/runs/47106859740) |
+| Sandbox and security checks, local test setup with the release state | **603 of 603** (166 sandbox, 206 file rules, 231 tool rules) | [quality report](docs/quality.md#sandbox-and-security-run) |
+| Published images checked from outside | **56 of 56**: same digests on GHCR and Docker Hub, linux/amd64, provenance | [quality report](docs/quality.md#published-images) |
+| New installation from GHCR and from Docker Hub, with coding | **9 of 9** each | [quality report](docs/quality.md#practical-installations) |
+| Proxmox VE 9.2, real host: script with coding and LXC template | both installed and ready | [quality report](docs/quality.md#practical-installations) |
+| An older installation (v0.7.7) with the new installer, on 7 ways | stays unchanged | [quality report](docs/quality.md#practical-installations) |
 
-What these numbers include, what they do not include, and the known errors: [docs/quality.md](docs/quality.md).
+Not covered: arm64, a real microphone, real phones and tablets for the Orb. The end-to-end test in CI leaves out three sections
+that need the coding sandbox; the local run above covers them. All details and known errors: [docs/quality.md](docs/quality.md).
+
+## Known limits
+
+- New installation only, amd64 only. arm64 is planned.
+- Coding sandbox: the proxy has no network rules of its own, the sandbox has no disk limit, and the way back of files can briefly
+  use memory in the NuOrb container (S5 to S7). Why these do not block the release: [coding-sandbox.md](docker/sandbox/coding-sandbox.md#14-restrisiken-in-v078).
+- Projects in the sandbox are not separated from each other yet, and there is no supported way to bring your own project in or to
+  take its changes over. Test results that the model reports are not checked by NuOrb.
+- Cancelling cannot recognise every process of a task. The Android app is not public.
+
+All limits: [STATUS.md](STATUS.md#known-limits). What comes next: [roadmap](STATUS.md#roadmap).
 
 ## Documentation
 
@@ -112,10 +146,10 @@ What these numbers include, what they do not include, and the known errors: [doc
 | [INSTALL.md](INSTALL.md) | Requirements, all install ways, origin check, updates, backups, troubleshooting |
 | [docs/guide.md](docs/guide.md) | First setup, models and routing, voice, tasks, coding, Android pairing, smart home |
 | [docs/architecture.md](docs/architecture.md) | How the parts fit together |
+| [docs/quality.md](docs/quality.md) | Test results with versions, commits, digests and limits |
+| [STATUS.md](STATUS.md) | What is available, what is experimental, what is planned |
+| [docs/proxmox.md](docs/proxmox.md) | Proxmox VE: script and template |
 | [SECURITY.md](SECURITY.md) | Security model and how to report a problem |
-| [docs/quality.md](docs/quality.md) | Test results with versions, commits and limits |
-| [STATUS.md](STATUS.md) | What is there, what is experimental, what is planned |
-| [docs/proxmox.md](docs/proxmox.md) | Proxmox VE |
 
 ## Open source
 
@@ -126,4 +160,4 @@ All components and their licenses: [NOTICE.md](NOTICE.md), [THIRD_PARTY_LICENSES
 [SOURCES.md](SOURCES.md).
 
 NuOrb is largely written with AI assistance, see the [AI declaration](AI_DECLARATION.md). Contributions:
-[CONTRIBUTING.md](CONTRIBUTING.md). Claude, Gemma, Qwen and other names are trademarks of their respective owners.
+[CONTRIBUTING.md](CONTRIBUTING.md). Claude, Gemini, Qwen, Llama and other names are trademarks of their respective owners.
