@@ -132,9 +132,20 @@ If you prefer the installer and compose files from the source code: `git clone h
 All three images always have the same version. Before it says "ready", the installer checks that NuOrb stays healthy and that
 the sandbox has no way into your network. If the isolation is not right, it stops the sandbox and **coding stays off**.
 
+### Known limits of the preview
+
+- amd64 only. The provenance check needs a current GitHub CLI, otherwise the installer asks (default no).
+- Do not run the one-liner `releases/latest/…` over a preview, see [updates](#9-updates).
+- If the installer refuses an image without valid provenance, it never starts it. Then run `--rollback`, as it says.
+- More limits and what is not tested: [STATUS.md](STATUS.md#known-limits), [docs/quality.md](docs/quality.md#gaps-and-known-errors).
+
 ## 5. Proxmox VE
 
 ### Proxmox script
+
+> **Not yet tested on a real Proxmox host.** Script and template of the preview are checked with imitated Proxmox commands, and the
+> template was built and checked. If you use it now, you are testing it with us. The preview is tried in an
+> [existing LXC](#in-an-existing-lxc) with the Docker command.
 
 In the shell of the Proxmox **host** (as root):
 
@@ -159,7 +170,7 @@ Do not make the LXC privileged and do not loosen its AppArmor profile to get Doc
 ### Proxmox template
 
 The pre-release page has `nuorb-lxc-0.7.8-dev.3-amd64.tar.zst` with its checksum. An LXC made from this template installs exactly
-the preview 0.7.8-dev.3 at its first start, not the newest release. Steps: [docs/proxmox.md](docs/proxmox.md#3-way-b-download-the-template).
+the preview 0.7.8-dev.3 at its first start, not the newest release. The template is not yet tested on a real Proxmox host either. Steps: [docs/proxmox.md](docs/proxmox.md#3-way-b-download-the-template).
 
 ## 6. Build from source
 

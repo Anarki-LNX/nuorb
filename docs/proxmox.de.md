@@ -1,6 +1,6 @@
 # NuOrb auf Proxmox VE (LXC)
 
-> **Development Preview 0.7.8-dev.3.** Skript und Template der Preview haben eine eigene Adresse mit der Version, nie
+> **Development Preview 0.7.8-dev.3, noch nicht auf einem echten Proxmox-Host getestet.** Skript und Template der Preview haben eine eigene Adresse mit der Version, nie
 > `latest`. Auf dem Proxmox-Host:
 >
 > ```bash
