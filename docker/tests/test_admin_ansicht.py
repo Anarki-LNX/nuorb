@@ -127,7 +127,7 @@ class Text(unittest.TestCase):
 
     def test_schutz_bleibt(self):
         server = (SRC / "admin/server.py").read_text(encoding="utf-8")
-        self.assertIn('resp.headers["Permissions-Policy"] = "microphone=(), camera=(), geolocation=()"', server)
+        self.assertIn('resp.headers["Permissions-Policy"] = "microphone=(self), camera=(), geolocation=()"', server)
         self.assertIn("\"default-src 'self'; img-src 'self' data:; style-src 'self'; \"", server)
         self.assertNotIn("unsafe-inline", server)
         self.assertNotRegex(HTML, r"\sstyle=|\son[a-z]+=|https?://(?!github\.com|www\.paypal|paypal)")

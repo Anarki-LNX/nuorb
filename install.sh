@@ -102,13 +102,15 @@ NuOrb server installer (install, update, repair)
   --rollback        restore the backup made before the last update (settings, compose files, data)
   --no-panel-update do not set up the helper for "Update now" in the admin panel
   --name NAME       other project/container name, for a second instance (default: nuorb)
-  --release TAG     install this release, e.g. v0.7.0 (default: the newest release)
+  --release TAG     install this release, e.g. v0.7.0 (default: the newest release), or a
+                    development preview, e.g. v0.7.8-dev.3 (never the default; from a preview
+                    only to the same or a newer preview)
   --coding          also install coding: coding gateway, isolated sandbox and egress proxy
                     (needs Docker Engine 28 or newer, about 1 GB more disk and up to 2 GB more memory)
   --no-coding       switch coding off again (its data and projects stay). Without one of the
                     two options an update keeps coding as it is
   --registry NAME   where the images come from: ghcr (default) or dockerhub; updates keep it
-  --switch-to-release  replace images you built yourself by a release
+  --switch-to-release  replace images you built yourself or a preview by a release
 
 From the source code (run install.sh from a checkout):
   --build           build all images from the source code instead of downloading them
@@ -249,6 +251,13 @@ extra_compose_files() {   # eigene Compose-Dateien aus COMPOSE_FILE (nicht die v
     case "${f#./}" in ""|compose.yaml|compose.override.yaml|"$CODING_FILE") ;; *) printf '%s\n' "$f" ;; esac
   done
 }
+is_dev_version() { [[ "$1" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-dev\.[0-9]{1,4}$ ]]; }   # X.Y.Z-dev.N (Vorabversion)
+dev_to_dev() {   # dev_to_dev JETZT ZIEL: 0, wenn beide Vorabversionen sind und ZIEL gleich oder neuer ist
+  is_dev_version "$1" && is_dev_version "$2" || return 1
+  local a="${1%-dev.*}" b="${2%-dev.*}"
+  if [ "$a" = "$b" ]; then [ "${2##*.}" -ge "${1##*.}" ]; return; fi
+  [ "$(printf '%s\n' "$a" "$b" | sort -V | head -1)" = "$a" ]
+}
 preflight() {   # vor jeder Änderung (auch vor der Sicherung): passt der gewünschte Weg zu dieser Installation?
   local v f
   [ -f "$DIR/.env" ] && UPDATE=1
@@ -266,10 +275,19 @@ preflight() {   # vor jeder Änderung (auch vor der Sicherung): passt der gewün
   v=$(get_env NUORB_VERSION)
   case "$v" in dev-*|*-dev.*)
     if [ -z "$SOURCE$IMAGE" ] && [ "$TO_RELEASE" = 0 ]; then
-      fail "$(t "This installation uses images you built yourself or test images ($v). A release could be older. Nothing was changed." \
-                "Diese Installation nutzt selbst gebaute Images oder Testimages ($v). Ein Release könnte älter sein. Es wurde nichts geändert.")" \
-           "$(t "Update it the same way as it was installed (--build or --image-version, from a checkout)." "Aktualisiere sie so, wie sie installiert wurde (--build oder --image-version, aus einem Checkout).")" \
-           "$(t "Switch to a release on purpose: --switch-to-release" "Bewusst auf ein Release wechseln: --switch-to-release")"
+      if dev_to_dev "$v" "${RELEASE#v}"; then
+        :   # ausdrücklich gewählte Vorabversion, gleich oder neuer (Wiederholung oder Update)
+      elif is_dev_version "$v" && is_dev_version "${RELEASE#v}"; then
+        fail "$(t "This installation runs the development preview $v. ${RELEASE} is older. Nothing was changed." \
+                  "Diese Installation nutzt die Vorabversion $v. ${RELEASE} ist älter. Es wurde nichts geändert.")" \
+             "$(t "Going back to the state before the last update: --rollback" "Zurück zum Stand vor dem letzten Update: --rollback")"
+      else
+        fail "$(t "This installation uses images you built yourself or test images ($v). A release could be older. Nothing was changed." \
+                  "Diese Installation nutzt selbst gebaute Images oder Testimages ($v). Ein Release könnte älter sein. Es wurde nichts geändert.")" \
+             "$(t "Update it the same way as it was installed (--build or --image-version from a checkout, or a newer preview with --release vX.Y.Z-dev.N)." \
+                  "Aktualisiere sie so, wie sie installiert wurde (--build oder --image-version aus einem Checkout, oder eine neuere Vorabversion mit --release vX.Y.Z-dev.N).")" \
+             "$(t "Switch to a release on purpose: --switch-to-release" "Bewusst auf ein Release wechseln: --switch-to-release")"
+      fi
     fi ;;
   esac
   while IFS= read -r f; do
@@ -748,6 +766,12 @@ backup_before_update() {   # Einstellungen, Compose-Dateien, Daten- und Zustands
   fi
 }
 
+state_era() {   # state_era VERSION: 0, wenn diese Version das Zustands-Volume nutzt (ab 0.7.8, Vorabversionen, eigene Builds)
+  local v="${1#v}"
+  case "$v" in dev-*) return 0 ;; esac
+  [[ "$v" =~ ^([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,4})(-dev\.[0-9]{1,4})?$ ]] || return 1
+  [ "$(printf '%s\n' 0.7.8 "${v%%-*}" | sort -V | head -1)" = 0.7.8 ]
+}
 restore_state() {   # restore_state BACKUP IMAGE: Zustands-Volume (ab v0.7.8) wie zur Zeit der Sicherung
   local b="$1" img="$2" ts
   if [ -f "$b/state.tar.gz" ]; then
@@ -755,6 +779,11 @@ restore_state() {   # restore_state BACKUP IMAGE: Zustands-Volume (ab v0.7.8) wi
       -c 'find /s -mindepth 1 -maxdepth 1 ! -name ".rolled-back-*" -exec rm -rf {} + && tar xzf /b/state.tar.gz --numeric-owner -C /s' \
       || fail "$(t "Restoring the state failed. The backup is still in $b." "Wiederherstellen des Zustands fehlgeschlagen. Die Sicherung liegt weiter in $b.")"
     ok "$(t "State restored" "Zustand wiederhergestellt")"
+  elif state_era "$(sed -n 's/^NUORB_VERSION=//p' "$b/.env" 2>/dev/null | tail -n 1)"; then
+    # Die gesicherte Version nutzt schon das Zustands-Volume, nur der Installer, der gesichert hat, kannte es nicht
+    # (Beispiel: der Einzeiler von v0.7.7 über einer Vorabversion). Der Zustand gehört dann zu genau dieser Version: bleibt.
+    warn "$(t "This backup has no copy of the state volume (made by an older installer). The state stays as it is." \
+              "Diese Sicherung enthält keine Kopie des Zustands-Volumes (von einem älteren Installer). Der Zustand bleibt, wie er ist.")"
   elif "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_state" >/dev/null 2>&1; then
     # Sicherung einer Version vor v0.7.8: die alte Version nutzt /opt/data/nuorb. Den Stand im Zustands-Volume beiseite
     # legen (nicht löschen), damit das nächste Update auf v0.7.8 den dann aktuellen alten Ordner neu übernimmt.

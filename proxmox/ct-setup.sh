@@ -155,19 +155,51 @@ cat > /usr/local/bin/update <<'EOF'
 #!/usr/bin/env bash
 # NuOrb update inside the Proxmox container: updates Debian and Docker, installs
 # the newest NuOrb release and restarts it. Settings and data stay.
+#   update --release v0.7.8-dev.3   a development preview (only the same or a newer one)
+#   update --switch-to-release      from a development preview to the newest release
+# On a development preview a plain update stays on that preview (Debian, Docker and the same NuOrb version, options like
+# --coding apply). It never goes to a release by itself: a release could be older, and older installers do not check that.
+# NUORB_UPDATE_TOOL=2 (nuorb-lxc.sh renews older versions of this command)
 set -Eeuo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "update: run as root" >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8 HOME=/root
 # shellcheck disable=SC1091
 . /usr/local/lib/nuorb/release.sh
+TAG="${NUORB_RELEASE:-}" SWITCH=0 ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release) [ $# -ge 2 ] || { echo "update: --release needs a tag, e.g. v0.7.8-dev.3" >&2; exit 1; }; TAG="$2"; shift ;;
+    --switch-to-release) SWITCH=1; ARGS+=("$1") ;;
+    *) ARGS+=("$1") ;;
+  esac
+  shift
+done
+DEV='^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-dev\.[0-9]{1,4}$'
+if [ -n "$TAG" ] && ! [[ "$TAG" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(-dev\.[0-9]{1,4})?$ ]]; then
+  echo "update: $TAG is not a NuOrb release (vX.Y.Z or vX.Y.Z-dev.N)" >&2; exit 1
+fi
+CUR=$(sed -n 's/^NUORB_VERSION=//p' /root/nuorb/.env 2>/dev/null | tail -n 1 || true)
+if [ "$SWITCH" = 0 ]; then
+  case "$CUR" in
+    *-dev.*|dev-*)
+      if [ -z "$TAG" ] && [[ "v$CUR" =~ $DEV ]]; then
+        TAG="v$CUR"
+        echo ":: this container runs the development preview $CUR and stays on it (newer preview: update --release vX.Y.Z-dev.N)"
+      elif ! [[ "$TAG" =~ $DEV ]]; then
+        echo "This container runs NuOrb $CUR (development version). Nothing was changed." >&2
+        echo "  a newer preview:          update --release vX.Y.Z-dev.N   (https://github.com/Anarki-LNX/nuorb/releases)" >&2
+        echo "  to a release (once one is newer than this version): update --switch-to-release" >&2
+        exit 1
+      fi ;;
+  esac
+fi
 echo ":: updating Debian and Docker"
 apt-get update -qq
 apt-get -y -qq -o Dpkg::Options::=--force-confold dist-upgrade >/dev/null
-TAG="${NUORB_RELEASE:-}"
 [ -n "$TAG" ] || TAG=$(nuorb_release_latest) || { echo "newest NuOrb release not found (internet?)" >&2; exit 1; }
 echo ":: updating NuOrb to $TAG"
 nuorb_fetch_install "$TAG" /root/nuorb-install.sh
-bash /root/nuorb-install.sh --yes --no-firewall --release "$TAG" "$@"
+bash /root/nuorb-install.sh --yes --no-firewall --release "$TAG" "${ARGS[@]}"
 rm -f /root/nuorb-install.sh
 docker image prune -f >/dev/null 2>&1 || true
 EOF
@@ -261,7 +293,12 @@ docker info >/dev/null 2>&1 || failed "Docker does not run. On the Proxmox host:
 LANG_ARG=()
 [ -r /etc/nuorb/lang ] && LANG_ARG=(--lang "$(tr -cd 'a-z' < /etc/nuorb/lang)")
 # Release des Templates (beim Bauen eingetragen), sonst das neueste
-TAG=$(tr -cd 'v0-9.' < /etc/nuorb/release 2>/dev/null || true)
+# (auch eine Vorabversion vX.Y.Z-dev.N; ein ungültiger Eintrag fällt nie still auf das neueste Release zurück)
+TAG=""
+if [ -s /etc/nuorb/release ]; then
+  TAG=$(head -n 1 /etc/nuorb/release | tr -d '[:space:]')
+  [[ "$TAG" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(-dev\.[0-9]{1,4})?$ ]] || failed "invalid release in /etc/nuorb/release: $TAG"
+fi
 [ -n "$TAG" ] || TAG=$(nuorb_release_latest) || failed "newest NuOrb release not found"
 nuorb_fetch_install "$TAG" /root/nuorb-install.sh || failed "could not download or check install.sh of $TAG"
 bash /root/nuorb-install.sh --yes --no-firewall --llm none --release "$TAG" "${LANG_ARG[@]}" || failed "install.sh failed"

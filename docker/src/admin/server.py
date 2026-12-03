@@ -519,7 +519,9 @@ async def guard(request: Request, call_next):
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    resp.headers["Permissions-Policy"] = "microphone=(), camera=(), geolocation=()"
+    # Mikrofon nur für das Panel selbst (Sprechen mit dem Orb, Auftrag 010): Frames gibt es nicht (frame-ancestors 'none',
+    # X-Frame-Options), Skripte nur aus eigenen Dateien (CSP ohne Inline). Aufnahme nur nach einem echten Klick, siehe orb-panel.js.
+    resp.headers["Permissions-Policy"] = "microphone=(self), camera=(), geolocation=()"
     resp.headers["Content-Security-Policy"] = ("default-src 'self'; img-src 'self' data:; style-src 'self'; "
                                                "script-src 'self'; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; "
                                                "base-uri 'none'; form-action 'self'")

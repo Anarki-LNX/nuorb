@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -185,6 +186,14 @@ class Basis(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()
 
+    def enterAudio(self, sekunden: float = 1.0):
+        """Dekodieren ersetzen (eigene Tests in der Klasse Sprache): sekunden Stille als PCM."""
+        async def dec(self_, blob, kind):
+            return b"\0\0" * int(pc.RATE * sekunden)
+        p = mock.patch.object(pc.Bridge, "decode", dec)
+        p.start()
+        self.addCleanup(p.stop)
+
     def alle(self, c: TestClient):
         for m, p in sorted(ROUTEN):
             p = p.replace("{rid}", RUN)
@@ -229,7 +238,7 @@ class Zugang(Basis):
         self.assertIn("connect-src 'self';", h["content-security-policy"])
         self.assertIn("frame-ancestors 'none'", h["content-security-policy"])
         self.assertEqual(h["x-frame-options"], "DENY")
-        self.assertIn("microphone=()", h["permissions-policy"])
+        self.assertEqual(h["permissions-policy"], "microphone=(self), camera=(), geolocation=()")
         self.assertNotIn("access-control-allow-origin", h)
 
     def test_freie_pfade_und_fremde_kennungen(self):
@@ -278,6 +287,7 @@ class Weiterleitung(Basis):
                                                 "pending_controls": [1]})
         self.o.json("POST", f"/api/runs/{RUN}/stop", {**geheim, "status": 202})
         self.o.json("POST", "/api/stt", {**geheim, "text": "Licht an", "ms": 5})
+        self.enterAudio()
         t = self.start()
         self.assertEqual(set(t), {"run_id", "ticket", "session_id", "session_ticket"})
         antworten = [
@@ -314,6 +324,7 @@ class Weiterleitung(Basis):
         self.assertEqual(self.c.post("/api/orb/ask", json={"text": "x"}).status_code, 502)
 
     def test_weder_umgebungsproxy_noch_weiterleitung(self):
+        self.enterAudio()
         ziel, proxy = self.oberflaeche(), self.oberflaeche()
 
         def um(h):
@@ -518,10 +529,12 @@ class Grenzen(Basis):
 
     def test_sprache(self):
         self.o.json("POST", "/api/stt", {"text": "Hallo"})
+        self.enterAudio()
         r = self.c.post("/api/orb/stt", content=b"x" * 900, headers={"Content-Type": "audio/mp4"})
         self.assertEqual(r.json(), {"text": "Hallo"})
         self.assertIn("multipart/form-data", self.o.seen[-1]["h"]["content-type"])
-        self.assertIn(b'name="audio"; filename="aufnahme.m4a"', self.o.seen[-1]["b"])
+        self.assertIn(b'name="audio"; filename="aufnahme.wav"', self.o.seen[-1]["b"])
+        self.assertIn(b"Content-Type: audio/wav", self.o.seen[-1]["b"])
         self.o.antworten[("POST", "/api/tts")] = (200, "audio/wav", b"RIFF")
         r = self.c.post("/api/orb/tts", json={"text": "Hallo"})
         self.assertEqual((r.content, r.headers["content-type"]), (b"RIFF", "audio/wav"))
@@ -808,3 +821,165 @@ class Einbau(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------------ Sprache (Auftrag 010)
+FFMPEG = shutil.which("ffmpeg")
+AUDIO = T / "audio"
+
+
+def aufnahme(name: str, *args: str, sekunden: float = 1.5) -> bytes:
+    """Echte Aufnahme mit ffmpeg: Sinuston (Sprache gibt es im Test nicht), Format wie im Browser."""
+    AUDIO.mkdir(exist_ok=True)
+    ziel = AUDIO / name
+    if not ziel.exists():
+        subprocess.run([str(FFMPEG), "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        f"sine=frequency=440:sample_rate=48000:duration={sekunden}", *args, str(ziel)], check=True, timeout=60)
+    return ziel.read_bytes()
+
+
+class SprachGrenzen(unittest.TestCase):
+    """Ohne ffmpeg: Zuordnung je Anmeldung, Rate, fehlender Decoder, Quelltext."""
+
+    def br(self):
+        return pc.Bridge(lambda: "http://127.0.0.1:1", lambda: T / "internal.token", plain=lambda: True)
+
+    def test_eine_erkennung_je_anmeldung_und_rate(self):
+        br, uhr = self.br(), [100.0]
+        with br.stt_slot("a", lambda: uhr[0]):
+            with self.assertRaises(pc.BridgeError) as cm, br.stt_slot("a", lambda: uhr[0]):
+                pass
+            self.assertEqual((cm.exception.status, cm.exception.code), (429, "busy"))
+            with br.stt_slot("b", lambda: uhr[0]):     # andere Anmeldung: eigene Grenze
+                pass
+        self.assertEqual(br.hearing, set())
+        for _ in range(pc.STT_PER_MIN - 1):
+            with br.stt_slot("a", lambda: uhr[0]):
+                pass
+        with self.assertRaises(pc.BridgeError), br.stt_slot("a", lambda: uhr[0]):
+            pass
+        uhr[0] += 61                                    # eine Minute später wieder frei
+        with br.stt_slot("a", lambda: uhr[0]):
+            pass
+        self.assertEqual(set(br.heard), {"a"})          # alte Einträge anderer Anmeldungen sind weg
+        with self.assertRaises(RuntimeError), br.stt_slot("c", lambda: uhr[0]):
+            raise RuntimeError                         # auch ein Fehler gibt den Platz frei
+        self.assertEqual(br.hearing, set())
+
+    def test_kennung_der_datei_passt_zum_format(self):
+        br = self.br()
+        for kind, blob in (("audio/webm", b"OggS" + b"\0" * 40), ("audio/ogg", b"\x1aE\xdf\xa3" + b"\0" * 40),
+                           ("audio/mp4", b"RIFF" + b"\0" * 40), ("audio/webm", b"\x1aE\xdf"), ("audio/ogg", b"")):
+            with self.assertRaises(pc.BridgeError) as cm:
+                asyncio.run(br.decode(blob, kind))
+            self.assertEqual((cm.exception.status, cm.exception.code), (400, "bad_audio"), kind)
+
+    def test_ohne_ffmpeg_ehrlicher_fehler(self):
+        with mock.patch.object(pc.shutil, "which", return_value=None), self.assertRaises(pc.BridgeError) as cm:
+            asyncio.run(self.br().decode(b"OggS" + b"\0" * 40, "audio/ogg"))
+        self.assertEqual((cm.exception.status, cm.exception.code), (503, "no_decoder"))
+
+    def test_quelltext(self):
+        code = (APP / "panel_chat.py").read_text(encoding="utf-8")
+        dec = code[code.index("    async def decode("):code.index("    @staticmethod\n    def wav(")]
+        for teil in ('"-protocol_whitelist", "pipe"', '"-f", demux', '"-i", "pipe:0"', '"-map", "0:a:0"', "start_new_session=True",
+                     "stderr=asyncio.subprocess.DEVNULL", "proc.kill()"):
+            self.assertIn(teil, dec)
+        self.assertNotIn("shell=True", code)
+        for teil in ("tempfile", "write_bytes", "open(", "print(f\"{text", "audit(request, f\"Orb panel: speech"):
+            self.assertNotIn(teil, code)               # Aufnahmen und erkannter Text werden nirgends abgelegt
+        stt = code[code.index("    async def stt("):code.index("    return [")]
+        self.assertLess(stt.index("br.stt_slot(owner)"), stt.index("await read(request, MAX_AUDIO_IN)"))
+        self.assertLess(stt.index("await br.decode("), stt.index('br.json("POST", "/api/stt"'))
+
+
+@unittest.skipUnless(FFMPEG, "ffmpeg nicht installiert: echte Aufnahmen nur mit ffmpeg")
+class Sprache(Basis):
+    """Echte Aufnahmen in den Formaten des Browsers, echtes ffmpeg, Ersatz nur für die Oberfläche (Spracherkennung)."""
+
+    def stt(self, blob: bytes, kind: str, c: TestClient | None = None):
+        return (c or self.c).post("/api/orb/stt", content=blob, headers={"Content-Type": kind})
+
+    def test_formate_des_browsers(self):
+        self.o.json("POST", "/api/stt", {"text": "Hallo NuOrb"})
+        for name, kind, args in (("a.webm", "audio/webm;codecs=opus", ("-c:a", "libopus", "-b:a", "32k")),
+                                 ("a.ogg", "audio/ogg", ("-c:a", "libopus", "-b:a", "32k")),
+                                 ("a.m4a", "audio/mp4", ("-c:a", "aac", "-b:a", "64k"))):
+            self.o.seen.clear()
+            r = self.stt(aufnahme(name, *args), kind)
+            self.assertEqual((r.status_code, r.json()), (200, {"text": "Hallo NuOrb"}), name)
+            body = self.o.seen[-1]["b"]
+            self.assertIn(b'filename="aufnahme.wav"', body)
+            wav = body[body.index(b"RIFF"):]
+            self.assertEqual(wav[8:16], b"WAVEfmt ")
+            rate, = struct.unpack("<I", wav[24:28])
+            laenge, = struct.unpack("<I", wav[40:44])
+            self.assertEqual(rate, 16000)
+            self.assertAlmostEqual(laenge / 32000, 1.5, delta=0.1, msg=name)
+            self.assertNotIn(aufnahme(name, *args)[:64], body)   # die Aufnahme selbst geht nicht weiter
+
+    def test_manipulierte_und_zu_lange_aufnahmen(self):
+        self.o.json("POST", "/api/stt", {"text": "nie"})
+        echt = aufnahme("b.webm", "-c:a", "libopus")
+        faelle = [
+            (echt, "audio/ogg", 400),                                  # Format falsch angegeben
+            (echt[:4] + os.urandom(3000), "audio/webm", 400),          # richtige Kennung, sonst Müll
+            (echt[:60], "audio/webm", 400),                            # abgeschnitten
+            (aufnahme("v.webm", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=5:duration=1.5", "-map", "1:v", "-c:v", "libvpx",
+                      sekunden=1.5), "audio/webm", 400),               # nur Bild, kein Ton
+            (aufnahme("lang.ogg", "-c:a", "libopus", "-b:a", "6k", sekunden=40), "audio/ogg", 413),
+        ]
+        for blob, kind, status in faelle:
+            r = self.stt(blob, kind)
+            self.assertEqual(r.status_code, status, (kind, len(blob), r.text))
+            self.assertIn(r.json()["code"], ("bad_audio", "too_long"))
+            self.assertNotIn("ffmpeg", r.text)
+        self.assertEqual([x for x in self.o.seen if x["p"] == "/api/stt"], [])
+
+    def test_sehr_kurz_ist_keine_sprache(self):
+        r = self.stt(aufnahme("kurz.ogg", "-c:a", "libopus", sekunden=0.1), "audio/ogg")
+        self.assertEqual((r.status_code, r.json()), (200, {"text": ""}))
+        self.assertEqual(self.o.seen, [])
+
+    def test_anmeldung_csrf_und_fremde_sitzung(self):
+        self.o.json("POST", "/api/stt", {"text": "x"})
+        blob = aufnahme("c.webm", "-c:a", "libopus")
+        for c, status in ((self.client(None), 401), (self.client("falsch"), 401), (self.client(self.cookie, **{"X-NuOrb": "0"}), 403),
+                          (self.client(self.cookie, Origin="https://boese.example"), 403)):
+            self.assertEqual(self.stt(blob, "audio/webm", c).status_code, status)
+        self.assertEqual(self.o.seen, [])
+        abgemeldet = adm.new_session("172.16.0.60")
+        adm.SESSIONS.pop(hashlib.sha256(abgemeldet.encode()).hexdigest(), None)
+        self.assertEqual(self.stt(blob, "audio/webm", self.client(abgemeldet)).status_code, 401)
+        self.assertEqual(self.stt(blob, "audio/webm").status_code, 200)
+
+    def test_parallel_nur_eine_je_anmeldung(self):
+        langsam = threading.Event()
+
+        def a(h):                  # den Körper hat die Ersatz-Oberfläche schon gelesen
+            langsam.wait(10)
+            h.send_response(200)
+            h.send_header("Content-Type", "application/json")
+            h.end_headers()
+            h.wfile.write(b'{"text": "eins"}')
+        self.o.antworten[("POST", "/api/stt")] = a
+        blob = aufnahme("d.webm", "-c:a", "libopus")
+        with uvicorn_server(adm.app) as port:
+            def post():
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+                c.request("POST", "/api/orb/stt", blob, {"Cookie": f"nuorb_sess={self.cookie}", "X-NuOrb": "1",
+                                                         "Content-Type": "audio/webm"})
+                r = c.getresponse()
+                return r.status, r.read()
+            erg: list = []
+            t = threading.Thread(target=lambda: erg.append(post()))
+            t.start()
+            for _ in range(100):
+                if any(x["p"] == "/api/stt" for x in self.o.seen):
+                    break
+                time.sleep(0.05)
+            zweite = post()
+            langsam.set()
+            t.join(20)
+        self.assertEqual((zweite[0], json.loads(zweite[1])["code"]), (429, "busy"))
+        self.assertEqual(erg[0], (200, b'{"text":"eins"}'))

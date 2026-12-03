@@ -3,6 +3,10 @@
 // Der Orb kommt aus /static/orb-living.js und folgt beim Vorlesen der wirklich abgespielten Sprache. Verlauf, Gespräch und Belege gibt es nur im Arbeitsspeicher dieser Seite.
 // Ausgabe nur über textContent, Ereignisse nur über addEventListener (CSP ohne Inline). Freigaben nur per echtem
 // Klick auf die Karte, nie durch Text, Sprache oder ein Ereignis.
+// Sprechen (Auftrag 010): Das Mikrofon geht nur nach einem echten Klick auf „Sprechen“ an und nach jeder Aufnahme wieder aus.
+// Weiter zuhören nach einer gesprochenen Antwort nur, wenn der Benutzer es eingeschaltet hat, nur im Gespräch, nur bei offenem,
+// sichtbarem Panel und nie, solange vorgelesen wird oder eine Freigabe wartet. Gesprochenes für eine Aufgabe landet nur im
+// Eingabefeld, starten muss der Benutzer sie selbst.
 // Die Logik (core) ist vom DOM getrennt und wird auch von Node geladen (Test): module.exports.
 (function (root, factory) {
   const core = factory();
@@ -16,6 +20,8 @@
   const SPEAK_PART = 500;           // der Server liest höchstens 600 Zeichen je Aufruf
   const REC_MS = 30000;             // wie in der Oberfläche
   const CARD_MS = 800;              // so lange zählt „Einmal erlauben“ nach dem Erscheinen noch nicht
+  const FOLLOW_MS = 700;            // Pause nach dem Vorlesen, bevor wieder zugehört wird (Nachhall, Lautsprecher)
+  const VAD_MS = 60;                // so oft wird der Pegel beim Zuhören geprüft
   const MIMES = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/webm", "audio/mp4"];   // wie in der Oberfläche
   const DONE = ["completed", "failed", "cancelled", "timed_out"];
   const PID = /^p_[0-9a-f]{16}$/;
@@ -86,6 +92,37 @@
     if (s.busy) return "thinking";
     if (s.online === false) return "offline";
     return s.asking ? "approval" : s.working ? "working" : "idle";
+  }
+  // Ende des Sprechens am Pegel des Mikrofons (0..1) erkennen. Gibt "speech" (es wurde gesprochen), "end" (danach lange genug
+  // still: senden), "silent" (gar nichts gesprochen: verwerfen) oder null zurück. Die Schwelle folgt dem Grundrauschen.
+  function createVad(o) {
+    o = { wait: 8000, after: 1100, min: 250, on: 0.14, off: 0.08, ...(o || {}) };
+    let t0 = null, last = null, voiced = 0, heard = false, quiet = null, floor = null;
+    return (level, t) => {
+      level = Math.max(0, Math.min(1, Number(level) || 0));
+      if (t0 === null) t0 = t;
+      const dt = last === null ? 0 : Math.max(0, t - last);
+      last = t;
+      const on = Math.max(o.on, (floor || 0) * 3), off = Math.max(o.off, (floor || 0) * 1.8);
+      if (level >= on) {
+        voiced += dt; quiet = null;
+        if (voiced >= o.min) heard = true;
+      } else {
+        floor = floor === null ? level : floor + (level - floor) * 0.05;
+        if (!heard) voiced = Math.max(0, voiced - dt);
+        if (heard && level < off) { if (quiet === null) quiet = t; if (t - quiet >= o.after) return "end"; }
+        else if (level >= off) quiet = null;
+      }
+      if (!heard && t - t0 >= o.wait) return "silent";
+      return heard ? "speech" : null;
+    };
+  }
+  // Fehler des Browsers beim Öffnen des Mikrofons -> Schlüssel der Meldung
+  function micError(e) {
+    const n = e && e.name;
+    if (n === "NotFoundError" || n === "OverconstrainedError") return "micNone";
+    if (n === "NotReadableError" || n === "AbortError") return "micBusy";
+    return "micDenied";
   }
   // Was die Aufgabenliste des Servers wirklich sagt: wie viele gerade laufen und wie viele auf dich warten
   function taskCount(list) {
@@ -261,22 +298,26 @@
       return true;
     }
 
-    // Aufnahme erkennen lassen und wie getippten Text senden. Stopp bricht auch das ab.
-    async function hear(blob, type) {
-      if (starting || run || hearing) return;
+    // Aufnahme erkennen lassen und wie getippten Text senden. Mit into (Aufgaben) geht der Text nur dorthin, gesendet oder
+    // gestartet wird dann nichts. Stopp bricht auch das ab. Ergebnis: true, wenn etwas erkannt wurde.
+    async function hear(blob, type, into) {
+      if (starting || run || hearing) return false;
       const ctl = hearing = new AbortController();
       error = false; changed();
       try {
         const r = await d.api("/api/orb/stt", blob, { type, signal: ctl.signal });
-        if (hearing !== ctl) return;
+        if (hearing !== ctl) return false;
         hearing = null;
-        if (r.text) { await send(r.text); return; }
+        const said = typeof r.text === "string" ? r.text.trim() : "";
+        if (said && into) { into(said); changed(); return true; }
+        if (said) { await send(said); return true; }
         d.message("sys", d.t("heardNothing"));
       } catch (e) {
-        if (hearing !== ctl) return;
+        if (hearing !== ctl) return false;
         hearing = null; error = true; d.message("err", e.message);
       }
       changed();
+      return false;
     }
 
     // Neues Gespräch nur, wenn nichts mehr läuft: sonst liefe der alte Lauf ohne Stopp-Knopf weiter
@@ -304,23 +345,25 @@
       gen++;
       if (ctl) { ctl.abort(); ctl = null; d.halt(); d.active(false); }
     }
+    // Ergebnis: true, wenn alles bis zum Ende vorgelesen wurde (nicht gestoppt, kein Fehler)
     async function say(text) {
       stop();
       const list = parts(text), my = gen;
-      if (!list.length) return;
+      if (!list.length) return true;
       const me = ctl = new AbortController();
       const load = (i) => (i < list.length ? d.load(list[i], me.signal).then((url) => ({ url }), (e) => ({ e })) : null);
-      let next = load(0);
+      let next = load(0), fine = true;
       d.active(true);
       for (let i = 0; next; i++) {
         const got = await next;
         next = my === gen && !got.e ? load(i + 1) : null;
-        if (my === gen && got.e) { d.error(got.e); break; }
-        if (my === gen && got.url) { try { await d.play(got.url); } catch (e) { if (my === gen) d.error(e); } }
+        if (my === gen && got.e) { fine = false; d.error(got.e); break; }
+        if (my === gen && got.url) { try { await d.play(got.url); } catch (e) { if (my === gen) { fine = false; d.error(e); } } }
         if (got.url) d.free(got.url);
-        if (my !== gen) { if (next) next.then((x) => x.url && d.free(x.url)); return; }
+        if (my !== gen) { if (next) next.then((x) => x.url && d.free(x.url)); return false; }
       }
-      if (my === gen) { ctl = null; d.active(false); }
+      if (my === gen) { ctl = null; d.active(false); return fine; }
+      return false;
     }
     return { say, stop };
   }
@@ -379,7 +422,7 @@
     title: "Orb", name: "{brand}", hello: "How can I help you?", open: "Open orb", close: "Close", needs: "Approval needed", new: "New conversation", new_t: "New conversation",
     log: "Conversation", max: "Large", dock: "Dock", kinds: "What would you like to do?",
     kind_chat: "Conversation", kind_general: "General task", kind_coding: "Project task", project: "Project", stop: "Stop", mic: "Speak", mic_send: "Done, send", mic_cancel: "Discard",
-    read: "Read answers aloud", hint: "Enter does the same as the main button, Shift+Enter starts a new line. The conversation is not saved here and is gone after reloading.",
+    read: "Read answers aloud", follow: "Keep listening after the answer", rec: "Microphone on", hint: "Enter does the same as the main button, Shift+Enter starts a new line. The conversation is not saved here and is gone after reloading.",
     appr_title: "Approval needed", appr_note: "Allow once runs exactly this one action. Check all details first.",
     appr_none: "This request has no clear ID and cannot be approved here. Use Stop to end the run.",
     once: "Allow once", deny: "Deny", tasks: "Tasks", more: "Status, next up and notes", jobs: "Next up", notes: "Notes",
@@ -388,7 +431,7 @@
     title: "Orb", name: "{brand}", hello: "Wie kann ich dir helfen?", open: "Orb öffnen", close: "Schließen", needs: "Freigabe nötig", new: "Neues Gespräch", new_t: "Neues Gespräch",
     log: "Gespräch", max: "Groß", dock: "Andocken", kinds: "Was möchtest du tun?",
     kind_chat: "Gespräch", kind_general: "Allgemeine Aufgabe", kind_coding: "Projektaufgabe", project: "Projekt", stop: "Stopp", mic: "Sprechen", mic_send: "Fertig, senden", mic_cancel: "Verwerfen",
-    read: "Antworten vorlesen", hint: "Enter löst den Hauptknopf aus, Umschalt+Enter beginnt eine neue Zeile. Das Gespräch wird hier nicht gespeichert und ist nach dem Neuladen weg.",
+    read: "Antworten vorlesen", follow: "Nach der Antwort weiter zuhören", rec: "Mikrofon an", hint: "Enter löst den Hauptknopf aus, Umschalt+Enter beginnt eine neue Zeile. Das Gespräch wird hier nicht gespeichert und ist nach dem Neuladen weg.",
     appr_title: "Freigabe nötig", appr_note: "Einmal erlauben führt genau diese eine Aktion aus. Prüfe vorher alle Angaben.",
     appr_none: "Diese Anfrage hat keine eindeutige Kennung und lässt sich hier nicht freigeben. Mit Stopp beendest du den Lauf.",
     once: "Einmal erlauben", deny: "Ablehnen", tasks: "Aufgaben", more: "Status, Nächstes und Notizen", jobs: "Als Nächstes", notes: "Notizen",
@@ -406,7 +449,10 @@
           lost: "Verbindung zum Lauf verloren. Er kann weiterlaufen. Mit Stopp beendest du ihn.", heardNothing: "Ich habe nichts verstanden.",
           net: "Keine Verbindung zum Server.", unclear: "Keine Antwort beim Start. Es ist unklar, ob der Lauf begonnen hat.", timeout: "Der Server hat nicht rechtzeitig geantwortet.", loggedOut: "Bitte neu anmelden.", http: (s) => `Fehler ${s}`, read: "Vorlesen", audio: "Der Ton lässt sich nicht abspielen.",
           micPolicy: "Sprechen ist hier aus: Das Panel sperrt das Mikrofon. Nutze dafür die Sprachoberfläche oder die App.",
-          micBrowser: "Sprechen braucht HTTPS und einen Browser mit Aufnahmefunktion.", micDenied: "Kein Zugriff auf das Mikrofon.",
+          micBrowser: "Sprechen braucht HTTPS und einen Browser mit Aufnahmefunktion.", micDenied: "Kein Zugriff auf das Mikrofon. Erlaube es in den Website-Einstellungen des Browsers.",
+          micNone: "Kein Mikrofon gefunden.", micBusy: "Das Mikrofon lässt sich nicht öffnen. Vielleicht benutzt es gerade ein anderes Programm.",
+          dictated: "Erkannt und ins Eingabefeld übernommen. Prüfe den Auftrag und starte ihn selbst.",
+          talkEnd: "Ich höre nicht mehr zu. Zum Weitersprechen wieder auf „Sprechen“ tippen.",
           parts: { brain_ok: "Sprachmodell", hermes: "Agent", stt: "Spracherkennung", tts: "Vorlesen" }, ok: "bereit", off: "aus", demo: "Demo-Modus",
           noTasks: "Keine offenen Aufgaben.", locked: "gesperrt", cancel: "Abbrechen", toCoding: "Unter Aufgaben öffnen",
           toApprove: "Freigabe unter Aufgaben prüfen", sureCancel: (x) => `Aufgabe „${x}“ abbrechen? Das lässt sich nicht fortsetzen.`,
@@ -430,7 +476,10 @@
           lost: "Connection to the run lost. It may continue. Use Stop to end it.", heardNothing: "I did not understand anything.",
           net: "No connection to the server.", unclear: "No answer when starting. It is unclear whether the run has started.", timeout: "The server did not answer in time.", loggedOut: "Please log in again.", http: (s) => `Error ${s}`, read: "Read aloud", audio: "The sound cannot be played.",
           micPolicy: "Speaking is off here: the panel blocks the microphone. Use the voice interface or the app instead.",
-          micBrowser: "Speaking needs HTTPS and a browser that can record.", micDenied: "No access to the microphone.",
+          micBrowser: "Speaking needs HTTPS and a browser that can record.", micDenied: "No access to the microphone. Allow it in the browser's site settings.",
+          micNone: "No microphone found.", micBusy: "The microphone cannot be opened. Another program may be using it.",
+          dictated: "Recognized and put into the input field. Check the instruction and start it yourself.",
+          talkEnd: "I stopped listening. Tap “Speak” to continue.",
           parts: { brain_ok: "Language model", hermes: "Agent", stt: "Speech recognition", tts: "Read aloud" }, ok: "ready", off: "off", demo: "Demo mode",
           noTasks: "No open tasks.", locked: "locked", cancel: "Cancel", toCoding: "Open in Tasks",
           toApprove: "Review approval in Tasks", sureCancel: (x) => `Cancel the task “${x}”? It cannot be resumed.`,
@@ -493,6 +542,9 @@
     let st = { busy: false, hearing: false, waiting: false, error: false }, shownCard = null, micPolicy = false, orb = null, labels = LBL_EN;
     let projects = null, timer = null, lastPhase = "", polling = false, known = false, view = "calm";
     let kind = "chat", size = "compact", starting = false;                   // beides ändert nur der Benutzer, nie eine Seite
+    // Sprachsitzung: beginnt nur mit einem echten Klick auf „Sprechen“, endet bei Stopp, Verwerfen, Escape, Schließen,
+    // verdeckter Seite, Abmelden, Fehler, Stille und Wechsel der Art. Nur solange sie läuft, wird weiter zugehört.
+    const talk = { on: false, timer: null, auto: false };
     const KINDS = { chat: "opKindChat", general: "opKindGeneral", coding: "opKindCoding" };
     const project = () => (projects || []).find((p) => p.id === $("opProject").value) || null;
 
@@ -600,9 +652,10 @@
       $("opSend").disabled = starting || st.busy || st.hearing || on.listening || (kind === "coding" && !project());
       if ($("opSend").textContent !== m.go[kind]) $("opSend").textContent = m.go[kind];
       $("opNew").disabled = st.busy || st.hearing || on.listening;
-      const can = micPolicy && win.isSecureContext && win.navigator.mediaDevices && win.MediaRecorder;
-      // Gesprochenes ist immer ein Gespräch: bei einer Aufgabe nicht aufnehmen, beim Aufnehmen die Art nicht wechseln
-      $("opMic").disabled = !can || (!on.listening && (st.busy || st.hearing || kind !== "chat"));
+      const can = canRecord();
+      // Im Gespräch wird Gesprochenes gesendet, bei einer Aufgabe nur ins Eingabefeld geschrieben. Beim Aufnehmen und
+      // Erkennen bleibt die Art stehen.
+      $("opMic").disabled = !can || (!on.listening && (st.busy || st.hearing || starting));
       for (const id of Object.values(KINDS)) $(id).disabled = on.listening || st.hearing;
       $("opMic").hidden = !can;                              // gesperrt: statt eines toten Knopfs steht unten der Grund
       $("opMic").textContent = on.listening ? dict.mic_send : dict.mic;
@@ -610,6 +663,8 @@
       $("opMicCancel").hidden = !on.listening;
       $("opMicNote").hidden = !!can;
       $("opMicNote").textContent = can ? "" : micPolicy ? m.micBrowser : m.micPolicy;
+      $("opFollowRow").hidden = !can || kind !== "chat";
+      $("opRec").hidden = !on.listening;                     // solange das Mikrofon offen ist, steht es sichtbar da
       log.setAttribute("aria-busy", String(st.busy));
     }
 
@@ -647,9 +702,41 @@
 
     const chat = createChat({
       api: raw, stream, message, card, t: (k) => m[k], hush: () => speech.stop(),
-      say: (s) => { if ($("opRead").checked && !on.listening) speech.say(s); },
-      changed: (x) => { const was = st.busy; st = x; render(); if (was && !x.busy) tasks(); },
+      // Gesprochene Frage: die Antwort wird vorgelesen. Weiter zugehört wird erst, wenn sie zu Ende gesprochen ist.
+      say: (s) => {
+        if (on.listening) return;
+        if ($("opRead").checked || talk.on) speech.say(s).then((fine) => (fine ? follow() : endTalk()), endTalk);
+        else follow();
+      },
+      changed: (x) => { const was = st.busy; st = x; if (x.error) endTalk(); render(); if (was && !x.busy) tasks(); },
     });
+
+    // ---- Sprachsitzung
+    function canRecord() {
+      return !!(micPolicy && win.isSecureContext && win.navigator.mediaDevices && win.navigator.mediaDevices.getUserMedia && win.MediaRecorder);
+    }
+    function endTalk(note) {
+      clearTimeout(talk.timer); talk.timer = null;
+      if (talk.on && note) message("sys", m.talkEnd);
+      talk.on = false;
+    }
+    function listen(auto) {
+      if (rec.active || on.speaking || st.busy || st.hearing || starting || !canRecord()) return;
+      talk.auto = !!auto;
+      rec.start();
+    }
+    // Nach einer Antwort: nur weiter zuhören, wenn alles dafür spricht. Sonst endet die Sprachsitzung.
+    function follow() {
+      if (!talk.on) return;
+      if (!$("opFollow").checked || kind !== "chat") { endTalk(); return; }
+      clearTimeout(talk.timer);
+      talk.timer = setTimeout(() => {
+        talk.timer = null;
+        const ok = talk.on && $("opFollow").checked && kind === "chat" && !panel.hidden && !doc.hidden && !st.busy && !st.hearing
+          && !st.waiting && !st.error && !on.speaking && !on.listening && !starting && !!win.AudioContext;
+        if (ok) listen(true); else endTalk();
+      }, FOLLOW_MS);
+    }
 
     // ---- Aufnahme. Pegel nur für den Orb, das Mikrofon geht nie an einen Ausgang.
     let meter = null;
@@ -667,16 +754,35 @@
           an.fftSize = 512; ac.createMediaStreamSource(s).connect(an);
           meter = { ac, an, buf: new Uint8Array(512) };
         } catch (e) { meter = null; }
+        // Ende des Sprechens erkennen. Ohne Messung nur von Hand (oder nach 30 s), weiter zugehört wird dann nicht.
+        if (meter) {
+          const vad = createVad(), t = () => win.performance.now();
+          vadTimer = setInterval(() => {
+            const r = vad(loud(), t());
+            if (r === "end") rec.finish();
+            else if (r === "silent") { rec.cancel(); if (talk.auto) endTalk(true); else { message("sys", m.heardNothing); endTalk(); } }
+          }, VAD_MS);
+        } else if (talk.auto) { rec.cancel(); endTalk(true); }
         render();
       },
       ended: () => {
         on.listening = false;
+        clearInterval(vadTimer); vadTimer = null;
         if (meter) meter.ac.close().catch(() => {});
         meter = null; render();
       },
-      done: (chunks, type) => chat.hear(new win.Blob(chunks, { type }), type),
-      error: () => message("err", m.micDenied),
+      done: async (chunks, type) => {
+        const blob = new win.Blob(chunks, { type });
+        if (kind === "chat") { if (!(await chat.hear(blob, type))) endTalk(); return; }
+        endTalk();                                         // Aufgabe: nur ins Eingabefeld, nie starten
+        await chat.hear(blob, type, (said) => {
+          text.value = (text.value.trim() ? text.value.trimEnd() + " " : "") + said;
+          message("sys", m.dictated); text.focus();
+        });
+      },
+      error: (e) => { endTalk(); message("err", m[micError(e)]); },
     });
+    let vadTimer = null;
 
     // ---- Orb: Er zeichnet nur, solange das Panel offen ist. Ohne orb-living.js oder Grafik bleibt der Orb aus orb.css.
     function loadOrb() {
@@ -870,7 +976,7 @@
       if (panel.hidden) {
         clearInterval(timer); timer = null;
         on.working = on.asking = 0; render();              // zugeklappt fragt niemand nach: keinen alten Stand zeigen
-        if (was !== "compact") { rec.cancel(); speech.stop(); toggle.focus(); }   // ein laufender Auftrag läuft weiter
+        if (was !== "compact") { endTalk(); rec.cancel(); speech.stop(); toggle.focus(); }   // ein laufender Auftrag läuft weiter
       } else if (was === "compact") {
         loadOrb(); poll(); more(); timer = setInterval(poll, 15000);
         if (kind === "coding") loadProjects();
@@ -887,24 +993,28 @@
       text.value = "";
       await chat.send(s);
     }
-    const stopAll = () => { rec.cancel(); return chat.stop(); };
+    const stopAll = () => { endTalk(); rec.cancel(); return chat.stop(); };
     const submit = () => (kind === "chat" ? send() : startTask());
     toggle.addEventListener("click", () => setSize(panel.hidden ? "docked" : "compact"));
     $("opClose").addEventListener("click", () => setSize("compact"));
     $("opSize").addEventListener("click", () => setSize(rootEl.dataset.size === "max" ? "docked" : "max"));
-    for (const [name, id] of Object.entries(KINDS)) $(id).addEventListener("change", () => setKind(name));
+    for (const [name, id] of Object.entries(KINDS)) $(id).addEventListener("change", () => { endTalk(); setKind(name); });
     $("opProject").addEventListener("change", () => showProjects());
     $("opForm").addEventListener("submit", (e) => { e.preventDefault(); submit(); });
     text.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
     });
     $("opStop").addEventListener("click", stopAll);
-    $("opNew").addEventListener("click", () => { if (chat.reset()) { speech.stop(); log.replaceChildren(); look(); text.focus(); } });
+    $("opNew").addEventListener("click", () => { if (chat.reset()) { endTalk(); speech.stop(); log.replaceChildren(); look(); text.focus(); } });
+    // Nur ein echter Klick öffnet das Mikrofon. Während vorgelesen wird, unterbricht er das Vorlesen.
     $("opMic").addEventListener("click", (e) => {
       if (!e.isTrusted) return;
-      if (rec.active) rec.finish(); else { speech.stop(); rec.start(); }
+      if (rec.active) { rec.finish(); return; }
+      clearTimeout(talk.timer); talk.timer = null;
+      speech.stop(); talk.on = true; listen(false);
     });
-    $("opMicCancel").addEventListener("click", () => { rec.cancel(); $("opMic").focus(); });
+    $("opMicCancel").addEventListener("click", () => { endTalk(); rec.cancel(); $("opMic").focus(); });
+    $("opFollow").addEventListener("change", () => { if (!$("opFollow").checked) { clearTimeout(talk.timer); talk.timer = null; } });
     $("opRead").addEventListener("change", () => { if (!$("opRead").checked) speech.stop(); });
     $("opMore").addEventListener("toggle", () => { look(); more(); });
     $("opTasksBox").addEventListener("toggle", look);
@@ -913,10 +1023,13 @@
     panel.addEventListener("keydown", (e) => {             // Escape: erst Aufnahme, dann Ton, dann eine Stufe kleiner
       if (e.key !== "Escape" || e.isComposing) return;
       e.preventDefault();
-      if (rec.active) rec.cancel(); else if (on.speaking) speech.stop();
+      if (rec.active || talk.on) { endTalk(); rec.cancel(); if (on.speaking) speech.stop(); }
+      else if (on.speaking) speech.stop();
       else setSize(size === "max" && !narrow.matches ? "docked" : "compact");
     });
-    win.addEventListener("pagehide", () => { rec.cancel(); speech.stop(); });
+    win.addEventListener("pagehide", () => { endTalk(); rec.cancel(); speech.stop(); });
+    // Verdeckte Seite: das Mikrofon geht sofort zu, die Sprachsitzung endet
+    doc.addEventListener("visibilitychange", () => { if (doc.hidden && (rec.active || talk.on)) { endTalk(); rec.cancel(); } });
     // Abmelden: den Lauf vorher stoppen, danach darf diese Anmeldung es nicht mehr (Capture: vor dem Handler des Panels)
     const out = $("btnLogout");
     if (out) out.addEventListener("click", stopAll, true);
@@ -930,13 +1043,13 @@
     } };
 
     return () => {                                         // abgemeldet: alles vergessen
-      rec.cancel(); chat.forget(); speech.stop();
+      endTalk(); rec.cancel(); chat.forget(); speech.stop();
       clearInterval(timer); timer = null;
       if (orb) { orb.destroy(); orb = null; rootEl.dataset.orb = "css"; fresh(); }
       tracks.clear(); on.working = on.asking = 0; known = false;
       panel.hidden = true; rootEl.hidden = true; size = "compact"; layout();
       toggle.setAttribute("aria-expanded", "false");
-      text.value = ""; projects = null; $("opProject").replaceChildren(); setKind("chat"); taskFor = ""; $("opRead").checked = false; $("opMore").open = false;
+      text.value = ""; projects = null; $("opProject").replaceChildren(); setKind("chat"); taskFor = ""; $("opRead").checked = false; $("opFollow").checked = false; $("opMore").open = false;
       for (const id of ["opLog", "opTasks", "opJobs", "opNotes", "opStatus"]) $(id).replaceChildren();
       $("opTasksBox").open = false; $("opTasksBox").hidden = true;
       delete $("opTasks").dataset.sig;
@@ -944,6 +1057,6 @@
     };
   }
 
-  return { clean, visible, facts, parts, parser, micAllowed, phase, taskCount, taskBody, createChat, createSpeech, createRecorder, mount,
-           EN, DE, M, CARD_MS, SPEAK_PART };
+  return { clean, visible, facts, parts, parser, micAllowed, micError, createVad, phase, taskCount, taskBody, createChat, createSpeech,
+           createRecorder, mount, EN, DE, M, CARD_MS, SPEAK_PART, FOLLOW_MS };
 });

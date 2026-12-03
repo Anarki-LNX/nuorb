@@ -2,8 +2,8 @@
 
 [English](INSTALL.md) · [README](README.de.md) · [Anleitung](docs/guide.de.md)
 
-Diese Anleitung installiert die **Development Preview 0.7.8-dev.2**. Sie ist eine öffentliche Testversion für **amd64**, kein
-Release. Welche Wege praktisch erprobt sind: [docs/quality.de.md](docs/quality.de.md#praktische-installationen).
+Diese Anleitung installiert die **Development Preview 0.7.8-dev.3**. Sie ist eine öffentliche Testversion für **amd64**, kein
+Release: Auf GitHub erscheint sie als Vorabversion (Pre-release), nie als „Latest“. Welche Wege praktisch erprobt sind: [docs/quality.de.md](docs/quality.de.md#praktische-installationen).
 
 **Inhalt:** [1. Voraussetzungen](#1-voraussetzungen) · [2. Welcher Weg](#2-welcher-weg) ·
 [3. Herkunft der Images prüfen](#3-herkunft-der-images-prüfen) · [4. Preview installieren](#4-preview-installieren) ·
@@ -29,16 +29,18 @@ Distribution, wenn etwas fehlt.
 
 ## 2. Welcher Weg
 
-| Weg | Installiert | Praktisch erprobt |
+| Weg | Installiert | Befehl |
 |---|---|---|
-| **[Preview von Docker Hub](#4-preview-installieren)** (empfohlen) | `anarkilnx/nuorb*:0.7.8-dev.2` | Ja: Neuinstallationen auf einem PC und in einem bestehenden Proxmox-LXC |
-| **[Preview aus der GitHub Container Registry](#aus-der-github-container-registry)** | `ghcr.io/anarki-lnx/nuorb*:0.7.8-dev.2`, dieselben Images mit denselben Digests | Die Images wurden geprüft, eine Installation von dort nicht eigens |
-| **[In einem bestehenden Proxmox-LXC](#in-einem-bestehenden-lxc)** | die Preview, in einem Debian-LXC, das du selbst anlegst | Ja |
-| **[Aus dem Quellcode bauen](#6-aus-dem-quellcode-bauen)** | eigene Images aus dem Branch `work-next` | Ja, mit einem früheren Entwicklungsstand |
-| **[Proxmox-Skript und -Template](#5-proxmox-ve)** | das ältere Release **v0.7.7**, nicht die Preview | Nicht mit der Preview |
+| **[Ein Befehl mit Docker](#4-preview-installieren)** (empfohlen) | die Preview, Images aus der GitHub Container Registry oder von Docker Hub | ein Befehl auf einem Linux-Rechner mit Docker |
+| **[Proxmox-Skript](#proxmox-skript)** | ein neues LXC mit Docker und der Preview darin | ein Befehl in der Shell des Proxmox-Hosts |
+| **[In einem bestehenden LXC](#in-einem-bestehenden-lxc)** | die Preview, in einem Debian-LXC, das du selbst anlegst | derselbe Befehl wie mit Docker, im LXC |
+| **[Proxmox-Template](#proxmox-template)** | ein fertiges LXC-Template, das die Preview beim ersten Start installiert | Download auf dem Proxmox-Host |
+| **[Aus dem Quellcode bauen](#6-aus-dem-quellcode-bauen)** | eigene Images aus dem Branch `work-next` | Checkout und `./install.sh --build` |
 
-Der Einzeiler `releases/latest/download/install.sh` und das Image-Tag `latest` installieren das ältere Release v0.7.7. Die neue
-Generation von NuOrb ist darin nicht enthalten. Für die Preview die Befehle unten verwenden.
+Welche Wege praktisch erprobt sind: [docs/quality.de.md](docs/quality.de.md#praktische-installationen).
+
+**Die Adresse enthält immer die Version** (`releases/download/v0.7.8-dev.3/…`). Der Einzeiler `releases/latest/download/install.sh`
+und das Image-Tag `latest` installieren weiter das ältere Release **v0.7.7**, ohne die neue Generation von NuOrb.
 
 ## 3. Herkunft der Images prüfen
 
@@ -69,7 +71,7 @@ gh attestation verify --help | grep -oE -- '--(source-ref|deny-self-hosted-runne
 **Bei der Installation** erscheint je Image eine Zeile, zum Beispiel:
 
 ```text
-✓ Image sha256:a3243403… ist vom NuOrb-Image-Workflow für 0.7.8-dev.2 (nuorb) attestiert (geprüft)
+✓ Image sha256:… ist vom NuOrb-Image-Workflow für v0.7.8-dev.3 (nuorb) attestiert (geprüft)
 ```
 
 Ist die Prüfung nicht möglich (kein geeignetes gh, GitHub nicht erreichbar), warnt der Installer. Im Terminal fragt er, ob er
@@ -79,8 +81,8 @@ Image **keinen gültigen** Herkunftsnachweis, startet der Installer es nie. Bitt
 **Ein Image selbst prüfen** (dafür braucht `gh` eine Anmeldung mit `gh auth login`):
 
 ```bash
-gh attestation verify oci://docker.io/anarkilnx/nuorb:0.7.8-dev.2 --repo Anarki-LNX/nuorb \
-  --signer-workflow Anarki-LNX/nuorb/.github/workflows/docker.yml
+gh attestation verify oci://ghcr.io/anarki-lnx/nuorb:0.7.8-dev.3 --repo Anarki-LNX/nuorb \
+  --signer-workflow Anarki-LNX/nuorb/.github/workflows/docker.yml --source-ref refs/tags/v0.7.8-dev.3
 ```
 
 Die Digests der Preview stehen in [docs/quality.de.md](docs/quality.de.md#veröffentlichte-images).
@@ -88,29 +90,33 @@ Die Digests der Preview stehen in [docs/quality.de.md](docs/quality.de.md#veröf
 ## 4. Preview installieren
 
 ```bash
-git clone https://github.com/Anarki-LNX/nuorb.git nuorb-src
-cd nuorb-src
-git checkout ad4f916
-./install.sh --source docker --image-version 0.7.8-dev.2 --registry dockerhub --coding --lang de
+curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/install.sh | bash -s -- --coding --lang de
 ```
 
-- `git checkout ad4f916` nimmt Installer und Compose-Dateien genau des Commits, aus dem die Preview-Images gebaut wurden.
-  Neuere Commits auf `work-next` sind in diesen Images nicht enthalten.
-- `--source docker` nimmt die Compose-Dateien aus diesem Checkout, `--image-version` wählt die Preview-Images.
+- Der Installer lädt nur Dateien **dieser** Vorabversion, prüft sie gegen ihre `SHA256SUMS` und deren signierten Herkunftsnachweis
+  und installiert die Images `0.7.8-dev.3`. Jedes Image prüft er vor dem Start ([Abschnitt 3](#3-herkunft-der-images-prüfen)) und legt
+  es auf seinen Digest fest.
 - `--coding` installiert auch die Coding-Sandbox und ihren Proxy. Ohne Coding einfach weglassen, siehe die
   [Anleitung](docs/guide.de.md#coding-sandbox).
+- Ohne weitere Angabe kommen die Images aus der GitHub Container Registry, mit `--registry dockerhub` von Docker Hub.
 
 Der Installer fragt nur, was er nicht selbst erkennt: Sprache, die Adresse dieses Servers und deinen Server für Sprachmodelle
 (Ollama und andere Server auf demselben Rechner findet er selbst). Er prüft die Firewall, zeigt die nötigen Regeln und führt sie
 nur nach deinem Ja aus. Am Ende zeigt er **die Adresse des Admin-Panels und den Einrichtungscode**.
 
 **Optionen:** `--dir ORDNER` (Vorgabe `~/nuorb`), `--ports 8443,8444`, `--lang de|en`, `--ip 192.168.1.50`,
-`--llm http://192.168.1.50:11434`, `--name NAME` und andere Ports für eine zweite Installation, `--no-firewall`, `--yes` (keine
-Fragen). Alle Optionen: `./install.sh --help`.
+`--llm http://192.168.1.50:11434`, `--registry ghcr|dockerhub`, `--name NAME` und andere Ports für eine zweite Installation,
+`--no-firewall`, `--yes` (keine Fragen). Alle Optionen: `bash install.sh --help`.
 
-### Aus der GitHub Container Registry
+### Docker Hub oder GitHub Container Registry
 
-`--registry dockerhub` durch `--registry ghcr` ersetzen. Die Images dort haben dieselben Digests wie auf Docker Hub.
+Beide haben dieselben Images mit denselben Digests: `ghcr.io/anarki-lnx/nuorb*` (Vorgabe) und `anarkilnx/nuorb*` (`--registry dockerhub`).
+Ein Update behält die gewählte Registry.
+
+### Aus einem Checkout
+
+Wer Installer und Compose-Dateien lieber aus dem Quellcode nimmt: `git clone https://github.com/Anarki-LNX/nuorb.git nuorb-src`,
+`cd nuorb-src`, `git checkout v0.7.8-dev.3`, dann `./install.sh --source docker --image-version 0.7.8-dev.3 --coding`.
 
 ### Was der Installer einrichtet
 
@@ -125,23 +131,32 @@ Sandbox keinen Weg in dein Netz hat. Stimmt die Abschottung nicht, stoppt er die
 
 ## 5. Proxmox VE
 
-### In einem bestehenden LXC
+### Proxmox-Skript
 
-So wurde die Preview auf Proxmox erprobt: ein Debian-12-LXC, das du selbst anlegst, mit Docker darin.
+In der Shell des Proxmox-**Hosts** (als root):
+
+```bash
+bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/nuorb-lxc.sh)" _ --coding --lang de
+```
+
+Das Skript legt ein **unprivilegiertes** Debian-12-LXC an (4 Kerne, 6 GB RAM, 24 GB Platte, `nesting` und `keyctl`), installiert
+darin Docker und die GitHub-CLI aus ihren offiziellen Quellen und dann die Preview mit demselben Installer wie oben. Am Ende zeigt
+es die Adresse des Admin-Panels und den Einrichtungscode. Alle Optionen und das Template: [docs/proxmox.de.md](docs/proxmox.de.md).
+
+### In einem bestehenden LXC
 
 1. Ein **unprivilegiertes** Debian-12-LXC mit 4 Kernen, 6 GB RAM und 24 GB Platte anlegen.
 2. Auf dem Proxmox-Host Docker darin erlauben: `pct set <ID> -features nesting=1,keyctl=1`, danach das LXC neu starten.
-3. Im LXC Docker nach [docs.docker.com](https://docs.docker.com/engine/install/debian/) installieren, dazu `git` und die
-   GitHub-CLI ([Abschnitt 3](#3-herkunft-der-images-prüfen)).
-4. Die Befehle aus [Abschnitt 4](#4-preview-installieren) im LXC ausführen.
+3. Im LXC Docker nach [docs.docker.com](https://docs.docker.com/engine/install/debian/) installieren, dazu die GitHub-CLI
+   ([Abschnitt 3](#3-herkunft-der-images-prüfen)).
+4. Den Befehl aus [Abschnitt 4](#4-preview-installieren) im LXC ausführen.
 
 Das LXC nicht privilegiert machen und sein AppArmor-Profil nicht lockern, um Docker zum Laufen zu bringen.
 
-### Proxmox-Skript und -Template
+### Proxmox-Template
 
-Das Skript `nuorb-lxc.sh` und das fertige Template auf der Release-Seite legen ein komplettes LXC an, installieren aber das
-**ältere Release v0.7.7**. Fassungen von beiden für die neue Generation gibt es im Quellcode, sie wurden aber nicht auf einem
-echten Proxmox-Host erprobt. Details: [docs/proxmox.de.md](docs/proxmox.de.md).
+Auf der Seite der Vorabversion liegt `nuorb-lxc-0.7.8-dev.3-amd64.tar.zst` mit Prüfsumme. Ein LXC aus diesem Template installiert
+beim ersten Start genau die Preview 0.7.8-dev.3, nicht das neueste Release. Ablauf: [docs/proxmox.de.md](docs/proxmox.de.md#3-weg-b-template-herunterladen).
 
 ## 6. Aus dem Quellcode bauen
 
@@ -197,15 +212,22 @@ sudo firewall-cmd --reload
 
 ## 9. Updates
 
-- **Denselben Installationsbefehl noch einmal ausführen**, aus demselben Checkout. Einstellungen, Daten, gekoppelte Geräte und
-  Coding bleiben. Vor jedem Update sichert der Installer Einstellungen und Daten-Volumes nach `~/nuorb/backups/` (die letzten
-  fünf bleiben) und schreibt jeden Schritt nach `~/nuorb/update.log`.
-- **Eine neuere Preview:** `git fetch`, den dafür genannten Commit auschecken und dessen `--image-version` verwenden.
-- **Das Admin-Panel** sucht nur nach Releases. Eine Preview-Installation wird mit dem Installationsbefehl aktualisiert, nicht im Panel.
-- **Zurück:** `./install.sh --rollback` stellt die Sicherung vor dem letzten Update wieder her. Projekte in der Sandbox werden nie
-  zurückgesetzt. Das Zurückgehen wurde von Hand zwischen zwei Builds aus dem Quellcode erprobt. Der automatische Rückweg der
-  Update-Hilfe und das Zurückgehen zwischen veröffentlichten Images sind nicht geprüft, siehe
-  [docs/quality.de.md](docs/quality.de.md#lücken-und-bekannte-fehler).
+- **Auf eine neuere Preview:** ihren Befehl ausführen, also die Adresse mit der neuen Version, zum Beispiel
+  `curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.4/install.sh | bash`. Einstellungen, Daten,
+  gekoppelte Geräte, Coding und die Registry bleiben. Vor jedem Update sichert der Installer Einstellungen und Daten-Volumes nach
+  `~/nuorb/backups/` (die letzten fünf bleiben) und schreibt jeden Schritt nach `~/nuorb/update.log`.
+- **Von v0.7.7 oder von 0.7.8-dev.2:** genauso, mit dem Befehl aus [Abschnitt 4](#4-preview-installieren). `--coding` schaltet
+  Coding dabei dazu.
+- **Eine Preview wechselt nie von selbst:** Der Installer nimmt nur die ausdrücklich genannte Vorabversion, und nur, wenn sie gleich
+  oder neuer ist. Auf ein Release geht es nur mit `--switch-to-release`.
+- **Nicht den Einzeiler `releases/latest/…` über eine Preview laufen lassen.** Er gehört zum älteren Release v0.7.7, dessen
+  Installer Vorabversionen noch nicht kennt.
+- **Im Proxmox-LXC:** `update --release v0.7.8-dev.4` im Container, oder auf dem Host das Skript der neuen Preview mit `update`.
+  Ein `update` ohne Version bleibt auf der installierten Preview (Debian, Docker, Optionen wie `--coding`).
+- **Das Admin-Panel** sucht nur nach Releases. Eine Preview wird mit dem Installationsbefehl aktualisiert, nicht im Panel.
+- **Zurück:** `bash install.sh --rollback` (der Installer liegt nach der Installation nicht im Ordner: denselben `curl`-Befehl mit
+  `bash -s -- --rollback` ausführen) stellt die Sicherung vor dem letzten Update wieder her: Version, Einstellungen und Daten.
+  Projekte in der Sandbox werden nie zurückgesetzt.
 
 ## 10. Datensicherung
 

@@ -92,8 +92,10 @@ function browser(lang, policy) {
   const shell = new El("div"), raus = new El("button"); shell.id = "shell"; shell.dataset.auth = "out"; raus.id = "btnLogout";
   html.append(head, body); body.append(shell); shell.append(raus);
   const finde = (w2, id) => w2.alle().find((e) => e.id === id) || null;
+  w.docHoerer = {};
   const doc = { head, body, hidden: false, get activeElement() { return aktiv; }, getElementById: (id) => finde(html, id),
-                createElement: (t) => new El(t), adoptNode: (e) => e };
+                createElement: (t) => new El(t), adoptNode: (e) => e,
+                addEventListener: (n, f) => { (w.docHoerer[n] = w.docHoerer[n] || []).push(f); } };
   w.antwort = { "/api/orb/status": { hermes: true, brain_ok: true, stt: true, tts: false, mode: "demo" }, "/api/projects": { projects: [] },
     "/api/tasks": { tasks: [] }, "/api/orb/ask": { run_id: "r1", ticket: "T1", session_id: "s", session_ticket: "S" },
     "/api/orb/runs/r1/approval": { ok: true }, "/api/orb/runs/r1/stop": { ok: true }, "/api/orb/cards": { jobs: [], notes: ["<b>Notiz</b>"] } };
@@ -273,9 +275,10 @@ assert.deepEqual([gewaehlt(), $("opSend").textContent, $("opProjectRow").hidden,
 await enter("Hallo");
 assert.deepEqual([posts("/api/orb/ask").length, posts("/api/tasks").length], [1, 0]);
 await $("opStop").feuer("click"); await ruhe();
-// Allgemeine Aufgabe: ausdrücklich general und nie mit Projekt. Aufnehmen geht dann nicht (Sprache ist immer ein Gespräch).
+// Allgemeine Aufgabe: ausdrücklich general und nie mit Projekt. Sprechen schreibt dann nur ins Eingabefeld (Auftrag 010).
 await waehle("opKindGeneral");
-assert.deepEqual([gewaehlt(), $("opSend").textContent, $("opProjectRow").hidden, $("opMic").disabled], [["opKindGeneral"], "Aufgabe starten", true, true]);
+assert.deepEqual([gewaehlt(), $("opSend").textContent, $("opProjectRow").hidden, $("opMic").disabled, $("opFollowRow").hidden],
+                 [["opKindGeneral"], "Aufgabe starten", true, false, true]);
 w.ja = false; await enter("Räum auf");
 assert.deepEqual([posts("/api/tasks"), $("opText").value], [[], "Räum auf"]);     // ohne Ja nichts
 assert.ok(w.frage.at(-1).includes("kein Coding")); w.ja = true;
@@ -410,6 +413,134 @@ delete w.win.NuOrbLiving.parseWav; await frage(); assert.equal(a.paused, false);
 assert.equal(frei, nr, "jede Adresse wird wieder freigegeben");
 """)
 
+    def test_sprachgespraech(self):
+        """Auftrag 010: Ersatz für Mikrofon, Aufnahme und Lautsprecher, echte Pegelerkennung mit echter Zeit."""
+        self.node(r"""
+const w = browser("de", "microphone=(self), camera=()"), $ = w.$, spuren = [], rek = [], spieler = [];
+const schlaf = (ms) => new Promise((r) => setTimeout(r, ms));
+let pegel = 0, fehler = null;
+w.win.navigator.mediaDevices.getUserMedia = async (c) => {
+  w.medien++; w.wunsch = c;
+  if (fehler) { const e = new Error("x"); e.name = fehler; throw e; }
+  const t = { stopped: false, stop() { this.stopped = true; } }; spuren.push(t); return { getTracks: () => [t] };
+};
+w.win.MediaRecorder = class { static isTypeSupported(x) { return x === "audio/webm;codecs=opus"; }
+  constructor(s, o) { this.state = "inactive"; this.mimeType = o.mimeType; rek.push(this); }
+  start() { this.state = "recording"; } stop() { this.state = "inactive"; this.ondataavailable({ data: { size: 5 } }); this.onstop(); } };
+w.win.AudioContext = class { createAnalyser() { return { getByteTimeDomainData(b) { const a = Math.round(pegel * 128 / 4.5); for (let i = 0; i < b.length; i++) b[i] = 128 + (i % 2 ? a : -a); } }; }
+  createMediaStreamSource() { return { connect() {} }; } close() { w.acZu = (w.acZu || 0) + 1; return Promise.resolve(); } };
+w.win.Blob = class { constructor(c, o) { this.size = 5; this.type = o.type; } };
+w.win.Audio = class { constructor() { this.paused = true; spieler.push(this); } pause() { this.paused = true; } async play() { this.paused = false; } };
+w.antwort["/api/orb/stt"] = { text: "Wie spät ist es?" };
+const posts = (pfad) => w.rufe.filter((r) => r[1].method === "POST" && r[0] === pfad);
+const offen = () => spuren.filter((t) => !t.stopped).length;
+O.mount(w.win); await w.auth("in"); await $("opToggle").feuer("click"); await ruhe();
+const orb = w.orbs[0], a = spieler[0];
+// bereit: Knopf da, Mikrofon zu, Weiterhören aus
+assert.deepEqual([$("opMic").hidden, $("opMic").disabled, $("opRec").hidden, $("opFollowRow").hidden, $("opFollow").checked, w.medien],
+                 [false, false, true, false, false, 0]);
+// nur ein echter Klick öffnet das Mikrofon
+await $("opMic").feuer("click", { isTrusted: false }); await ruhe(); assert.equal(w.medien, 0);
+await $("opMic").feuer("click"); await ruhe();
+assert.deepEqual([w.medien, offen(), $("opRec").hidden, $("opState").textContent, orb.states.at(-1), $("opMic").textContent],
+                 [1, 1, false, "Hört zu", "listening", "Fertig, senden"]);
+assert.ok(w.wunsch.audio.echoCancellation, "Echounterdrückung gegen die eigene Stimme");
+assert.ok(["opKindChat", "opKindGeneral", "opKindCoding"].every((id) => $(id).disabled), "beim Zuhören bleibt die Art stehen");
+pegel = 0.5; assert.ok(orb.opt.level() > 0.4, "der Orb folgt dem echten Pegel");
+// sprechen, dann still: die Aufnahme endet von selbst, das Mikrofon geht zu
+await schlaf(450); pegel = 0.01; await schlaf(1500); await ruhe();
+assert.deepEqual([offen(), $("opRec").hidden, w.acZu, posts("/api/orb/stt").length], [0, true, 1, 1]);
+const st = posts("/api/orb/stt")[0][1];
+assert.deepEqual([st.headers["Content-Type"], st.headers["X-NuOrb"], st.credentials, st.redirect], ["audio/webm;codecs=opus", "1", "same-origin", "error"]);
+assert.deepEqual(posts("/api/orb/ask").map((r) => JSON.parse(r[1].body).text), ["Wie spät ist es?"]);
+assert.ok($("opLog").textContent.includes("DuWie spät ist es?"));
+// während des Laufs kein Mikrofon, auch nicht für eine Freigabe
+assert.equal($("opMic").disabled, true);
+await w.sag(karte("q1")); assert.deepEqual([$("opCard").hidden, $("opMic").disabled], [false, true]);
+await w.sag({ event: "approval.responded", request_id: "q1" });
+// Antwort: gesprochene Frage, gesprochene Antwort, auch ohne „Antworten vorlesen“
+await w.sag({ event: "run.completed", output: "Es ist zwölf." }); await ruhe();
+assert.deepEqual([$("opRead").checked, a.paused, $("opState").textContent, posts("/api/orb/tts").length], [false, false, "Spricht", 1]);
+a.onended(); await ruhe(); await schlaf(900);
+assert.deepEqual([w.medien, $("opState").textContent], [1, "Bereit"], "ohne „weiter zuhören“ endet das Gespräch nach der Antwort");
+
+// Weiter zuhören: erst nach dem Ende des Vorlesens, nie während
+$("opFollow").checked = true;
+await $("opMic").feuer("click"); await ruhe(); assert.equal(w.medien, 2);
+await $("opMic").feuer("click"); await ruhe();                    // „Fertig, senden“
+assert.deepEqual([offen(), posts("/api/orb/ask").length], [0, 2]);
+await w.sag({ event: "run.completed", output: "Gern." }); await ruhe();
+await schlaf(900); assert.equal(w.medien, 2, "solange vorgelesen wird, hört NuOrb nicht zu");
+a.onended(); await ruhe(); assert.equal(w.medien, 2);
+await schlaf(O.FOLLOW_MS + 200); await ruhe();
+assert.deepEqual([w.medien, offen(), $("opRec").hidden], [3, 1, false], "danach hört NuOrb von selbst weiter zu");
+// Escape: Mikrofon zu, Sprachsitzung vorbei, Panel bleibt offen
+await $("opPanel").feuer("keydown", { key: "Escape" }); await ruhe();
+assert.deepEqual([offen(), $("opRec").hidden, $("opPanel").hidden], [0, true, false]);
+assert.equal(posts("/api/orb/stt").length, 2, "verworfen heißt: nichts gesendet");
+w.antwort["/api/orb/ask"] = { run_id: "r1", ticket: "T1", session_id: "s", session_ticket: "S" };
+
+// Wiederholte Runden: jede Runde öffnet und schließt das Mikrofon genau einmal
+for (let i = 0; i < 3; i++) {
+  await $("opMic").feuer("click"); await ruhe(); await $("opMic").feuer("click"); await ruhe();
+  await w.sag({ event: "run.completed", output: "Runde " + i }); await ruhe(); a.onended(); await ruhe();
+  await schlaf(O.FOLLOW_MS + 150); await ruhe();
+  assert.equal(offen(), 1, "Runde " + i);
+  await $("opMicCancel").feuer("click"); await ruhe();
+  assert.equal(offen(), 0);
+}
+// Verdeckte Seite schließt das Mikrofon
+await $("opMic").feuer("click"); await ruhe(); assert.equal(offen(), 1);
+w.win.document.hidden = true; w.docHoerer.visibilitychange.forEach((f) => f()); await ruhe();
+assert.deepEqual([offen(), $("opRec").hidden], [0, true]); w.win.document.hidden = false;
+// Schließen des Panels schließt das Mikrofon
+await $("opMic").feuer("click"); await ruhe(); assert.equal(offen(), 1);
+await $("opClose").feuer("click"); await ruhe();
+assert.deepEqual([offen(), $("opPanel").hidden], [0, true]);
+await $("opToggle").feuer("click"); await ruhe();
+// Stopp beendet Aufnahme und Sprachsitzung
+await $("opMic").feuer("click"); await ruhe(); await $("opStop").feuer("click"); await ruhe();
+assert.deepEqual([offen(), $("opRec").hidden], [0, true]);
+
+// Abgemeldet beim Erkennen: ehrliche Meldung, kein Weiterhören
+w.status["/api/orb/stt"] = 401; const vor401 = w.medien;
+await $("opMic").feuer("click"); await ruhe(); await $("opMic").feuer("click"); await ruhe(); await schlaf(O.FOLLOW_MS + 150);
+assert.deepEqual([offen(), $("opLog").textContent.endsWith("FehlerBitte neu anmelden."), w.medien - vor401], [0, true, 1]);
+delete w.status["/api/orb/stt"];
+// Verbindung weg beim Erkennen
+const altesFetch = w.win.fetch;
+w.win.fetch = async (pfad, init) => { if (pfad === "/api/orb/stt") throw new TypeError("weg"); return altesFetch(pfad, init); };
+await $("opMic").feuer("click"); await ruhe(); await $("opMic").feuer("click"); await ruhe();
+assert.ok($("opLog").textContent.endsWith("FehlerKeine Verbindung zum Server.")); w.win.fetch = altesFetch;
+// Mikrofon verweigert oder nicht vorhanden
+for (const [name, text] of [["NotAllowedError", "Kein Zugriff auf das Mikrofon"], ["NotFoundError", "Kein Mikrofon gefunden"],
+                            ["NotReadableError", "anderes Programm"]]) {
+  fehler = name; await $("opMic").feuer("click"); await ruhe();
+  assert.ok($("opLog").textContent.includes(text), name); assert.deepEqual([offen(), $("opRec").hidden], [0, true]);
+}
+fehler = null;
+
+// Aufgaben: Gesprochenes landet nur im Eingabefeld, gestartet wird nichts
+const fragen = w.frage.length, asks = posts("/api/orb/ask").length;
+await $("opKindGeneral").feuer("change"); await ruhe();
+assert.deepEqual([$("opMic").disabled, $("opFollowRow").hidden], [false, true]);
+$("opText").value = "Bitte";
+w.antwort["/api/orb/stt"] = { text: "räum den Downloads-Ordner auf" };
+await $("opMic").feuer("click"); await ruhe(); await $("opMic").feuer("click"); await ruhe(); await schlaf(O.FOLLOW_MS + 150);
+assert.deepEqual([$("opText").value, posts("/api/tasks").length, posts("/api/orb/ask").length, w.frage.length, offen()],
+                 ["Bitte räum den Downloads-Ordner auf", 0, asks, fragen, 0]);
+assert.ok($("opLog").textContent.includes("Prüfe den Auftrag und starte ihn selbst"));
+// „ja“ beim Erkennen bestätigt nie etwas: auch hier nur Text
+w.antwort["/api/orb/stt"] = { text: "Ja" };
+await $("opMic").feuer("click"); await ruhe(); await $("opMic").feuer("click"); await ruhe();
+assert.deepEqual([posts("/api/tasks").length, w.frage.length], [0, fragen]);
+// Abmelden: Mikrofon zu
+await $("opKindChat").feuer("change"); await ruhe();
+await $("opMic").feuer("click"); await ruhe(); assert.equal(offen(), 1);
+await w.auth("out");
+assert.deepEqual([offen(), $("opFollow").checked], [0, false]);
+""")
+
     def test_zustaende_nur_aus_echten_aufgaben(self):
         self.node(r"""
 const w = browser("de", "microphone=()"), $ = w.$, A = "/api/tasks";
@@ -457,6 +588,54 @@ class Logik(unittest.TestCase):
         for p in (JS, PAGES / "admin-extra.js"):
             r = subprocess.run([str(NODE), "--check", str(p)], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_ende_des_sprechens(self):
+        self.node(r"""
+const lauf = (folge, o) => { const v = O.createVad(o); let t = 0, r = null; for (const [p, ms] of folge) for (let i = 0; i < ms; i += 60) { r = v(p, t); t += 60; if (r === "end" || r === "silent") return [r, t]; } return [r, t]; };
+// sprechen, dann still: Ende nach gut einer Sekunde Stille
+let [r, t] = lauf([[0.01, 300], [0.5, 800], [0.02, 3000]]);
+assert.equal(r, "end"); assert.ok(t >= 1100 + 1100 && t < 1100 + 1400, String(t));
+// gar nichts gesagt: still nach der Wartezeit, nie "end"
+[r, t] = lauf([[0.02, 9000]]); assert.deepEqual([r, t >= 8000 && t < 8200], ["silent", true]);
+// ein kurzes Knacken ist kein Sprechen
+[r] = lauf([[0.9, 120], [0.02, 9000]]); assert.equal(r, "silent");
+// Pausen beim Sprechen beenden nichts
+[r] = lauf([[0.5, 600], [0.02, 700], [0.5, 600], [0.02, 700], [0.5, 400]]); assert.equal(r, "speech");
+// lautes Grundrauschen hebt die Schwelle: Rauschen allein ist kein Sprechen
+[r] = lauf([[0.12, 9000]]); assert.equal(r, "silent");
+[r] = lauf([[0.12, 2000], [0.7, 800], [0.12, 2000]]); assert.equal(r, "end");
+// kaputte Werte
+[r] = lauf([[NaN, 9000]]); assert.equal(r, "silent");
+for (const [n, k] of [["NotAllowedError", "micDenied"], ["SecurityError", "micDenied"], ["NotFoundError", "micNone"], ["OverconstrainedError", "micNone"],
+                      ["NotReadableError", "micBusy"], ["AbortError", "micBusy"], [undefined, "micDenied"]]) assert.equal(O.micError(n && { name: n }), k, n);
+assert.equal(O.micError(null), "micDenied");
+for (const l of ["de", "en"]) for (const k of ["micDenied", "micNone", "micBusy", "dictated", "talkEnd", "heardNothing"]) assert.ok(O.M[l][k], l + k);
+""")
+
+    def test_vorlesen_meldet_ob_es_fertig_ist(self):
+        self.node(r"""
+const spiel = [], fehl = [];
+const sp = O.createSpeech({ load: async (s) => (s === "kaputt" ? Promise.reject(new Error("x")) : "u:" + s),
+  play: (u) => new Promise((ok) => spiel.push(ok)), halt: () => { spiel.splice(0).forEach((f) => f()); }, free() {}, active() {}, error: (e) => fehl.push(e) });
+const ruhe2 = () => new Promise((r) => setImmediate(r));
+let p = sp.say("Hallo."); await ruhe2(); spiel.shift()(); assert.equal(await p, true);
+p = sp.say("Hallo."); await ruhe2(); sp.stop(); assert.equal(await p, false);
+assert.equal(await sp.say("kaputt"), false); assert.equal(fehl.length, 1);
+assert.equal(await sp.say(""), true);
+""")
+
+    def test_erkennen_fuer_aufgaben_sendet_nichts(self):
+        self.node(r"""
+const x = aufbau({ "/api/orb/stt": { text: " Bau die Seite " } }), rein = [];
+assert.equal(await x.chat.hear("blob", "audio/webm", (t) => rein.push(t)), true);
+assert.deepEqual([rein, x.pfade()], [["Bau die Seite"], ["/api/orb/stt"]]);
+x.api["/api/orb/stt"] = { text: "" };
+assert.equal(await x.chat.hear("blob", "audio/webm", (t) => rein.push(t)), false);
+assert.deepEqual([rein.length, x.texte.at(-1)], [1, ["sys", "<heardNothing>"]]);
+x.api["/api/orb/stt"] = { text: "Hallo" };
+assert.equal(await x.chat.hear("blob", "audio/webm"), true);
+assert.deepEqual(x.pfade().filter((p) => p === "/api/orb/ask").length, 1);
+""")
 
     def test_helfer(self):
         self.node(r"""
@@ -861,15 +1040,27 @@ class Seite(unittest.TestCase):
                          ['chat.answer(shownCard, "once", e.isTrusted))', 'chat.answer(shownCard, "deny", e.isTrusted))'])
         self.assertEqual(self.code.count('chat.answer('), 2)
         self.assertEqual(self.code.count("rec.start()"), 1)
-        self.assertEqual(self.code.count("getUserMedia"), 1)
+        self.assertEqual(self.code.count("getUserMedia({"), 1)
+        # Aufnahme nur über listen(): von Hand nach einem echten Klick, von selbst nur in follow() und nur in einer
+        # Sprachsitzung, die allein dieser Klick beginnt (talk.on = true)
+        self.assertEqual(re.findall(r"listen\((true|false)\)", self.code), ["true", "false"])
+        self.assertEqual(self.code.count("talk.on = true"), 1)
         mic = self.code[self.code.index('$("opMic").addEventListener("click"'):]
-        self.assertLess(mic.index("if (!e.isTrusted) return;"), mic.index("rec.start()"))
+        self.assertLess(mic.index("if (!e.isTrusted) return;"), mic.index("talk.on = true"))
+        self.assertLess(mic.index("talk.on = true"), mic.index("listen(false)"))
+        fol = self.code[self.code.index("function follow()"):self.code.index("const rec = createRecorder(")]
+        for bed in ("talk.on", '$("opFollow").checked', 'kind === "chat"', "!panel.hidden", "!doc.hidden", "!st.waiting",
+                    "!on.speaking", "!on.listening", "!st.busy", "!st.error"):
+            self.assertIn(bed, fol)
         self.assertNotIn(".click()", self.code)
         self.assertNotIn('$("opOnce").focus', self.code)
         # Das Mikrofon geht nie an einen Ausgang
         self.assertNotIn(".destination", self.code)
-        # Das Panel sperrt das Mikrofon weiter. Änderung nur mit ausdrücklicher Entscheidung, siehe micAllowed().
-        self.assertIn("microphone=()", (SRC / "admin/server.py").read_text(encoding="utf-8"))
+        # Mikrofon nur für das Panel selbst (Auftrag 010), Kamera und Ort bleiben gesperrt, keine fremden Frames
+        server = (SRC / "admin/server.py").read_text(encoding="utf-8")
+        self.assertIn('"microphone=(self), camera=(), geolocation=()"', server)
+        self.assertIn("frame-ancestors 'none'", server)
+        self.assertIn("script-src 'self';", server)
 
     def test_ids_und_texte_passen(self):
         ids = re.findall(r'id="([^"]+)"', self.html)

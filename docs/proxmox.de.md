@@ -1,8 +1,17 @@
 # NuOrb auf Proxmox VE (LXC)
 
-> **Für die Development Preview 0.7.8-dev.2** ein selbst angelegtes LXC verwenden und die Preview darin installieren, wie in
-> [INSTALL.de.md](../INSTALL.de.md#in-einem-bestehenden-lxc) beschrieben. Dieser Weg wurde praktisch erprobt. Skript und Template auf dieser
-> Seite installieren das **ältere Release v0.7.7**. Ihre Fassungen für die neue Generation wurden nicht auf einem echten Proxmox-Host erprobt.
+> **Development Preview 0.7.8-dev.3.** Skript und Template der Preview haben eine eigene Adresse mit der Version, nie
+> `latest`. Auf dem Proxmox-Host:
+>
+> ```bash
+> bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/nuorb-lxc.sh)" _ --coding --lang de
+> ```
+>
+> Das Template ist `nuorb-lxc-0.7.8-dev.3-amd64.tar.zst` auf der [Seite der Vorabversion](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3)
+> (in Abschnitt 3: `VER=0.7.8-dev.3` und diese Seite statt `releases/latest`). Es installiert beim ersten Start genau diese Preview.
+> **Update** eines Preview-CT: `update --release v0.7.8-dev.4` im CT, oder auf dem Host das Skript der neuen Preview mit `update`.
+> Ein einfaches `update` bleibt auf der installierten Preview. Alles andere auf dieser Seite gilt genauso. Die Befehle mit
+> `releases/latest` installieren das ältere Release v0.7.7.
 
 [English](proxmox.md) · [Installationsanleitung](../INSTALL.de.md)
 

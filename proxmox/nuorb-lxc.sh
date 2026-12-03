@@ -17,6 +17,9 @@
 #
 #   bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/latest/download/nuorb-lxc.sh)" _ update
 #
+# A development preview has its own address (never "latest"), for example:
+#   bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/nuorb-lxc.sh)"
+#
 # Options for scripted use (all optional, --help lists them): --yes, --ctid,
 # --hostname, --cores, --ram, --disk, --storage, --bridge, --ip, --gw, --vlan,
 # --lang, --llm, --ports, --coding, --registry.
@@ -508,8 +511,9 @@ cmd_update() {
     wait_network "$id"
   fi
   # Also refresh the tools of containers from before v0.7.8: their nuorb-setup-code and nuorb-reset-password
-  # look in the old folder only
-  if ! pct exec "$id" -- test -x /usr/local/bin/update || ! pct exec "$id" -- grep -q nuorb-state /usr/local/bin/nuorb-reset-password; then
+  # look in the old folder only, and their update would take a development preview back to an older release
+  if ! pct exec "$id" -- test -x /usr/local/bin/update || ! pct exec "$id" -- grep -q nuorb-state /usr/local/bin/nuorb-reset-password \
+     || ! pct exec "$id" -- grep -q NUORB_UPDATE_TOOL=2 /usr/local/bin/update; then
     setup_ct "$id"
   fi
   printf '\n## %s  update in %s\n' "$(date '+%F %T')" "$id" >> "$LOG"

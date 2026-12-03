@@ -133,6 +133,60 @@ class ReleaseDateien(unittest.TestCase):
         self.assertNotEqual(boese.returncode, 0)
         self.assertFalse((T / "i2.sh").exists())
 
+    def _heredoc(self, ziel: str) -> str:
+        assert PROXMOX is not None
+        text = (PROXMOX / "ct-setup.sh").read_text()
+        a = text.index(f"cat > {ziel} <<'EOF'\n") + len(f"cat > {ziel} <<'EOF'\n")
+        return text[a:text.index("\nEOF\n", a)] + "\n"
+
+    @unittest.skipUnless(PROXMOX, "proxmox/ nur im öffentlichen Repo")
+    def test_lxc_update_bleibt_bei_der_vorabversion(self):
+        """update im Container: eine Vorabversion bleibt ohne Angabe auf sich selbst und geht nie still auf ein (älteres) Release,
+        auch nicht über NUORB_RELEASE des Hosts (Skript von v0.7.7)."""
+        d = T / "lxcupd"
+        (d / "bin").mkdir(parents=True, exist_ok=True)
+        (d / "bin" / "id").write_text("#!/bin/sh\necho 0\n")
+        (d / "bin" / "apt-get").write_text('#!/bin/sh\necho APT; exit 7\n')   # hinter der Prüfung: hier anhalten
+        for f in ("id", "apt-get"):
+            (d / "bin" / f).chmod(0o755)
+        (d / "release.sh").write_text("")
+        upd = self._heredoc("/usr/local/bin/update").replace("/root/nuorb/.env", str(d / ".env")) \
+                                                     .replace("/usr/local/lib/nuorb/release.sh", str(d / "release.sh"))
+        (d / "update").write_text(upd)
+        self.assertIn("NUORB_UPDATE_TOOL=2", upd)
+        faelle = [("0.7.8-dev.2", {}, [], True), ("0.7.8-dev.2", {}, ["--coding"], True), ("dev-0123456789ab", {}, [], False),
+                  ("dev-0123456789ab", {}, ["--release", "v0.7.8-dev.3"], True), ("0.7.8-dev.2", {"NUORB_RELEASE": "v0.7.7"}, [], False),
+                  ("0.7.8-dev.2", {}, ["--release", "v0.7.7"], False), ("0.7.8-dev.2", {}, ["--release", "v0.7.8-dev.3"], True),
+                  ("0.7.8-dev.2", {"NUORB_RELEASE": "v0.7.8-dev.3"}, [], True), ("0.7.8-dev.2", {}, ["--switch-to-release"], True),
+                  ("0.7.7", {}, [], True), ("0.7.7", {}, ["--release", "v0.7.8-dev.3"], True),
+                  ("0.7.7", {}, ["--release", "v0.7.8;rm"], False), ("0.7.8-dev.2", {}, ["--release"], False)]
+        for jetzt, env, args, weiter in faelle:
+            (d / ".env").write_text(f"NUORB_VERSION={jetzt}\n")
+            e = {**os.environ, "PATH": f"{d / 'bin'}:{os.environ['PATH']}"}
+            e.pop("NUORB_RELEASE", None)
+            e.update(env)
+            r = subprocess.run(["bash", str(d / "update"), *args], env=e, capture_output=True, text=True, timeout=30)
+            self.assertEqual("APT" in r.stdout, weiter, (jetzt, env, args, r.stdout, r.stderr))
+            if weiter and "-dev." in jetzt and not env and args in ([], ["--coding"]):
+                self.assertIn("stays on it", r.stdout)   # bleibt auf der installierten Vorabversion
+            if not weiter:
+                self.assertNotEqual(r.returncode, 0)
+
+    @unittest.skipUnless(PROXMOX, "proxmox/ nur im öffentlichen Repo")
+    def test_lxc_erststart_nimmt_das_tag_des_templates_unverkuerzt(self):
+        """Template einer Vorabversion: v0.7.8-dev.3 bleibt v0.7.8-dev.3 (früher wurde daraus v0.7.8.3), Ungültiges bricht ab."""
+        fb = self._heredoc("/usr/local/sbin/nuorb-firstboot")
+        a, b = fb.index("TAG=\"\"\n"), fb.index('nuorb_fetch_install "$TAG"')
+        block = fb[a:b]
+        for inhalt, erwartet in (("v0.7.8-dev.3\n", "TAG=v0.7.8-dev.3"), ("v0.7.7\n", "TAG=v0.7.7"), ("", "TAG=v9.9.9"),
+                                 ("v0.7.8-dev.3; rm -rf /\n", "FAILED"), ("latest\n", "FAILED")):
+            f = T / "release-tpl"
+            f.write_text(inhalt)
+            skript = ('failed() { echo FAILED; exit 1; }; nuorb_release_latest() { echo v9.9.9; }; '
+                      + block.replace("/etc/nuorb/release", str(f)) + 'echo "TAG=$TAG"')
+            r = subprocess.run(["bash", "-c", skript], capture_output=True, text=True, timeout=30)
+            self.assertIn(erwartet, r.stdout, (inhalt, r.stdout, r.stderr))
+
     @unittest.skipUnless(PROXMOX, "proxmox/ nur im öffentlichen Repo")
     def test_proxmox_host_skript(self):
         assert PROXMOX is not None
@@ -440,6 +494,25 @@ class SicherungUndRueckkehr(unittest.TestCase):
         self.assertIn("ASIDE", log)          # beiseitegelegt, nicht gelöscht: das nächste Update migriert neu
         self.assertNotIn("RESTORE-STATE", log)
         self.assertNotIn("volume rm", log)
+
+    def test_rueckkehr_ohne_zustandskopie_einer_neueren_version_laesst_zustand(self):
+        """v0.7.8-dev.3: Der Einzeiler von v0.7.7 über einer Vorabversion sichert nur die Daten (sein Installer kennt das
+        Zustands-Volume nicht). Der Rückweg darf den Zustand dieser Version dann nicht beiseitelegen: Anmeldung, Geräte und
+        Heim-CA gingen sonst verloren (lokal nachgestellt)."""
+        for version in ("0.7.8-dev.3", "0.7.8", "0.7.9", "dev-0123456789ab", "1.0.0"):
+            (self.d / ".env").write_text(f"NUORB_VERSION={version}\nNUORB_LANG=de\n")
+            for b in (self.d / "backups").glob("*") if (self.d / "backups").exists() else []:
+                shutil.rmtree(b)
+            self.log.write_text("")
+            self.lauf("FAKE_NO_STATE=1; export FAKE_NO_STATE; backup_before_update")
+            r = self.lauf("rollback")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            log = self.log.read_text()
+            self.assertNotIn("ASIDE", log, version)
+            self.assertNotIn("RESTORE-STATE", log, version)
+            self.assertIn("state stays", r.stdout + r.stderr, version)
+        for version in ("0.7.7", "0.7.1", ""):
+            self.assertNotEqual(self.lauf(f'state_era "{version}"').returncode, 0, version)
 
     def test_neuinstallation_mit_alten_volumes_meldet_sie(self):
         (self.d / ".env").unlink()

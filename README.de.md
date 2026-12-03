@@ -78,15 +78,13 @@ Du brauchst einen Linux-Rechner (amd64) mit Docker 28 oder neuer, etwa 8 GB frei
 Sprachmodelle, zum Beispiel [Ollama](https://ollama.com). Alle Voraussetzungen und weiteren Wege: [INSTALL.de.md](INSTALL.de.md).
 
 ```bash
-git clone https://github.com/Anarki-LNX/nuorb.git nuorb-src
-cd nuorb-src
-git checkout ad4f916
-./install.sh --source docker --image-version 0.7.8-dev.2 --registry dockerhub --coding --lang de
+curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/install.sh | bash -s -- --coding --lang de
 ```
 
-`ad4f916` ist der Commit, aus dem die Preview-Images gebaut wurden. Der Befehl installiert die veröffentlichten Images
-`anarkilnx/nuorb*:0.7.8-dev.2` und nie das ältere `latest`. Mit einer aktuellen [GitHub-CLI](INSTALL.de.md#3-herkunft-der-images-prüfen)
-prüft der Installer die kryptografische Herkunft jedes Images. Am Ende zeigt er die Adresse des Admin-Panels und einen Einrichtungscode.
+Die Adresse nennt die Version: Der Befehl installiert die Preview `0.7.8-dev.3` und nie das ältere `latest`. Er prüft jede Datei
+und mit einer aktuellen [GitHub-CLI](INSTALL.de.md#3-herkunft-der-images-prüfen) die kryptografische Herkunft jedes Images. Am
+Ende zeigt er die Adresse des Admin-Panels und einen Einrichtungscode. Auf Proxmox VE legt ein Befehl auf dem Host ein komplettes
+LXC an: [INSTALL.de.md](INSTALL.de.md#proxmox-skript).
 
 ## Belegt, mit Quellen
 

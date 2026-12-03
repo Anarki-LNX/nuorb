@@ -92,9 +92,14 @@ jobs:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
           # release-files.yml may create the draft at the same time
+          # A tag with a suffix (v0.7.8-dev.3) is a development preview: always a prerelease, never "latest"
+          pre=(); case "$TAG" in *-*) pre=(--prerelease --latest=false) ;; esac
           gh release view "$TAG" >/dev/null 2>&1 \
-            || gh release create "$TAG" --draft --verify-tag --title "NuOrb $TAG" --notes "Release notes follow." \
+            || gh release create "$TAG" --draft "${pre[@]}" --verify-tag --title "NuOrb $TAG" --notes "Release notes follow." \
             || gh release view "$TAG" >/dev/null
+          if [ "${#pre[@]}" -gt 0 ] && [ "$(gh release view "$TAG" --json isPrerelease -q .isPrerelease)" != true ]; then
+            echo "::error::$TAG must be a prerelease"; exit 1
+          fi
           gh release upload "$TAG" --clobber \
             "dist/nuorb-lxc-${VERSION}-amd64.tar.zst" \
             "dist/nuorb-lxc-${VERSION}-amd64.tar.zst.sha256" \
