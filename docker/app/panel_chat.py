@@ -28,6 +28,11 @@ bekommen hat. Der Schlüssel dafür ist aus dem internen Token abgeleitet, Stopp
   POST /api/orb/runs/{id}/approval   {ticket, choice: once|deny, request_id, execution_generation, approval_ticket}
   POST /api/orb/tts                  {text}
   POST /api/orb/stt                  Aufnahme als Körper (audio/webm, audio/ogg, audio/mp4)
+
+Sprache (Auftrag 010): Die Aufnahme wird hier geprüft, bevor sie die Spracherkennung erreicht. Anfang der Datei passend zum
+angegebenen Format, Dekodieren mit genau diesem Format und nur über Pipes (ffmpeg ohne Datei- und Netzzugriff), höchstens
+REC_S Sekunden, eine Aufnahme je Anmeldung und STT_PER_MIN je Minute. Weiter geht nur das dekodierte Signal als WAV. Nichts
+davon wird gespeichert oder protokolliert, auch der erkannte Text nicht.
 """
 from __future__ import annotations
 
@@ -37,6 +42,8 @@ import hashlib
 import hmac
 import json
 import re
+import shutil
+import struct
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from pathlib import Path
@@ -59,7 +66,12 @@ TICKET_HEADER = "x-nuorb-ticket"
 MAX_JSON = 32 << 10            # Körper der JSON-Anfragen
 MAX_TEXT = 4000                # Zeichen je Nachricht
 MAX_SPEAK = 600                # wie speakable() der Oberfläche
-MAX_AUDIO_IN = 4 << 20         # Aufnahme (höchstens 30 s, Opus oder AAC)
+MAX_AUDIO_IN = 2 << 20         # Aufnahme (30 s Opus oder AAC brauchen höchstens etwa 1 MB)
+REC_S = 32.0                   # längste Aufnahme. Der Browser hört nach 30 s auf.
+RATE = 16000                   # dekodiert: 16 kHz, mono, 16 Bit, wie die Spracherkennung es braucht
+MIN_S = 0.25                   # kürzer ist keine Sprache, dann gar nicht erst erkennen
+DECODE_S = 15.0                # Zeit für ffmpeg
+STT_PER_MIN = 20               # Aufnahmen je Anmeldung und Minute
 MAX_AUDIO_OUT = 12 << 20       # WAV-Antwort der Sprachausgabe
 MAX_ANSWER = 1 << 20           # JSON-Antworten der Oberfläche
 MAX_LINE = 256 << 10           # eine Zeile im Ereignisstrom
@@ -70,6 +82,12 @@ TICK_S = 5.0                   # so oft prüft ein wartender Strom die Anmeldung
 STREAMS_PER_SESSION, STREAMS_TOTAL, MEDIA_TOTAL = 2, 4, 4
 
 AUDIO_IN = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a"}
+# Format -> (Demuxer für ffmpeg, Prüfung des Dateianfangs). Erkannt wird nur, was zum angegebenen Format passt.
+DEMUX: dict[str, tuple[str, Callable[[bytes], bool]]] = {
+    "audio/webm": ("matroska", lambda b: b[:4] == b"\x1aE\xdf\xa3"),
+    "audio/ogg": ("ogg", lambda b: b[:4] == b"OggS"),
+    "audio/mp4": ("mov", lambda b: b[4:8] == b"ftyp"),
+}
 END_EVENTS = {"run.completed", "run.failed", "run.cancelled", "run.interrupted"}
 # Ereignis -> Felder, die der Browser bekommt. approval.request geht bis auf den Schlüssel der Karte (pattern_key)
 # vollständig durch (volle Anzeige), alles Unbekannte gar nicht. Gedankentexte (reasoning.available) werden nicht
@@ -117,6 +135,8 @@ class Bridge:
         self.transport, self.tr = transport, tr
         self.streams: dict[str, int] = {}
         self.media = 0
+        self.hearing: set[str] = set()                 # Anmeldungen mit laufender Erkennung
+        self.heard: dict[str, list[float]] = {}        # Zeitpunkte der Aufnahmen je Anmeldung (letzte Minute)
 
     # ---------------- Token und Belege
     def token(self) -> str:
@@ -212,6 +232,63 @@ class Bridge:
             yield
         finally:
             self.media -= 1
+
+    # ---------------- Sprache
+    @contextlib.contextmanager
+    def stt_slot(self, owner: str, now: Callable[[], float] = time.monotonic):
+        """Eine Erkennung je Anmeldung zur Zeit und höchstens STT_PER_MIN je Minute."""
+        t = now()
+        for k in [k for k, v in self.heard.items() if not v or v[-1] < t - 60]:
+            self.heard.pop(k)
+        if owner in self.hearing:
+            raise BridgeError(429, "busy", self.tr("Die letzte Aufnahme wird noch erkannt.", "The last recording is still being recognized."))
+        times = [x for x in self.heard.get(owner, []) if x >= t - 60]
+        if len(times) >= STT_PER_MIN:
+            raise BridgeError(429, "busy", self.tr("Zu viele Aufnahmen in kurzer Zeit. Bitte kurz warten.",
+                                                   "Too many recordings in a short time. Please wait a moment."))
+        self.heard[owner] = [*times, t]
+        self.hearing.add(owner)
+        try:
+            yield
+        finally:
+            self.hearing.discard(owner)
+
+    async def decode(self, blob: bytes, kind: str) -> bytes:
+        """Aufnahme -> 16-kHz-Mono-PCM. Nur das angegebene Format, nur Pipes, höchstens REC_S Sekunden."""
+        bad = BridgeError(400, "bad_audio", self.tr("Die Aufnahme ist beschädigt oder kein unterstütztes Audio.",
+                                                    "The recording is damaged or not supported audio."))
+        demux, looks = DEMUX[kind]
+        if len(blob) < 16 or not looks(blob):
+            raise bad
+        exe = shutil.which("ffmpeg")
+        if not exe:
+            raise BridgeError(503, "no_decoder", self.tr("Spracherkennung nicht verfügbar.", "Speech recognition not available."))
+        cmd = [exe, "-hide_banner", "-nostats", "-loglevel", "error", "-protocol_whitelist", "pipe", "-f", demux,
+               "-i", "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn", "-t", f"{REC_S + 1:.1f}", "-ac", "1", "-ar", str(RATE),
+               "-f", "s16le", "-threads", "1", "pipe:1"]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+        try:
+            pcm, _ = await asyncio.wait_for(proc.communicate(blob), DECODE_S)
+        except (TimeoutError, asyncio.TimeoutError):
+            raise bad from None
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with anyio.CancelScope(shield=True):
+                    await proc.wait()
+        if proc.returncode != 0 or len(pcm) < 2:
+            raise bad
+        if len(pcm) > REC_S * RATE * 2:
+            raise BridgeError(413, "too_long", self.tr(f"Aufnahme zu lang (höchstens {REC_S:.0f} Sekunden).",
+                                                       f"Recording too long (at most {REC_S:.0f} seconds)."))
+        return pcm[:len(pcm) // 2 * 2]
+
+    @staticmethod
+    def wav(pcm: bytes) -> bytes:
+        return b"RIFF" + struct.pack("<I4s4sIHHIIHH4sI", 36 + len(pcm), b"WAVE", b"fmt ", 16, 1, 1, RATE, RATE * 2, 2, 16,
+                                     b"data", len(pcm)) + pcm
 
     # ---------------- Ereignisstrom
     def stream_free(self, owner: str) -> bool:
@@ -478,9 +555,13 @@ def routes(br: Bridge, owner_of: Callable[[Request], str | None], alive: Callabl
         kind = request.headers.get("content-type", "").split(";")[0].strip().lower()
         if kind not in AUDIO_IN:
             raise BridgeError(415, "bad_audio", tr("Dieses Audioformat wird nicht unterstützt.", "This audio format is not supported."))
-        with br.media_slot():
+        with br.stt_slot(owner), br.media_slot():
             blob = await read(request, MAX_AUDIO_IN)
-            d = await br.json("POST", "/api/stt", total=40, files={"audio": (f"aufnahme.{AUDIO_IN[kind]}", blob, kind)})
+            pcm = await br.decode(blob, kind)
+            del blob                                         # die Aufnahme selbst wird nirgends aufgehoben
+            if len(pcm) < MIN_S * RATE * 2:
+                return {"text": ""}
+            d = await br.json("POST", "/api/stt", total=40, files={"audio": ("aufnahme.wav", br.wav(pcm), "audio/wav")})
         return {"text": br.clean(d.get("text"), MAX_TEXT)}
 
     return [

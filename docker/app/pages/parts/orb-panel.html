@@ -7,6 +7,7 @@
     <header class="op-head">
       <h2 id="opTitle" class="op-title" data-t="name">NuOrb</h2>
       <p id="opLink" class="op-link" hidden><span class="dot" aria-hidden="true"></span><span id="opLinkText"></span></p>
+      <p id="opRec" class="op-rec" hidden><span class="dot" aria-hidden="true"></span><span data-t="rec">Microphone on</span></p>
       <div class="op-tools">
         <button id="opNew" class="btn ghost small" type="button" data-t="new">New conversation</button>
         <button id="opSize" class="btn ghost small" type="button"></button>
@@ -77,6 +78,7 @@
       <div class="op-foot">
         <p id="opKindNote"></p>
         <label class="op-check"><input id="opRead" type="checkbox"> <span data-t="read">Read answers aloud</span></label>
+        <label id="opFollowRow" class="op-check" hidden><input id="opFollow" type="checkbox"> <span data-t="follow">Keep listening after the answer</span></label>
         <p id="opMicNote"></p>
       </div>
     </form>

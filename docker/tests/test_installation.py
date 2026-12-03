@@ -161,6 +161,24 @@ class CodingWahl(Basis):
         self.schreibe_env("NUORB_VERSION=0.7.7")
         self.assertIn("WEITER", self.lauf('SOURCE=""; preflight; echo WEITER').stdout)
 
+    def test_vorabversion_nur_ausdruecklich_auf_gleiche_oder_neuere(self):
+        """v0.7.8-dev.3: Update von Vorabversion auf Vorabversion nur mit ausdrücklichem Tag, nie zurück, nie still auf ein Release."""
+        faelle = [("0.7.8-dev.2", "v0.7.8-dev.3", True), ("0.7.8-dev.2", "v0.7.8-dev.2", True), ("0.7.8-dev.2", "v0.7.8-dev.10", True),
+                  ("0.7.8-dev.9", "v0.7.9-dev.1", True), ("0.7.7", "v0.7.8-dev.3", True),
+                  ("0.7.8-dev.3", "v0.7.8-dev.2", False), ("0.7.8-dev.3", "v0.7.7-dev.9", False), ("0.7.8-dev.3", "v0.7.7", False),
+                  ("0.7.8-dev.3", "v0.7.8", False), ("0.7.8-dev.3", "", False), ("dev-0123456789ab", "v0.7.8-dev.3", False),
+                  ("0.7.8-dev.3", "v0.7.8-dev.4x", False)]
+        for jetzt, ziel, erlaubt in faelle:
+            self.schreibe_env(f"NUORB_VERSION={jetzt}")
+            vorher = self.stand()
+            r = self.lauf(f'SOURCE=""; RELEASE="{ziel}"; preflight; echo WEITER')
+            self.assertEqual("WEITER" in r.stdout, erlaubt, (jetzt, ziel, r.stderr))
+            self.assertEqual(self.stand(), vorher)
+            if not erlaubt:
+                self.assertIn("Nothing was changed", r.stderr)
+                rueck = ziel.startswith("v0.7") and "-dev." in ziel and ziel[-1].isdigit() and "-dev." in jetzt
+                self.assertIn("--rollback" if rueck else "--switch-to-release", r.stderr, (jetzt, ziel))
+
 
 class Dateien(Basis):
     def test_fehlt_eine_datei_bleibt_die_alte_installation(self):

@@ -375,15 +375,33 @@ class Sandbox(Basis):
                 n += f"NUORB_RUN={kennung}".encode() in (d / "environ").read_bytes().split(b"\0")
         return n
 
+    @staticmethod
+    def befehle(kennung: str) -> list[str]:
+        """Befehlszeilen der lebenden Prozesse mit dieser Kennung, sortiert."""
+        out = []
+        for d in Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError):
+                if f"NUORB_RUN={kennung}".encode() in (d / "environ").read_bytes().split(b"\0"):
+                    out.append((d / "cmdline").read_bytes().rstrip(b"\0").replace(b"\0", b" ").decode())
+        return sorted(out)
+
+    def bis_da(self, kennung: str, *soll: str) -> None:
+        """Wartet, bis genau diese Befehle die Kennung tragen. Auftrag 011: Beim Abspalten (setsid -f) trägt zuerst der
+        Elternprozess die Kennung, dann ist sie für Bruchteile einer Millisekunde bei keinem lesbar, dann beim Kind.
+        Wer den ersten Fund schon als Ausgangslage nimmt, prüft eine Zwischenstufe (CI-Fehler vom 2026-12-02)."""
+        ende = time.monotonic() + 10
+        while self.befehle(kennung) != sorted(soll) and time.monotonic() < ende:
+            time.sleep(0.01)
+        self.assertEqual(self.befehle(kennung), sorted(soll))
+
     def test_nur_prozesse_mit_dieser_kennung(self):
         mein, anderer = self.neu(), self.neu()
         env = Entfernt()
         self.m._remotes[mein] = [env]
-        self.start_mit(mein, "trap '' TERM HUP; setsid -f sleep 61; sleep 62; sleep 63")
+        befehl = "trap '' TERM HUP; setsid -f sleep 61; sleep 62; sleep 63"
+        self.start_mit(mein, befehl)
         fremd, ohne = self.start_mit(anderer, "sleep 64; true"), self.start_mit(None, "sleep 65; true")
-        ende = time.monotonic() + 10
-        while self.traeger(mein) < 3 and time.monotonic() < ende:     # Shell, sleep und das mit setsid abgekoppelte
-            time.sleep(0.05)
+        self.bis_da(mein, "sh -c " + befehl, "sleep 61", "sleep 62")     # Shell, sleep und das mit setsid abgekoppelte
         self.assertEqual(self.traeger(mein), 3)
         self.settle(token=mein)
         self.assertEqual(self.traeger(mein), 0)
@@ -395,12 +413,42 @@ class Sandbox(Basis):
         mein, anderer = self.neu(), self.neu()
         self.start_mit(mein, "setsid -f sleep 66")
         fremd = self.start_mit(anderer, "sleep 67; true")
-        ende = time.monotonic() + 10
-        while self.traeger(mein) < 1 and time.monotonic() < ende:
-            time.sleep(0.05)
-        self.assertGreaterEqual(self.traeger(mein), 1)
+        self.bis_da(mein, "sleep 66")                                  # nur noch der abgekoppelte, die Übergabe ist vorbei
+        self.assertEqual(self.traeger(mein), 1)
         self.settle(token=mein)
         self.assertEqual((self.traeger(mein), fremd.poll()), (0, None))
+
+    # ---- Auftrag 011: Ausgangslage erst nach der Übergabe
+    def test_zwischenstufe_beim_abspalten_ist_keine_ausgangslage(self):
+        """Der Elternprozess trägt die Kennung eine Weile, dann übergibt er an ein abgekoppeltes Kind und endet. bis_da darf
+        erst zurückkehren, wenn die Übergabe vorbei ist. Der alte Weg (erster Fund genügt) kehrte sofort mit dem Elternprozess zurück."""
+        kennung = self.neu()
+        p = self.start_mit(kennung, "sleep 0.4; setsid -f sleep 69")
+        ende = time.monotonic() + 10
+        while self.traeger(kennung) < 1 and time.monotonic() < ende:
+            time.sleep(0.01)
+        erst = self.befehle(kennung)
+        self.assertIn("sh -c sleep 0.4; setsid -f sleep 69", erst, "der erste Fund ist die Zwischenstufe")
+        self.assertNotIn("sleep 69", erst)
+        self.assertIsNone(p.poll())
+        self.bis_da(kennung, "sleep 69")
+        self.assertIsNotNone(p.poll())
+        for _ in range(20):                                               # danach stabil
+            self.assertEqual(self.befehle(kennung), ["sleep 69"])
+
+    def test_belastung_sweep_waehrend_der_uebergabe(self):
+        """Das Produkt darf mitten in einer Übergabe nie „bewiesen nichts mehr da“ melden, solange danach noch ein Träger lebt."""
+        self.im_prozess()
+        for i in range(100):
+            kennung = self.neu()
+            p = self.start_mit(kennung, "setsid -f sleep 70")
+            time.sleep((i % 15) * 0.0001)                                 # verschiedene Stellen der Übergabe treffen
+            n, sicher = self.m.sweep(f"{self.m.MARK}={kennung}")
+            p.wait(10)
+            if sicher:
+                time.sleep(0.02)
+                self.assertEqual(self.befehle(kennung), [], f"Durchgang {i}: bewiesen, aber es lebt noch einer ({n} Funde)")
+            self.aufraeumen(kennung)
 
     # ---- Auftrag 007A.1: Eine leere Prozessabfrage allein ist kein Beweis
     def uebergabe(self, kennung: str) -> subprocess.Popen:
@@ -426,10 +474,7 @@ class Sandbox(Basis):
         p.stdin.write(b"los\n")
         p.stdin.close()
         p.wait(10)
-        ende = time.monotonic() + 10
-        while self.traeger(kennung) < 1 and time.monotonic() < ende:     # das Kind lebt, der Elternprozess ist weg
-            time.sleep(0.01)
-        self.assertGreaterEqual(self.traeger(kennung), 1)
+        self.bis_da(kennung, "sleep 68")                               # das Kind lebt, der Elternprozess ist weg
 
     def test_kind_entsteht_zwischen_prozessliste_und_pruefung(self):
         """Der nachgewiesene Ablauf, fest gesteuert: Die Liste kennt nur den Elternprozess. Vor der Prüfung spaltet er

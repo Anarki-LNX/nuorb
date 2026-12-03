@@ -68,9 +68,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # A tag with a suffix (v0.7.8-dev.3) is a development preview: always a prerelease, never "latest"
+          pre=(); case "$TAG" in *-*) pre=(--prerelease --latest=false) ;; esac
           gh release view "$TAG" >/dev/null 2>&1 \
-            || gh release create "$TAG" --draft --verify-tag --title "NuOrb $TAG" --notes "Release notes follow." \
+            || gh release create "$TAG" --draft "${pre[@]}" --verify-tag --title "NuOrb $TAG" --notes "Release notes follow." \
             || gh release view "$TAG" >/dev/null
+          if [ "${#pre[@]}" -gt 0 ] && [ "$(gh release view "$TAG" --json isPrerelease -q .isPrerelease)" != true ]; then
+            echo "::error::$TAG must be a prerelease"; exit 1
+          fi
           cd dist
           gh release upload "$TAG" --clobber install.sh nuorb-lxc.sh ct-setup.sh compose.yaml env.example README.md nuorb-update-run \
             compose.sandbox.yaml uds-relay.py ssh_config.nuorb-sandbox.conf allowlist.txt SHA256SUMS
