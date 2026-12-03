@@ -3,7 +3,7 @@
 [English](guide.md) · [README](../README.de.md) · [Installation](../INSTALL.de.md)
 
 Diese Anleitung beginnt dort, wo die Installation endet: Das Admin-Panel ist offen, und du hast den Einrichtungscode. Sie beschreibt
-die **Development Preview 0.7.8-dev.3**. Was praktisch erprobt und was noch experimentell ist: [STATUS.de.md](../STATUS.de.md).
+**NuOrb v0.7.8**. Was praktisch erprobt und was noch experimentell ist: [STATUS.de.md](../STATUS.de.md).
 
 **Inhalt:** [Ersteinrichtung](#ersteinrichtung) · [Das Admin-Panel](#das-admin-panel) · [Lokale Modelle](#lokale-modelle) ·
 [Externe Modelle](#externe-modelle) · [Modellrouting](#modellrouting) · [Sprache](#sprache) · [Gespräche und Aufgaben](#gespräche-und-aufgaben) ·
@@ -79,7 +79,7 @@ mindestens 65536 Kontext laden, **bevor** NuOrb fragt.
 
 In der Einrichtung für diese Server „OpenAI-kompatibel“ wählen, die Adresse mit Port und ohne `/v1` eintragen und den API-Schlüssel,
 falls der Server einen verlangt. Ollama, llama.cpp, vLLM (CPU-Image) und LM Studio wurden mit früheren Versionen von NuOrb getestet.
-Die Preview wurde praktisch mit Ollama und einem lokalen Qwen-Modell erprobt.
+NuOrb v0.7.8 wurde praktisch mit Ollama und einem lokalen Qwen-Modell erprobt.
 
 ## Externe Modelle
 
@@ -113,7 +113,7 @@ an diese Anbieter gehen. Einen automatischen Wechsel zu einem Cloud-Modell gibt 
 - Die Sprachmodelle (etwa 530 MB) werden nach der Installation einmal geladen. Die Einrichtung zeigt den Fortschritt.
 - **Antworten vorlesen** ist ein Schalter in der großen Orb-Ansicht. Die Antworten spricht dein Server, abgespielt werden sie im Browser.
 - **Mit NuOrb sprechen** geht in der Sprachoberfläche (`https://<server>:8443`) und in der App. Im Admin-Panel nach einem Klick auf das Mikrofon im Orb-Panel (experimentell).
-  Mit der Preview wurde die Spracherkennung auf dem Server geprüft, die Aufnahme in der Sprachoberfläche aber nicht erneut erprobt.
+  Mit der neuen Generation wurde die Spracherkennung auf dem Server geprüft, die Aufnahme in der Sprachoberfläche aber nicht erneut erprobt.
 
 ## Gespräche und Aufgaben
 

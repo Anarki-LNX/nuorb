@@ -2,7 +2,7 @@
 
 [Deutsch](architecture.de.md) · [README](../README.md) · [Security](../SECURITY.md)
 
-This page describes the **Development Preview 0.7.8-dev.3** with coding switched on. NuOrb follows one idea: **one dependable
+This page describes **NuOrb v0.7.8** with coding switched on. NuOrb follows one idea: **one dependable
 agent** that you run on your own hardware, with rules that are enforced outside the language model.
 
 ## Overview

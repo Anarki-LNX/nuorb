@@ -2,7 +2,7 @@
 
 [English](architecture.md) · [README](../README.de.md) · [Sicherheit](../SECURITY.md)
 
-Diese Seite beschreibt die **Development Preview 0.7.8-dev.3** mit eingeschaltetem Coding. NuOrb folgt einer Idee: **ein
+Diese Seite beschreibt **NuOrb v0.7.8** mit eingeschaltetem Coding. NuOrb folgt einer Idee: **ein
 verlässlicher Agent** auf deiner eigenen Hardware, mit Regeln, die außerhalb des Sprachmodells durchgesetzt werden.
 
 ## Überblick

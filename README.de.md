@@ -9,17 +9,17 @@ Ein persönlicher Open-Source-KI-Assistent, den du selbst betreibst.</p>
 
 <p align="center"><strong><em>Mit Anspruch gebaut. Mit Sorgfalt geprüft.</em></strong></p>
 
-<p align="center"><a href="https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3"><img src="https://img.shields.io/badge/Neu_ver%C3%B6ffentlicht-v0.7.8--dev.3_Development_Preview-ff9f43?style=for-the-badge&labelColor=0d1b24" alt="Neu veröffentlicht: v0.7.8-dev.3 Development Preview"></a></p>
+<p align="center"><a href="https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8"><img src="https://img.shields.io/badge/Neu-NuOrb_v0.7.8_stabil-ff9f43?style=for-the-badge&labelColor=0d1b24" alt="Neu: NuOrb v0.7.8, stabil"></a></p>
 
 <p align="center">
-  <a href="docs/quality.de.md#automatisierte-tests"><img src="https://img.shields.io/badge/Unit--Tests-2125_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2125 Unit-Tests bestanden"></a>
+  <a href="docs/quality.de.md#automatisierte-tests"><img src="https://img.shields.io/badge/Unit--Tests-2129_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2129 Unit-Tests bestanden"></a>
   <a href="docs/quality.de.md#sandbox--und-sicherheitslauf"><img src="https://img.shields.io/badge/Sandbox_%26_Sicherheit-603_Pr%C3%BCfungen_bestanden-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="603 Sandbox- und Sicherheitsprüfungen bestanden"></a>
   <a href="docs/quality.de.md#veröffentlichte-images"><img src="https://img.shields.io/badge/Image--Pr%C3%BCfung-56%2F56-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="56 von 56 Image-Prüfungen"></a>
   <a href="INSTALL.de.md#3-herkunft-der-images-prüfen"><img src="https://img.shields.io/badge/Image--Herkunft-verifiziert-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="Image-Herkunft verifiziert"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/Lizenz-MIT-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="MIT-Lizenz"></a>
 </p>
 
-<p align="center"><sub>Development Preview 0.7.8-dev.3, Commit <code>f3b5fa3</code>. Quellen, Testläufe und bekannte Grenzen: <a href="docs/quality.de.md">Qualitätsbericht</a>.</sub></p>
+<p align="center"><sub>NuOrb v0.7.8, Tag <code>v0.7.8</code>. Quellen, Testläufe und bekannte Grenzen: <a href="docs/quality.de.md">Qualitätsbericht</a>.</sub></p>
 
 <p align="center">
   <a href="INSTALL.de.md">Installation</a> ·
@@ -30,10 +30,9 @@ Ein persönlicher Open-Source-KI-Assistent, den du selbst betreibst.</p>
   <a href="README.md">English</a>
 </p>
 
-> **Neu: [Development Preview v0.7.8-dev.3](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3)**, mit einem Befehl installierbar, mit Spracheingabe im Admin-Panel.
-> Öffentliche Testversion für amd64, auf GitHub eine Vorabversion, kein Release. Sie ist die hier gezeigte Version, und die
-> Installationsbefehle unten verwenden sie. Das stabile Release bleibt v0.7.7, ältere Releases bleiben auf der
-> [Release-Seite](https://github.com/Anarki-LNX/nuorb/releases).
+> **Neu: [NuOrb v0.7.8](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8)**, das erste stabile Release der neuen Generation, mit einem Befehl installierbar.
+> Nur als Neuinstallation und nur für amd64. Ältere Installationen (bis v0.7.7) werden nicht aktualisiert, frühere Releases
+> bleiben auf der [Release-Seite](https://github.com/Anarki-LNX/nuorb/releases).
 
 ## Ein neuer Ansatz für persönliche Intelligenz
 
@@ -51,7 +50,7 @@ Mehr als ein Chatbot. Mehr als ein Sprachassistent. Deine persönliche KI, nach 
 <p align="center">
   <a href="docs/media/orb-speaking-de.mp4"><img src="docs/media/orb-speaking.webp" width="720" alt="Der Orb, während NuOrb eine Antwort vorliest"></a><br>
   <sub>Der Orb folgt der Stimme, die wirklich abgespielt wird. <a href="docs/media/orb-speaking-de.mp4">Die Aufnahme mit Ton ansehen</a>,
-  entstanden auf einer echten Installation der Preview mit einem lokalen Sprachmodell, in Echtzeit.</sub>
+  entstanden auf einer echten Installation einer Vorabversion von 0.7.8 mit einem lokalen Sprachmodell, in Echtzeit.</sub>
 </p>
 
 | | |
@@ -76,33 +75,33 @@ Mehr als ein Chatbot. Mehr als ein Sprachassistent. Deine persönliche KI, nach 
 
 Was davon praktisch erprobt, was experimentell und was geplant ist: [STATUS.de.md](STATUS.de.md).
 
-## Die Preview installieren
+## Installieren
 
 Du brauchst einen Linux-Rechner (amd64) mit Docker 28 oder neuer, etwa 8 GB freien Speicher und einen Server für
 Sprachmodelle, zum Beispiel [Ollama](https://ollama.com). Alle Voraussetzungen und weiteren Wege: [INSTALL.de.md](INSTALL.de.md).
 
 ```bash
-curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/install.sh | bash -s -- --coding --lang de
+curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8/install.sh | bash -s -- --coding --lang de
 ```
 
-Die Adresse nennt die Version: Der Befehl installiert die Preview `0.7.8-dev.3` und nie das ältere `latest`. Er prüft jede Datei
-und mit einer aktuellen [GitHub-CLI](INSTALL.de.md#3-herkunft-der-images-prüfen) die kryptografische Herkunft jedes Images. Am
-Ende zeigt er die Adresse des Admin-Panels und einen Einrichtungscode. Auf Proxmox VE legt ein Befehl auf dem Host ein komplettes
-LXC an: [INSTALL.de.md](INSTALL.de.md#proxmox-skript).
+Die Adresse nennt die Version: Der Befehl installiert NuOrb `v0.7.8`. Er prüft jede Datei und mit einer aktuellen
+[GitHub-CLI](INSTALL.de.md#3-herkunft-der-images-prüfen) die kryptografische Herkunft jedes Images. Am Ende zeigt er die Adresse
+des Admin-Panels und einen Einrichtungscode. Auf Proxmox VE legt ein Befehl auf dem Host ein komplettes LXC an
+([INSTALL.de.md](INSTALL.de.md#proxmox-skript), auf einem echten Proxmox-Host getestet).
 
 ## Belegt, mit Quellen
 
-Die Preview-Images hat [dieser Lauf](https://github.com/Anarki-LNX/nuorb/actions/runs/47067968441) aus dem Tag `v0.7.8-dev.3` (Commit `f3b5fa3`) gebaut und veröffentlicht.
+Die Images von v0.7.8 hat [dieser Lauf](https://github.com/Anarki-LNX/nuorb/actions/runs/47106859740) aus dem Tag `v0.7.8` (Commit `5649b8e`) gebaut und veröffentlicht.
 Bei jeder Installation unten hat der Installer ihre Herkunft kryptografisch geprüft.
 
 | Prüfung | Ergebnis |
 |---|---|
-| Automatisierte Tests ([Lauf](https://github.com/Anarki-LNX/nuorb/actions/runs/47065619241), `f3b5fa3`) | 2125 bestanden |
-| Sandbox- und Sicherheitsprüfungen (lokaler Testaufbau, derselbe Produktcode) | 603 bestanden |
+| Automatisierte Tests ([Lauf](https://github.com/Anarki-LNX/nuorb/actions/runs/47103125033), `5649b8e`) | 2129 bestanden |
+| Sandbox- und Sicherheitsprüfungen (lokaler Testaufbau, Release-Stand) | 603 bestanden |
 | Veröffentlichte Images von außen geprüft (Digests, Plattform, Herkunft) | 56 von 56 Prüfungen |
-| Neuinstallation mit dem Einzeiler, aus der GitHub Container Registry und von Docker Hub | je 9 von 9 |
-| Update von 0.7.8-dev.2 mit allen Daten, Rückweg und erneutes Update | 14 von 14 |
-| Proxmox-Skript und -Template | **noch nicht auf einem echten Proxmox-Host getestet** |
+| Neuinstallation aus der GitHub Container Registry und von Docker Hub, mit Coding | je 9 von 9 |
+| Proxmox: Skript mit Coding und Template, je in einem neuen LXC auf einem echten Host | installiert und betriebsbereit |
+| Eine ältere Installation (v0.7.7) auf allen Wegen | bleibt unverändert |
 
 Was diese Zahlen umfassen, was nicht, und die bekannten Fehler: [docs/quality.de.md](docs/quality.de.md).
 
