@@ -3,7 +3,7 @@
 [English](guide.md) · [README](../README.de.md) · [Installation](../INSTALL.de.md)
 
 Diese Anleitung beginnt dort, wo die Installation endet: Das Admin-Panel ist offen, und du hast den Einrichtungscode. Sie beschreibt
-die **Development Preview 0.7.8-dev.2**. Was praktisch erprobt und was noch experimentell ist: [STATUS.de.md](../STATUS.de.md).
+die **Development Preview 0.7.8-dev.3**. Was praktisch erprobt und was noch experimentell ist: [STATUS.de.md](../STATUS.de.md).
 
 **Inhalt:** [Ersteinrichtung](#ersteinrichtung) · [Das Admin-Panel](#das-admin-panel) · [Lokale Modelle](#lokale-modelle) ·
 [Externe Modelle](#externe-modelle) · [Modellrouting](#modellrouting) · [Sprache](#sprache) · [Gespräche und Aufgaben](#gespräche-und-aufgaben) ·
@@ -31,8 +31,9 @@ Gespräch („Ab jetzt heißt du Max“).
 - Der Orb zeigt nur echte Zustände: hört zu, denkt nach, spricht, arbeitet, wartet auf deine Freigabe, Fehler oder offline.
   Liest NuOrb eine Antwort vor, folgt der Orb der Sprache, die wirklich abgespielt wird.
 
-Das Mikrofon ist im Admin-Panel absichtlich aus. Zum Sprechen dient die Sprachoberfläche auf Port 8443 oder die App. Sichere
-Spracheingabe direkt im Admin-Panel steht auf der [Roadmap](../STATUS.de.md#roadmap).
+Im Orb-Panel des Admin-Panels kannst du nach einem Klick auf das Mikrofon sprechen (experimentell). Das Mikrofon geht nie von
+selbst an, erkannt wird nur lokal auf deinem Server, und die Aufnahme wird nicht aufbewahrt. Der Browser fragt beim ersten Mal nach
+der Erlaubnis. Ausprobiert mit Browser und echtem Server, noch nicht mit einem echten Mikrofon.
 
 ## Lokale Modelle
 
@@ -111,7 +112,7 @@ an diese Anbieter gehen. Einen automatischen Wechsel zu einem Cloud-Modell gibt 
 - Die **Sprachausgabe** nutzt Piper mit den Stimmen Thorsten (Deutsch) und Joe (Englisch), beide CC0.
 - Die Sprachmodelle (etwa 530 MB) werden nach der Installation einmal geladen. Die Einrichtung zeigt den Fortschritt.
 - **Antworten vorlesen** ist ein Schalter in der großen Orb-Ansicht. Die Antworten spricht dein Server, abgespielt werden sie im Browser.
-- **Mit NuOrb sprechen** geht in der Sprachoberfläche (`https://<server>:8443`) und in der App. Im Admin-Panel ist das Mikrofon aus.
+- **Mit NuOrb sprechen** geht in der Sprachoberfläche (`https://<server>:8443`) und in der App. Im Admin-Panel nach einem Klick auf das Mikrofon im Orb-Panel (experimentell).
   Mit der Preview wurde die Spracherkennung auf dem Server geprüft, die Aufnahme in der Sprachoberfläche aber nicht erneut erprobt.
 
 ## Gespräche und Aufgaben
