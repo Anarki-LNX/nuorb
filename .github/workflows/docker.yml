@@ -1,7 +1,7 @@
 # Gehört ins öffentliche Repo nach .github/workflows/docker.yml (Build-Kontext: docker/).
 # Baut die drei Images einer Version: nuorb, nuorb-sandbox und nuorb-egress (Coding, optional). Ab v0.7.8 nur für amd64.
 # Alle drei haben immer dasselbe Tag, install.sh installiert sie zusammen. Ziele: ghcr.io/anarki-lnx und docker.io/anarkilnx.
-#   Git-Tag vX.Y.Z          nur das Tag X.Y.Z (ab v0.7.8: latest bleibt auf 0.7.7, nur Neuinstallation)
+#   Git-Tag vX.Y.Z          nur das Tag X.Y.Z (latest danach von Hand mit promote-latest.yml)
 #   Git-Tag vX.Y.Z-irgendwas  nur das Tag X.Y.Z-irgendwas, nie latest
 #   von Hand (dev_version)  nur das Tag X.Y.Z-dev.N, nie latest (Testimages für install.sh --image-version). Hier stoppt
 #                           auch ein fehlgeschlagener Migrationstest die Veröffentlichung (tests.yml)
@@ -55,8 +55,8 @@ jobs:
             [ "$REF_TYPE" = tag ] || { echo "::error::only tags and manual runs"; exit 1; }
             v="${GITHUB_REF_NAME#v}"
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::invalid version $v"; exit 1; }
-            # From v0.7.8 (new installation only, amd64 only): the image tag latest stays on 0.7.7, so that no older
-            # installation pulls 0.7.8 by itself (Watchtower, compose pull). GitHub "Latest" is set on the release.
+            # From v0.7.8: a tag never moves the image tag latest by itself. latest is set separately after the maintainer's
+            # yes, to exactly the published and verified digests (promote-latest.yml, no rebuild).
             latest=false
           fi
           # arm64 is not tested for this generation: never publish it, no matter how the run started
