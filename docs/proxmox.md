@@ -1,17 +1,16 @@
 # NuOrb on Proxmox VE (LXC)
 
-> **Development Preview 0.7.8-dev.3, not yet tested on a real Proxmox host.** Script and template of the preview have their own address with the version, never
-> `latest`. On the Proxmox host:
+> **NuOrb v0.7.8, not yet tested on a real Proxmox host.** New installation only and amd64 only. On the Proxmox host:
 >
 > ```bash
-> bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8-dev.3/nuorb-lxc.sh)" _ --coding
+> bash -c "$(curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8/nuorb-lxc.sh)" _ --coding
 > ```
 >
-> The template is `nuorb-lxc-0.7.8-dev.3-amd64.tar.zst` on the [pre-release page](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3)
-> (in section 3: `VER=0.7.8-dev.3` and that page instead of `releases/latest`). It installs exactly this preview at its first start.
-> **Update** of a preview CT: `update --release v0.7.8-dev.4` inside the CT, or the script of the new preview with `update` on the
-> host. A plain `update` stays on the installed preview. Everything else on this page applies the same way. The commands with
-> `releases/latest` install the older release v0.7.7.
+> The template is `nuorb-lxc-0.7.8-amd64.tar.zst` on the [release page](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8) (in section 3: `VER=0.7.8`). It installs exactly
+> v0.7.8 at its first start. A CT with an older NuOrb (up to v0.7.7) is **not** updated: the script stops and changes nothing.
+> The old `update` inside the CT still updates Debian and Docker, then the new installer stops, NuOrb and its data stay unchanged.
+> Keep updating such CTs with the v0.7.7 script. Until v0.7.8 is the newest release, the commands with
+> `releases/latest` still install v0.7.7.
 
 [Deutsch](proxmox.de.md) · [Install guide](../INSTALL.md)
 

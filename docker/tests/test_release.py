@@ -188,6 +188,27 @@ class ReleaseDateien(unittest.TestCase):
             self.assertIn(erwartet, r.stdout, (inhalt, r.stdout, r.stderr))
 
     @unittest.skipUnless(PROXMOX, "proxmox/ nur im öffentlichen Repo")
+    def test_lxc_host_update_laesst_aeltere_container_unveraendert(self):
+        """v0.7.8 nur Neuinstallation: das Hostskript prüft die Generation im Container, bevor es dort etwas ändert."""
+        assert PROXMOX is not None
+        faelle = [("0.7.7", "data", False), ("0.7.7", "data state", False), ("", "data", False), ("0.7.8", "data state", True),
+                  ("0.7.8-dev.3", "data state", True), ("dev-0123456789ab", "", True), ("", "data state", True), ("", "", True),
+                  ("0.8.0", "", True), ("kaputt", "data state", False)]
+        for version, vols, ok in faelle:
+            skript = ('set --; NUORB_LIB_ONLY=1; . "$0"; '
+                      'pct() { shift 3; case "$*" in "sed "*) [ -n "$V" ] && echo "$V"; return 0 ;; '
+                      '"docker volume inspect nuorb_"*) case " $VOLS " in *" ${4#nuorb_} "*) return 0 ;; esac; return 1 ;; '
+                      '*) echo "UNERWARTET $*"; return 9 ;; esac; }; '
+                      'ct_generation_ok 120 && echo GUT || echo ALT "$CT_VERSION"')
+            env = {**os.environ, "V": version, "VOLS": vols, "LANG": "C.UTF-8", "HOME": str(T)}
+            r = subprocess.run(["bash", "-c", skript, str(PROXMOX / "nuorb-lxc.sh")], env=env, capture_output=True, text=True, timeout=30)
+            self.assertNotIn("UNERWARTET", r.stdout)
+            self.assertEqual("GUT" in r.stdout, ok, (version, vols, r.stdout, r.stderr))
+        text = (PROXMOX / "nuorb-lxc.sh").read_text()
+        a = text.index("cmd_update() {")
+        self.assertLess(text.index('ct_generation_ok "$id"', a), text.index('setup_ct "$id"', a))   # vor jeder Änderung
+
+    @unittest.skipUnless(PROXMOX, "proxmox/ nur im öffentlichen Repo")
     def test_proxmox_host_skript(self):
         assert PROXMOX is not None
         skript = 'set --; NUORB_LIB_ONLY=1; . "$0"; RELEASE=$REL; release_file ct-setup.sh "$ZIEL" && cat "$ZIEL"'

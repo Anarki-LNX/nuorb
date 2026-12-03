@@ -688,6 +688,36 @@ old_install_check() {
        "curl -fsSLO $mig && bash nuorb-umzug-0.7.0.sh --dir $DIR"
 }
 
+# ------------------------------------------------------------------ v0.7.8: nur Neuinstallation, nur amd64
+# Ab v0.7.8 gibt es kein Update älterer Versionen (Henry, 2026-12-03). Eine Installation einer älteren Generation (vor
+# 0.7.8, ohne Zustands-Volume) bleibt unverändert: Abbruch, bevor etwas geschrieben wird (auch kein update.log). So
+# auch, wenn die Update-Hilfe oder `update` einer älteren Version diesen Installer startet.
+old_generation_check() {
+  local v="" st=0 da=0
+  "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_state" >/dev/null 2>&1 && st=1
+  "${DOCKER[@]}" volume inspect "${VOL_PREFIX}_data" >/dev/null 2>&1 && da=1
+  [ -f "$DIR/.env" ] && v=$(get_env NUORB_VERSION)
+  if [ -f "$DIR/.env" ] && [ -n "$v" ]; then
+    state_era "$v" && return 0                    # die Version entscheidet, ein liegen gebliebenes Zustands-Volume nicht
+  elif [ -f "$DIR/.env" ]; then
+    { [ "$st" = 1 ] || [ "$da" = 0 ]; } && return 0   # ohne Version: neue Generation (--source --image) oder nie gelaufen
+  else
+    { [ "$da" = 1 ] && [ "$st" = 0 ]; } || return 0
+  fi
+  fail "$(t "This is a NuOrb installation of an older version (${v:-before 0.7.8, volume ${VOL_PREFIX}_data}). Version 0.7.8 is a new installation only, older versions are not updated. Nothing was changed." \
+            "Hier ist NuOrb in einer älteren Version installiert (${v:-vor 0.7.8, Volume ${VOL_PREFIX}_data}). Version 0.7.8 gibt es nur als Neuinstallation, ältere Versionen werden nicht aktualisiert. Es wurde nichts geändert.")" \
+       "$(t "Keep updating this installation with its own installer:" "Diese Installation weiter mit ihrem eigenen Installer aktualisieren:") curl -fsSL https://github.com/${REPO}/releases/download/v0.7.7/install.sh | bash" \
+       "$(t "Install 0.7.8 next to it: another folder, name and ports, e.g." "0.7.8 daneben installieren: eigener Ordner, Name und Ports, z. B.") --dir ~/nuorb-neu --name nuorbneu --ports 9443,9444"
+}
+arch_check() {   # Images gibt es nur für amd64. Andere Rechner: früh und verständlich abbrechen, statt am Download zu scheitern
+  { [ "$BUILD" = 1 ] || [ -n "$IMAGE" ]; } && return 0   # selbst gebaut oder eigenes Image: Architektur ist Sache des Nutzers
+  case "$(uname -m)" in x86_64|amd64) return 0 ;; esac
+  fail "$(t "NuOrb images exist for amd64 (x86_64) only, this machine is $(uname -m). Nothing was changed." \
+            "NuOrb-Images gibt es nur für amd64 (x86_64), dieser Rechner ist $(uname -m). Es wurde nichts geändert.")" \
+       "$(t "Build the images yourself from the source code instead: ./install.sh --build (from a checkout)" \
+            "Stattdessen die Images selbst aus dem Quellcode bauen: ./install.sh --build (aus einem Checkout)")"
+}
+
 # ------------------------------------------------------------------ backup before an update, rollback
 BACKUPS_KEEP=5
 ulog() { mkdir -p "$DIR" && printf '%s %s\n' "$(date '+%F %T')" "$1" >> "$DIR/update.log" 2>/dev/null || true; }
@@ -1583,8 +1613,10 @@ bootstrap
 printf '%sNuOrb%s · %s\n' "$B" "$N" "$(t "self-hosted voice assistant · installer" "selbst gehosteter Sprachassistent · Installation")"
 check_docker
 old_install_check
+old_generation_check   # vor uninstall und rollback: eine ältere Installation ändert dieser Installer nie
 [ "$UNINSTALL" = 1 ] && uninstall
 [ "$ROLLBACK" = 1 ] && rollback
+arch_check
 preflight
 leftover_volumes
 if [ "$BUILD" = 1 ]; then   # vor jeder Änderung: Scheitert der Build, bleibt alles, wie es ist
