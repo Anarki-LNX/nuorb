@@ -12,7 +12,7 @@ A personal open-source AI assistant that you host yourself.</p>
 <p align="center"><a href="https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8"><img src="https://img.shields.io/badge/New-NuOrb_v0.7.8_stable-ff9f43?style=for-the-badge&labelColor=0d1b24" alt="New: NuOrb v0.7.8, stable"></a></p>
 
 <p align="center">
-  <a href="docs/quality.md#automated-tests"><img src="https://img.shields.io/badge/Unit_Tests-2%2C125_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2,125 unit tests passed"></a>
+  <a href="docs/quality.md#automated-tests"><img src="https://img.shields.io/badge/Unit_Tests-2%2C129_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="2,129 unit tests passed"></a>
   <a href="docs/quality.md#sandbox-and-security-run"><img src="https://img.shields.io/badge/Sandbox_%26_Security-603_checks_passed-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="603 sandbox and security checks passed"></a>
   <a href="docs/quality.md#published-images"><img src="https://img.shields.io/badge/Image_Verification-56%2F56_checks-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="56 of 56 image verification checks"></a>
   <a href="INSTALL.md#3-check-the-origin-of-the-images"><img src="https://img.shields.io/badge/Image_Provenance-verified-22c6d8?style=for-the-badge&labelColor=0d1b24" alt="Verified image provenance"></a>
@@ -87,21 +87,21 @@ curl -fsSL https://github.com/Anarki-LNX/nuorb/releases/download/v0.7.8/install.
 The address names the version: the command installs NuOrb `v0.7.8`. It checks every file and, with a current
 [GitHub CLI](INSTALL.md#3-check-the-origin-of-the-images), the cryptographic origin of every image. At the end it shows the
 address of the admin panel and a setup code. On Proxmox VE one command on the host creates a complete LXC
-([INSTALL.md](INSTALL.md#proxmox-script), not yet tested on a real Proxmox host).
+([INSTALL.md](INSTALL.md#proxmox-script), tested on a real Proxmox host).
 
 ## Proven, with sources
 
-The preview images were built and published by [this run](https://github.com/Anarki-LNX/nuorb/actions/runs/47067968441) from the tag `v0.7.8-dev.3` (commit `f3b5fa3`).
+The v0.7.8 images were built and published by [this run](https://github.com/Anarki-LNX/nuorb/actions/runs/47106859740) from the tag `v0.7.8` (commit `5649b8e`).
 The installer checked their origin cryptographically on every installation below.
 
 | Check | Result |
 |---|---|
-| Automated tests ([run](https://github.com/Anarki-LNX/nuorb/actions/runs/47065619241), `f3b5fa3`) | 2,125 passed |
-| Sandbox and security checks (local test setup, the same product code) | 603 passed |
+| Automated tests ([run](https://github.com/Anarki-LNX/nuorb/actions/runs/47103125033), `5649b8e`) | 2,129 passed |
+| Sandbox and security checks (local test setup, release state) | 603 passed |
 | Published images checked from outside (digests, platform, origin) | 56 of 56 checks |
-| New installation with the one-liner, from GitHub Container Registry and from Docker Hub | 9 of 9 each |
-| Update from 0.7.8-dev.2 with all data, going back and updating again | 14 of 14 |
-| Proxmox script and template | **not yet tested on a real Proxmox host** |
+| New installation from GitHub Container Registry and from Docker Hub, with coding | 9 of 9 each |
+| Proxmox: script with coding and template, each in a new LXC on a real host | installed and ready |
+| An older installation (v0.7.7) on every way | stays unchanged |
 
 What these numbers include, what they do not include, and the known errors: [docs/quality.md](docs/quality.md).
 

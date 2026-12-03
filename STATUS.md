@@ -43,8 +43,8 @@ What exactly was tried and with which results: [docs/quality.md](docs/quality.md
 | **Android app** | Experimental | Not publicly released. Pairing, conversations and dictation. Task functions exist in a development version and were not tested on a phone |
 | **Smart home** (Home Assistant, ioBroker) | Experimental | Off by default. Switching always asks first. Local models make more mistakes here |
 | **Cryptographic origin check of the images** | Available | Done by the installer with a current GitHub CLI |
-| **Installation with one command** | Available | New installation only, amd64, from GitHub Container Registry or Docker Hub. Tried on a PC: new installation from both and update from 0.7.8-dev.2 with all data. An earlier preview also ran in an existing Proxmox LXC |
-| **Proxmox script and template** | Experimental | Published with v0.7.8. **Not yet tested on a real Proxmox host**, only with imitated Proxmox commands. A CT with an older NuOrb is not updated |
+| **Installation with one command** | Available | New installation only, amd64, from GitHub Container Registry or Docker Hub. Tried with v0.7.8: new installation from both on a PC, plus the Proxmox script and template on a real Proxmox host |
+| **Proxmox script and template** | Available | Tested on a real Proxmox host (Proxmox VE 9.2, new LXCs): the script with coding and the template. The template installs without coding. A CT with an older NuOrb is not updated |
 | **arm64** | Planned | The v0.7.8 images are for amd64 only |
 | **Memory and conversation search** | Experimental | Search in past conversations works in the admin panel chat only and is not filtered by owner. It is blocked for paired devices and tasks |
 
@@ -89,7 +89,7 @@ The order can change, and there are no dates.
 | 7 | **Your own projects** | Copy your own projects into the sandbox safely |
 | 8 | **Controlled changes** | Take over changes from the sandbox only after you have reviewed and approved them |
 | 9 | **Authorized remote Linux workers** | Run tasks only on Linux computers you approve, with fixed host keys, a separate user and few permissions |
-| | **After v0.7.8** | arm64, Proxmox on a real host, network rules and a disk limit for the coding sandbox (S5, S6) |
+| | **After v0.7.8** | arm64, network rules and a disk limit for the coding sandbox (S5, S6) |
 
 ## Versions
 

@@ -3,7 +3,7 @@
 [Deutsch](quality.de.md) · [README](../README.md) · [Status](../STATUS.md)
 
 This page lists what was checked, with version, commit and source, and what was **not** checked. It describes the
-**Development Preview 0.7.8-dev.3**, built from commit `f3b5fa3` (tag `v0.7.8-dev.3`).
+**NuOrb v0.7.8**, built from commit `5649b8e` (tag `v0.7.8`).
 
 **How to read it:** the rows are different kinds of checks. Please do not add the numbers up. A repeated run of the same checks
 counts once. Practical tests ran on amd64 with Docker 29 and a local Qwen model via Ollama on one PC (AMD RX 7800 XT, Linux).
@@ -17,25 +17,25 @@ Passing checks do not mean that every test passes at all times: see [gaps and kn
 
 | Check | Source | Result |
 |---|---|---|
-| Unit tests and tests with imitated services | [run for `f3b5fa3`](https://github.com/Anarki-LNX/nuorb/actions/runs/47065619241) | **2,125 passed**, 22 skipped, 0 failed |
-| The same tests before publishing the preview | [publication run](https://github.com/Anarki-LNX/nuorb/actions/runs/47067968441), tag `v0.7.8-dev.3` | 2,125 passed, 22 skipped, 0 failed |
+| Unit tests and tests with imitated services | [run for `5649b8e`](https://github.com/Anarki-LNX/nuorb/actions/runs/47103125033) | **2,129 passed**, 22 skipped, 0 failed |
+| The same tests before publishing | [publication run](https://github.com/Anarki-LNX/nuorb/actions/runs/47106859740), tag `v0.7.8` | 2,129 passed, 22 skipped, 0 failed |
 | Linters: ruff, mypy, shellcheck | both runs | no findings |
 | Known vulnerabilities in the image's Python packages (pip-audit) | both runs | none |
-| End-to-end test of the Docker image, migration test from v0.7.7 | publication run | no errors, but **incomplete**: three sections need the coding sandbox, which the CI runner does not have (5c, 5d, 13). The local run below covers them |
+| End-to-end test of the Docker image, migration test | publication run | no errors, but **incomplete**: three sections need the coding sandbox, which the CI runner does not have (5c, 5d, 13). The local run below covers them |
 
-The unit tests include tests of the installer (also updates between pre-releases and the way back), the task system, the coding
+The unit tests include tests of the installer (also: older installations stay unchanged, amd64 only), the task system, the coding
 sandbox rules, cancelling, voice input in the panel and the Orb.
 
 ## Sandbox and security run
 
 | Check | Source | Result |
 |---|---|---|
-| Sandbox isolation, file and tool rules, in a separate local test setup with a mock model, images built locally from the same product code as `f3b5fa3` | state of the preview before the tag | **603 passed** (166 sandbox, 206 file rules, 231 tool rules), 0 failed, 0 skipped, plus a restart with SSH access kept |
-| The same run with an earlier state | `25fee00` | 601 passed, 0 failed, 0 skipped |
+| Sandbox isolation, file and tool rules, in a separate local test setup with a mock model, images built locally from the release state | state of v0.7.8 before the tag | **603 passed** (166 sandbox, 206 file rules, 231 tool rules), 0 failed, 0 skipped, plus a restart with SSH access kept |
 | Faults built into the installation on purpose | earlier development state | 36 of 36 found by the tests. This checks the tests, it is not 36 more product tests |
 
-The run with 603 checks used images built locally, not the published ones. The installer checks the isolation and readiness of the
-sandbox with the published images on every installation, see [practical installations](#practical-installations).
+The installer checks the isolation and readiness of the sandbox with the published images on every installation, see
+[practical installations](#practical-installations). Known residual risks of the sandbox (S5 to S7) and why they do not block the
+release (German): [coding-sandbox.md, section 14](../docker/sandbox/coding-sandbox.md#14-restrisiken-in-v078).
 
 ## Cancelling tasks
 
@@ -58,52 +58,42 @@ the test's precondition (an intermediate step while the process detaches), not a
 
 ## Published images
 
-The [publication run](https://github.com/Anarki-LNX/nuorb/actions/runs/47067968441) built and published the preview images from the tag `v0.7.8-dev.3` (commit `f3b5fa3`),
-**for linux/amd64 only**. The image scan (Grype) ran with unchanged rules and allowed the publication.
+The [publication run](https://github.com/Anarki-LNX/nuorb/actions/runs/47106859740) built and published the images from the tag `v0.7.8` (commit `5649b8e`), **for
+linux/amd64 only**. The image scan (Grype) ran with unchanged rules and allowed the publication.
 
 | Image | Digest (the same on GitHub and Docker Hub) |
 |---|---|
-| `nuorb` | `sha256:d6652e1cfacbecdd96636b06df098675ae8f0bcb81ca905e9252332e03fe5174` |
-| `nuorb-sandbox` | `sha256:e1630e29c6668d65e5528f66f2e79cfa35c7efc4df0611ca792f22c31083aceb` |
-| `nuorb-egress` | `sha256:0335714e1a6300c23b2ec71b5bd88a6f9681eabde43fe22e0b8b07e5eb6a0c37` |
+| `nuorb` | `sha256:e5d9f18c3e771996bf43d354e0e3b36cb2faa8b628774124728f6ac896000310` |
+| `nuorb-sandbox` | `sha256:9b646a3c8bab3fa92fbafa29ed2ca04dfd5693217d7582d025ac6a551c8ae778` |
+| `nuorb-egress` | `sha256:bdcf43b51120c84808122e2d171b72057cc36b15752f493827a2fc05aa03d8d6` |
 
-**56 of 56 checks of the images** from outside, without an account:
-
-- every image is readable without signing in, its digest is the same on GitHub and Docker Hub, and its only platform is linux/amd64;
-- the labels name version `0.7.8-dev.3` and commit `f3b5fa3`;
-- the **cryptographic provenance** is valid. Its certificate names the workflow `docker.yml`, the tag `v0.7.8-dev.3`, the commit and
-  this run. A wrong workflow and a wrong commit are rejected.
+**56 of 56 checks of the images** from outside, without an account: readable without signing in, the same digest on GitHub and
+Docker Hub, linux/amd64 as the only platform, labels naming `0.7.8` and `5649b8e`, and a valid **cryptographic provenance** that
+names `docker.yml`, the tag `v0.7.8`, the commit and this run. A wrong workflow and a wrong commit are rejected.
 
 **Release files:** the 11 files and the LXC template match `SHA256SUMS` and the state of the tag (except for the version written
-in). The provenance of `SHA256SUMS`, `install.sh` and `nuorb-lxc.sh` is bound to the tag, with the tag `v0.7.7` it is rejected.
+in). Their provenance is bound to the tag; with another tag it is rejected.
 
-**Unchanged:** all 30 image tags that existed before on both registries (also `latest` and `0.7.7`, `0.7.8-dev.1`, `0.7.8-dev.2`),
-all branches and tags except `work-next` and the new tag, the release v0.7.7. It stays "Latest", `releases/latest/download/install.sh`
-still installs v0.7.7.
+**Unchanged:** all image tags that existed before on both registries, also **`latest`, which deliberately stays on 0.7.7**
+(`sha256:31750c0c…`), all earlier releases, branches and tags.
 
 ## Practical installations
 
-With the **published one-liner**, real images and the real provenance check, on a PC, coding on:
+With the release files and images of **v0.7.8**, real provenance check:
 
 | Installation | What was checked | Result |
 |---|---|---|
-| **New installation from GitHub Container Registry** | provenance of `SHA256SUMS` and all three images checked cryptographically, digests equal to the published ones, sandbox healthy and isolated, admin set up, device paired, the same command once more, all data kept afterwards | 9 of 9 |
+| **New installation from GitHub Container Registry** on a PC, coding on | provenance of `SHA256SUMS` and all three images checked cryptographically, digests equal to the published ones, sandbox healthy and isolated, admin set up, device paired, the same command once more, all data kept afterwards | 9 of 9 |
 | **New installation from Docker Hub** (`--registry dockerhub`) | the same | 9 of 9 |
-| **Update from 0.7.8-dev.2 to 0.7.8-dev.3** with the same command, no further option | data kept (sign-in with the old password, device with its old token, home CA, data and state), coding and the registry choice stay, backup first, `--rollback` back to 0.7.8-dev.2 with the old digest and old data, update again | 14 of 14 |
+| **Proxmox script** on a real Proxmox host (Proxmox VE 9.2), new LXC, `--coding` | version 0.7.8 with the published digest, all three containers healthy | passed, by the maintainer |
+| **Proxmox template** on the same host, new LXC | checksum of the template, first start installs exactly v0.7.8, image provenance checked, NuOrb running, setup code | passed, by the maintainer |
+| **An older installation** (a real v0.7.7 with admin, device and data) with the v0.7.8 installer: update button, `update` in an LXC, one-liner, new folder with the old name, `--coding`, `--rollback`, `--uninstall --delete-data` | stops on every way, folder, all volumes and container unchanged by checksum, sign-in, device and home CA fine afterwards | passed |
 
-In a **local rebuild of the release** (own registry and release server, images built locally from the same sources, provenance
-imitated, not signed):
+The two Docker installations ran before the publication: the release files came byte for byte from the draft through a local
+server, images, registries and the provenance check were real.
 
-| Installation | Result |
-|---|---|
-| Update from **v0.7.7** (real release from GitHub) to 0.7.8-dev.3 with `--coding`, `--rollback` to v0.7.7, update again | sign-in, device, token, home CA and data kept, coding on |
-| Counter checks: an older pre-release, v0.7.7 over the preview, a manipulated file, an image without provenance | all refused, an image without provenance never starts |
-| Stable one-liner of v0.7.7 over the preview | starts NuOrb without the state volume (sign-in, devices and home CA are missing). `--rollback` with the preview's command brings everything back. This error in the way back was found here and fixed before the tag |
-
-Earlier preview: `0.7.8-dev.2` ran as a new installation in an **existing Proxmox LXC** (Debian 12, unprivileged, `nesting` and
-`keyctl`) and is in use there. **The Proxmox script and template were not yet tested on a real Proxmox host**, only with imitated
-Proxmox commands (73 of 73). The template was built and checked: it contains the preview's tag and installs exactly that at its
-first start.
+With the pre-release **0.7.8-dev.3** (same product code, without the check for older installations): update from 0.7.8-dev.2 with
+all data, going back and updating again (14 of 14), the Proxmox script on a real host including resuming after an interruption.
 
 ## Browser and Orb
 
@@ -126,20 +116,19 @@ with **169 automated tests** of their own. They were **not** tested on a phone a
 
 ## Gaps and known errors
 
-- **Proxmox:** script and template of the preview are **not tested on a real Proxmox host**.
-- **Not tested:** arm64, the update from v0.7.7 with published images (only in the local rebuild), voice input with a real
-  microphone, the run with 603 checks with the published images.
-- **Going back:** verified between the published previews, to v0.7.7 only in the local rebuild. The automatic way back of the
-  update helper in the panel is not verified, the larger rollback test has not passed.
-- **Stable one-liner over a preview:** see above. v0.7.7 cannot be changed any more, so the guides warn against it.
-- If the installer refuses an image without valid provenance, it never starts it, but the settings already name the new version
-  until `--rollback` runs.
+- **New installation only:** v0.7.8 does not update older installations. Older panels show v0.7.8 as an update; the button then
+  fails without a change. The old `update` in an LXC still updates Debian and Docker first.
+- **Coding sandbox (S5 to S7):** egress proxy without network rules of its own, no disk limit, short memory pressure on the way
+  back `sync_back`. Rated as non-blocking, with reasons (German): [coding-sandbox.md, section 14](../docker/sandbox/coding-sandbox.md#14-restrisiken-in-v078).
+- **Extended tool mode** (off by default): plugins, MCP servers, hooks and running code without a tool call are allowed there.
+- **Not tested:** arm64 (there are no images), adding coding later in the template LXC (`update --coding`), voice input with a real
+  microphone, the automatic way back of the update helper in the panel (the larger rollback test has not passed).
 - In a local migration run one check failed once because a process of the user `hermes` was not readable. In the end-to-end test,
-  section 6 of the file rules failed once. Both causes are not proven. The checks were not loosened, so these errors can come back.
+  section 6 of the file rules failed once. A unit test of the diff shortening failed once under load and passed afterwards. The
+  causes are not proven, the checks were not loosened.
 - End-to-end and migration tests in CI are incomplete (5c, 5d, 13), see above.
 - **The Orb was not checked** on real phones and tablets (only their window sizes), in Safari, with weaker graphics cards, in long
   runs, with Bluetooth speakers, with screen readers, and its contrast was not measured.
-- The limits of the product itself (for example in cancelling and in the coding sandbox) are in
-  [STATUS.md](../STATUS.md#known-limits). Before 0.7.8 is released, the open security points still have to be closed.
+- The limits of the product itself (for example in cancelling and in the coding sandbox) are in [STATUS.md](../STATUS.md#known-limits).
 
 Test results of every run: [Actions](https://github.com/Anarki-LNX/nuorb/actions).
