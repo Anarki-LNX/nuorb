@@ -161,6 +161,56 @@ class CodingWahl(Basis):
         self.schreibe_env("NUORB_VERSION=0.7.7")
         self.assertIn("WEITER", self.lauf('SOURCE=""; preflight; echo WEITER').stdout)
 
+    def test_aeltere_generation_bleibt_unveraendert(self):
+        """v0.7.8 nur als Neuinstallation: eine Installation vor 0.7.8 (ohne Zustands-Volume) bricht ab, bevor etwas geschrieben wird."""
+        faelle = [  # (.env-Version oder None ohne .env, Volumes, erlaubt)
+            ("0.7.7", ["data"], False), ("0.7.7", ["data", "state"], False), ("0.7.1", [], False), ("", ["data"], False),
+            (None, ["data"], False),
+            ("0.7.8", ["data", "state"], True), ("0.7.8-dev.2", ["data", "state"], True), ("dev-0123456789ab", ["data", "state"], True),
+            ("", [], True), (None, [], True), (None, ["data", "state"], True), ("", ["data", "state"], True), ("0.7.9", [], True)]
+        for version, vols, erlaubt in faelle:
+            with self.subTest(version=version, vols=vols):
+                (self.d / ".env").unlink(missing_ok=True)
+                if version is not None:
+                    self.schreibe_env(f"NUORB_VERSION={version}")
+                self.vols.write_text("".join(f"nuorb_{v}\n" for v in vols))
+                vorher, log = self.stand(), self.log.read_text() if self.log.exists() else ""
+                r = self.lauf('NAME=nuorb; VOL_PREFIX=nuorb; old_generation_check; echo WEITER')
+                self.assertEqual("WEITER" in r.stdout, erlaubt, r.stderr)
+                self.assertEqual(self.stand(), vorher)
+                neu = (self.log.read_text() if self.log.exists() else "")[len(log):]
+                self.assertNotRegex(neu, r"(?m)^(volume (rm|create)|compose|run|stop|start)")   # nur gelesen
+                if not erlaubt:
+                    self.assertIn("Nothing was changed", r.stderr)
+                    self.assertIn("releases/download/v0.7.7/install.sh", r.stderr)
+                    self.assertFalse((self.d / "update.log").exists())
+
+    def test_nur_amd64(self):
+        bin_ = self.t / "uname-bin"
+        bin_.mkdir(exist_ok=True)
+        for arch, erlaubt in (("x86_64", True), ("aarch64", False), ("armv7l", False)):
+            (bin_ / "uname").write_text(f"#!/bin/sh\necho {arch}\n")
+            (bin_ / "uname").chmod(0o755)
+            r = self.lauf(f'PATH="{bin_}:$PATH"; BUILD=0; arch_check; echo WEITER')
+            self.assertEqual("WEITER" in r.stdout, erlaubt, (arch, r.stderr))
+            if not erlaubt:
+                self.assertIn("amd64", r.stderr)
+        r = self.lauf(f'PATH="{bin_}:$PATH"; BUILD=1; arch_check; echo WEITER')   # selbst bauen geht überall
+        self.assertIn("WEITER", r.stdout)
+        r = self.lauf(f'PATH="{bin_}:$PATH"; BUILD=0; IMAGE=meins/nuorb:arm; arch_check; echo WEITER')   # eigenes Image
+        self.assertIn("WEITER", r.stdout)
+
+    def test_aeltere_generation_wird_vor_jedem_anderen_schritt_geprueft(self):
+        """Auch --rollback und --uninstall ändern eine ältere Installation nie (Review v0.7.8, Befund 2)."""
+        haupt = INSTALL.read_text().split('if [ "${NUORB_LIB_ONLY:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi\n', 1)[1]
+        zeilen = [z.strip() for z in haupt.splitlines() if z.strip() and not z.strip().startswith("#")]
+        erste = next(i for i, z in enumerate(zeilen) if z.startswith("old_generation_check"))
+        for schritt in ('[ "$UNINSTALL" = 1 ] && uninstall', '[ "$ROLLBACK" = 1 ] && rollback', "preflight", "backup_before_update",
+                        "fetch_files", "configure", "start"):
+            self.assertLess(erste, zeilen.index(schritt), schritt)
+        vor = zeilen[:erste]
+        self.assertEqual([z for z in vor if not z.startswith(("bootstrap", "printf", "check_docker", "old_install_check"))], [])
+
     def test_vorabversion_nur_ausdruecklich_auf_gleiche_oder_neuere(self):
         """v0.7.8-dev.3: Update von Vorabversion auf Vorabversion nur mit ausdrücklichem Tag, nie zurück, nie still auf ein Release."""
         faelle = [("0.7.8-dev.2", "v0.7.8-dev.3", True), ("0.7.8-dev.2", "v0.7.8-dev.2", True), ("0.7.8-dev.2", "v0.7.8-dev.10", True),
@@ -508,7 +558,7 @@ class Zusammen(unittest.TestCase):
         skript = re.sub(r"(?m)^ {10}", "", block[block.index("run: |\n") + 7:])
         d = Path(temp_ordner("wf"))
         for ereignis, name, dev, erwartet, latest in (
-                ("push", "v0.7.8", "", "0.7.8", True), ("push", "v0.7.8-rc.1", "", "0.7.8-rc.1", False),
+                ("push", "v0.7.8", "", "0.7.8", False), ("push", "v0.7.9", "", "0.7.9", False), ("push", "v0.7.8-rc.1", "", "0.7.8-rc.1", False),
                 ("push", "v0.7.8-dev.1", "", "0.7.8-dev.1", False),
                 ("workflow_dispatch", "work-next", "0.7.8-dev.1", "0.7.8-dev.1", False), ("workflow_dispatch", "main", "0.7.8", None, False),
                 ("workflow_dispatch", "main", "latest", None, False), ("push", "vkaputt", "", None, False)):
@@ -526,8 +576,8 @@ class Zusammen(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(text.count(f":{erwartet}\n"), 6)
                 self.assertEqual(text.count(":latest"), 6 if latest else 0)
-                plattformen = "linux/amd64" if "-dev." in erwartet else "linux/amd64,linux/arm64"
-                self.assertEqual([z for z in text.splitlines() if z.startswith("platforms=")], ["platforms=" + plattformen])
+                # ab v0.7.8 (Henry, 2026-12-03): nur amd64, das Image-Tag latest bleibt auf 0.7.7
+                self.assertEqual([z for z in text.splitlines() if z.startswith("platforms=")], ["platforms=linux/amd64"])
 
     def test_testimages_nur_nach_allen_pruefungen(self):
         """Von Hand gestartet stoppt jeder rote Test die Veröffentlichung, auch die Migration. Ein Push veröffentlicht nie."""

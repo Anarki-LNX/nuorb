@@ -2,8 +2,8 @@
 
 [Deutsch](guide.de.md) · [README](../README.md) · [Install](../INSTALL.md)
 
-This guide starts where the installation ends: the admin panel is open and you have the setup code. It describes the
-**Development Preview 0.7.8-dev.3**. What is tried in practice and what is still experimental: [STATUS.md](../STATUS.md).
+This guide starts where the installation ends: the admin panel is open and you have the setup code. It describes
+**NuOrb v0.7.8**. What is tried in practice and what is still experimental: [STATUS.md](../STATUS.md).
 
 **Contents:** [First setup](#first-setup) · [The admin panel](#the-admin-panel) · [Local models](#local-models) ·
 [External models](#external-models) · [Model routing](#model-routing) · [Voice](#voice) · [Conversations and tasks](#conversations-and-tasks) ·
@@ -76,7 +76,7 @@ vllm serve Qwen/Qwen3-8B --host 0.0.0.0 --port 8000 --max-model-len 65536 --enab
 context length of at least 65536 **before** NuOrb asks.
 
 In the setup, choose "OpenAI-compatible" for these servers and enter the address with the port, without `/v1`, and the API key
-if the server needs one. Ollama, llama.cpp, vLLM (CPU image) and LM Studio were tested with earlier versions of NuOrb. The preview
+if the server needs one. Ollama, llama.cpp, vLLM (CPU image) and LM Studio were tested with earlier versions of NuOrb. NuOrb v0.7.8
 was tried in practice with Ollama and a local Qwen model.
 
 ## External models
@@ -111,7 +111,7 @@ for project tasks.
 - The speech models (about 530 MB) are downloaded once after the installation. The setup shows the progress.
 - **Read answers aloud** is a switch in the large Orb view. Answers are spoken by your server and played in the browser.
 - **Speaking to NuOrb** works in the voice UI (`https://<server>:8443`) and in the app. In the admin panel after a click on the microphone in the Orb panel (experimental).
-  With the preview, speech recognition was checked on the server, but recording in the voice UI was not tried again.
+  With the new generation, speech recognition was checked on the server, but recording in the voice UI was not tried again.
 
 ## Conversations and tasks
 

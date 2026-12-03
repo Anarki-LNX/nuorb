@@ -1,6 +1,10 @@
 # NuOrb Coding-Sandbox · Architektur und PoC-Vorbereitung (M4)
 
-Stand: 29.11.2026 · Entwurf zu v0.7.8 · kein Container gestartet, kein Image gebaut, nichts heruntergeladen.
+> **Stand v0.7.8 (3.12.2026):** Die Sandbox ist eingebunden und wird mit `install.sh --coding` eingerichtet (optional, Vorgabe aus).
+> Die Abschnitte 1 bis 13 beschreiben Entwurf und Entwicklung ab dem 29.11.2026 und sind nicht überall aktualisiert. Den
+> heutigen Stand der Restrisiken und warum sie ein Release nicht sperren, nennt [Abschnitt 14](#14-restrisiken-in-v078).
+
+Stand der Abschnitte 1 bis 13: 29.11.2026 · Entwurf zu v0.7.8 · kein Container gestartet, kein Image gebaut, nichts heruntergeladen.
 Belege mit `H:` beziehen sich auf Hermes v0.23.4 (`docker/.work/hermes023-src/hermes`).
 Kennzeichnung: **[Code]** durch Code-Lesen belegt, **[Laufzeit offen]** erst im Containerlauf prüfbar.
 
@@ -405,7 +409,8 @@ Stolperstellen, die im Lauf aufgetreten und behoben sind:
 3. **`sync_back` ins Coding-Profil** (Abschnitt 6, im Lauf nachgewiesen). Beherrscht nur mit root-eigenem, leerem
    Skills-Ordner; Cache-Ordner ebenso im Blick behalten, Upstream-Option anfragen.
 4. **Coding-Gateway als hermes im PoC:** gleiche uid wie das Sprach-Gateway; Policy kann die Profile nicht trennen.
-   Für den Netznachweis egal, für den Betrieb ist `hermescode` (Abschnitt 6) Pflicht.
+   Für den Netznachweis egal, für den Betrieb ist `hermescode` (Abschnitt 6) Pflicht. **Erledigt seit PK2**, siehe
+   Abschnitt 14 (S9).
 5. **Gemeinsamer Arbeitsordner für alle Aufgaben.** Eine Aufgabe kann die Dateien einer anderen lesen. Phase 1: je
    Aufgabe ein Unterordner plus eigener Benutzer oder eine Sandbox je Aufgabe (ohne Docker-Socket nur mit einem
    schmalen Starter-Dienst auf dem Rechner).
@@ -475,10 +480,9 @@ des Rechners, und das e2e erkennt ihr Fehlen (Gateway-Adresse und Bridge-Prüfun
   geschlossen.
 - **Nicht geschlossen** ist M4 für den **erweiterten Modus des Sprachprofils** (lokales Terminal im NuOrb-Container):
   daran ändert die Sandbox nichts.
-- **Bedingungen vor einer Freigabe (Phase 1, Pflicht):** eigener Benutzer `hermescode` mit eigenem Volume (heute
-  gleiche uid wie das Sprach-Gateway, Policy nur global „extended“, Review S9), Skills-Ordner root-eigen und leer bei
-  jedem Start, eigener s6-Dienst, ssh-Konfiguration im Image, A1-Guard um das Coding-Profil erweitern (der heutige
-  Guard prüft den engen Sollzustand).
+- **Bedingungen vor einer Freigabe (Phase 1, Pflicht):** eigener Benutzer `hermescode` mit eigenem Volume, Skills-Ordner
+  root-eigen und leer bei jedem Start, eigener s6-Dienst, ssh-Konfiguration im Image, Guard für das Coding-Profil.
+  **Seit PK2 erfüllt** (Stand v0.7.8, Abschnitt 14, S9). Der Text vom 29.11. sagte hier noch, es fehle alles davon.
 
 ### Nicht oder nur eingeschränkt prüfbar
 
@@ -556,9 +560,9 @@ Ergebnis:
 
 Grenzen:
 - Ein einziges, kleines Testrepo mit einem eindeutigen Fehler; Aussage über schwerere Aufgaben fehlt.
-- Das Coding-Gateway startet im PoC **an NuOrbs Guard vorbei** (`/opt/hermes/bin/hermes` direkt). Der Guard aus
+- Das Coding-Gateway startete im PoC **an NuOrbs Guard vorbei** (`/opt/hermes/bin/hermes` direkt). Der Guard aus
   v0.7.8 verweigert es zu Recht, weil er nur den engen Sollzustand des Sprachprofils kennt (Review S9). Phase 1:
-  Sollzustand für das Coding-Profil im Guard, eigener Benutzer, eigener s6-Dienst.
+  Sollzustand für das Coding-Profil im Guard, eigener Benutzer, eigener s6-Dienst. **Heute erledigt** (Abschnitt 14).
 - Policy-Modus „extended“ für den ganzen Testcontainer; die Karten beantwortet der Harness automatisch.
 - `HERMES_WRITE_SAFE_ROOT=/workspace` und `--no-supervise` sind PoC-Einstellungen beim Start.
 - Pytest liegt in einer gemeinsamen venv `/workspace/.poc-venv` (einmal über den Proxy von pypi.org geladen).
@@ -613,3 +617,49 @@ setzen kann; seitdem liegt der Einhängepunkt unter `/opt/nuorb-sbx` (im Image r
 `sandbox-e2e.sh` gegen diesen Aufbau: 131 OK, 0 FAIL, 0 SKIP. Der erste Versuch auf dem echten Weg (Lauf
 `…204345-median-ollama-real-1`) war ein Einrichtungsfehler des Harness: das lokale Gehirn zeigte noch auf den Mock
 (first_run übernimmt `NUORB_INIT_*` nur bei der Ersteinrichtung); der Harness setzt es jetzt selbst.
+
+## 14. Restrisiken in v0.7.8
+
+Stand 3.12.2026, geprüft am Code von v0.7.8 und durch ein unabhängiges Review (nur lesend). **Alle hier genannten Risiken
+gelten nur mit Coding** (`install.sh --coding`, optional, Vorgabe aus). Eine Installation ohne Coding hat weder Sandbox noch
+Egress-Proxy.
+
+### S9 · Coding-Profil getrennt vom Sprachprofil: behoben
+- Das Coding-Gateway läuft als eigener Benutzer `hermescode` mit eigenem `HERMES_HOME` (`/opt/coding/home`), als eigener
+  s6-Dienst `nuorb-coding-gw` und nur, wenn das Sandbox-Overlay aktiv ist (`rootfs/etc/s6-overlay/s6-rc.d/nuorb-coding-gw/run`).
+- Vor jedem Start prüft ein eigener Guard (`nuorb_coding.py guard`) den Sollzustand des Coding-Profils. Scheitert er, bleibt
+  Coding gesperrt und das Panel nennt den Grund.
+- Der Richtlinien-Dienst erkennt das Coding-Gateway an der Benutzer-ID des Aufrufers (`SO_PEERCRED`) und wendet den Modus
+  „coding“ an, unabhängig vom globalen Modus des Sprachprofils (`nuorb_policyd.py`).
+
+### S5 · Egress-Proxy mit Weg ins Heimnetz
+- **Was gilt:** Die Sandbox selbst hat keinen Netzweg außer zum Proxy (internes Netz, im Lauf nachgewiesen). Der Proxy
+  (Squid) hängt an einer normalen Docker-Bridge mit NAT. Dort gibt es keine eigenen Firewall-Regeln (`DOCKER-USER`,
+  nftables). Squid erlaubt nur CONNECT auf 443 zu Namen der Allowlist und sperrt interne Ziele auch nach der
+  Namensauflösung (`egress/squid.conf`), im Lauf mit festen Rebinding-Namen geprüft.
+- **Restrisiko:** Eine ausnutzbare Lücke in Squid selbst gäbe Code aus der Sandbox einen Weg ins Heimnetz und zu Diensten
+  des Rechners.
+- **Warum kein Blocker:** Es braucht zwei Schritte (Code in der Sandbox und eine Lücke in Squid). Squid läuft ohne
+  Fähigkeiten, ohne root, mit schreibgeschütztem Dateisystem und 256 MB Speicher. Netzregeln auf der Bridge müssten als root
+  auf dem Rechner eingerichtet werden und gehören nicht in einen Installer, der ohne root auskommt.
+- **Später:** Regeln in `DOCKER-USER` für die Egress-Bridge (private Netze und Rechner verwerfen, nur TCP 443 und DNS).
+
+### S6 · Keine Plattengrenze für die Sandbox
+- **Was gilt:** Das Volume `*_sandbox_work` (`/workspace`) hat keine Größe, Docker kennt für benannte Volumes keine.
+  Speicher, Prozesse und CPU der Sandbox sind begrenzt (Abschnitt 5).
+- **Restrisiko:** Eine Aufgabe kann die Platte des Rechners oder LXC füllen. Dann stören NuOrb und andere Dienste auf
+  derselben Platte.
+- **Warum kein Blocker:** Es betrifft die Verfügbarkeit, nicht Vertraulichkeit oder Rechte. Aufgaben starten nur auf
+  ausdrücklichen Auftrag, lassen sich abbrechen, und ihre Dateien liegen sichtbar in `/workspace`.
+- **Später:** Volume auf einer Loop-Datei fester Größe oder XFS-Projektquota (braucht root), mindestens eine Anzeige im Panel.
+
+### S7 · Rückweg `sync_back` vom Sandbox-Rechner
+- **Was gilt:** Hermes holt nach Werkzeugaufrufen Dateien des Profils aus der Sandbox zurück. Das Coding-Profil hat keinen
+  Schreibweg dafür: `skills/` gehört root und ist leer, Cache- und Profil-Ordner werden bei jedem Start beiseitegelegt, der
+  Guard prüft das (`nuorb_coding.py`). `sync_back_max_bytes` ist 1 MiB.
+- **Restrisiko:** Das tar wird vor der Größenprüfung in `/tmp` des NuOrb-Containers geladen. Das ist ein tmpfs mit 512 MB
+  (`compose.yaml`). Eine manipulierte Sandbox kann es kurz füllen.
+- **Warum kein Blocker:** Kein Weg zu Ausführung oder Rechten, nur ein kurzer, begrenzter Speicherdruck im NuOrb-Container.
+- **Später:** Größe schon beim Laden begrenzen (Anfrage an Hermes) oder `sync_back` im Coding-Profil ganz abschalten, wenn
+  Hermes das zulässt.
+

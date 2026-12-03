@@ -489,6 +489,24 @@ cmd_install() {
   return 0
 }
 
+# ct_generation_ok ID: 0, wenn im Container die neue Generation (ab 0.7.8) läuft oder noch kein NuOrb. Liest nur.
+# Dieselbe Regel wie old_generation_check in install.sh: die Version in /root/nuorb/.env entscheidet, ohne Version das
+# Zustands-Volume. CT_VERSION nennt die gefundene Version für die Meldung.
+CT_VERSION=""
+ct_generation_ok() {
+  local v
+  CT_VERSION=$(pct exec "$1" -- sed -n 's/^NUORB_VERSION=//p' /root/nuorb/.env 2>/dev/null | tail -n 1 || true)
+  v="${CT_VERSION#v}"
+  if [ -n "$v" ]; then
+    case "$v" in dev-*) return 0 ;; esac
+    [[ "$v" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(-dev\.[0-9]{1,4})?$ ]] || return 1
+    [ "$(printf '%s\n' 0.7.8 "${v%%-*}" | sort -V | head -n 1)" = 0.7.8 ]
+    return
+  fi
+  pct exec "$1" -- docker volume inspect nuorb_state >/dev/null 2>&1 && return 0
+  ! pct exec "$1" -- docker volume inspect nuorb_data >/dev/null 2>&1 || { CT_VERSION="vor 0.7.8"; return 1; }
+}
+
 cmd_update() {
   local id="$CTID"
   if [ -z "$id" ]; then
@@ -510,6 +528,11 @@ cmd_update() {
     run "$(t "Starting container $id" "Container $id starten")" pct start "$id"
     wait_network "$id"
   fi
+  # From v0.7.8 a new installation only: a container with an older NuOrb stays exactly as it is (no tools, no Debian update)
+  ct_generation_ok "$id" || die "$(t "Container $id runs an older NuOrb ($CT_VERSION). Version 0.7.8 is a new installation only, older versions are not updated. Nothing was changed." \
+                                      "Container $id hat ein älteres NuOrb ($CT_VERSION). Version 0.7.8 gibt es nur als Neuinstallation, ältere Versionen werden nicht aktualisiert. Es wurde nichts geändert.")" \
+    "$(t "Keep updating it with its own script:" "Weiter mit seinem eigenen Skript aktualisieren:") bash -c \"\$(curl -fsSL ${GITHUB}/releases/download/v0.7.7/nuorb-lxc.sh)\" _ update $id" \
+    "$(t "Or create a new container for 0.7.8:" "Oder einen neuen Container für 0.7.8 anlegen:") ... _ install"
   # Also refresh the tools of containers from before v0.7.8: their nuorb-setup-code and nuorb-reset-password
   # look in the old folder only, and their update would take a development preview back to an older release
   if ! pct exec "$id" -- test -x /usr/local/bin/update || ! pct exec "$id" -- grep -q nuorb-state /usr/local/bin/nuorb-reset-password \
