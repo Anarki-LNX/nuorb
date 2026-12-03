@@ -9,8 +9,8 @@
 > Das Template ist `nuorb-lxc-0.7.8-amd64.tar.zst` auf der [Release-Seite](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8) (in Abschnitt 3: `VER=0.7.8`). Es installiert
 > beim ersten Start genau v0.7.8. Ein CT mit einem älteren NuOrb (bis v0.7.7) wird **nicht** aktualisiert: Das Skript bricht ab
 > und ändert nichts. Das alte `update` im CT aktualisiert noch Debian und Docker, dann bricht der neue Installer ab, NuOrb und
-> seine Daten bleiben unverändert. Solche CTs weiter mit dem Skript von v0.7.7 aktualisieren. Bis v0.7.8 neuestes Release ist,
-> installieren die Befehle mit `releases/latest` noch v0.7.7.
+> seine Daten bleiben unverändert. Solche CTs weiter mit dem Skript von v0.7.7 aktualisieren
+> (`releases/download/v0.7.7/nuorb-lxc.sh`). Die Befehle mit `releases/latest` auf dieser Seite installieren v0.7.8.
 
 [English](proxmox.md) · [Installationsanleitung](../INSTALL.de.md)
 

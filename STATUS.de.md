@@ -100,6 +100,6 @@ Die Reihenfolge kann sich ändern, und es gibt keine Termine.
 | [0.7.8-dev.3](https://github.com/Anarki-LNX/nuorb/releases/tag/v0.7.8-dev.3) | Letzte Development Preview, gebaut aus `f3b5fa3` |
 | 0.7.8-dev.2 | Frühere Preview mit dem Living Intelligence Orb, gebaut aus `ad4f916` |
 | 0.7.8-dev.1 | Frühere Preview ohne den neuen Orb, gebaut aus `7c3fb87` |
-| v0.7.7 | Letztes Release der älteren Generation. Das Image-Tag `latest` zeigt bewusst weiter darauf |
+| v0.7.7 | Letztes Release der älteren Generation, unter seinen Versions-Tags erhältlich |
 
 Ältere Versionen und ihre Hinweise: [Releases](https://github.com/Anarki-LNX/nuorb/releases). Jede Änderung steht in der Git-Historie.

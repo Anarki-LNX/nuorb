@@ -76,8 +76,9 @@ Plattform linux/amd64, Labels nennen `0.7.8` und `5649b8e`, der **kryptografisch
 **Release-Dateien:** Die 11 Dateien und das LXC-Template stimmen mit `SHA256SUMS` und dem Stand des Tags überein (bis auf die
 eingetragene Version). Der Herkunftsnachweis ist an das Tag gebunden, mit einem anderen Tag wird er abgelehnt.
 
-**Unverändert:** alle vorher vorhandenen Image-Tags beider Registries, auch **`latest`, das bewusst auf 0.7.7 bleibt**
-(`sha256:31750c0c…`), alle früheren Releases, Branches und Tags.
+**Unverändert:** alle vorher vorhandenen Versions-Tags beider Registries, alle früheren Releases, Branches und Tags.
+**`latest`** wurde danach ohne neuen Build auf genau diese drei Digests gesetzt, auf beiden Registries (vorher war `nuorb:latest`
+0.7.7, `sha256:31750c0c…`), und von außen geprüft, auch die Herkunft.
 
 ## Praktische Installationen
 

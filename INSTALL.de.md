@@ -39,8 +39,8 @@ Distribution, wenn etwas fehlt.
 
 Welche Wege praktisch erprobt sind: [docs/quality.de.md](docs/quality.de.md#praktische-installationen).
 
-Die Befehle nennen die Version (`releases/download/v0.7.8/…`). Das Image-Tag `latest` zeigt bewusst weiter auf v0.7.7, damit
-ältere Installationen v0.7.8 nie von selbst ziehen. Der Installer legt die Version und den Digest jedes Images selbst fest.
+Die Befehle nennen die Version (`releases/download/v0.7.8/…`). `releases/latest/…` und das Image-Tag `latest` zeigen ebenfalls auf
+v0.7.8 (nur amd64). Der Installer legt die Version und den Digest jedes Images selbst fest.
 
 ## 3. Herkunft der Images prüfen
 
