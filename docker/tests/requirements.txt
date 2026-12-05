@@ -1,7 +1,7 @@
 # Nur für die Unit-Tests (docker/tests), gleiche Versionen wie im Image (docker/requirements.txt).
 fastapi==0.165.0
 starlette==1.10.0
-uvicorn==0.54.0
+uvicorn==0.55.0
 httpx==0.28.1
 python-multipart==0.0.34
 ruamel.yaml==0.19.1
