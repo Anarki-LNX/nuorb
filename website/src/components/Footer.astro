@@ -15,6 +15,7 @@ const pp = validPaypal(PAYPAL_URL) ? PAYPAL_URL : null;
         <a class="logo" href={`/${lang}/`}><span class="logo__orb" aria-hidden="true"></span>NuOrb</a>
         <p class="tag">{f.tagline}</p>
         <p class="about">{f.about}</p>
+        <p class="about">{f.byline} <a class="by" href="https://loopout.tech/" rel="noopener">LOOP OUT TECH</a></p>
       </div>
       <nav class="cols" aria-label="Footer">
         <div><h2>{f.product}</h2><ul>
@@ -67,6 +68,7 @@ const pp = validPaypal(PAYPAL_URL) ? PAYPAL_URL : null;
   .off { color: var(--text-3); }
   .bottom { display: grid; grid-template-columns: auto 1fr; gap: 1.5rem; align-items: center; margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid var(--line); font-size: .84rem; color: var(--text-3); }
   .disc { max-width: 90ch; }
+  .by { color: var(--text-2); }
   .gh { display: grid; place-items: center; width: 44px; height: 44px; color: var(--text-2); border-radius: 10px; }
   .gh:hover { color: var(--text); background: var(--glass); }
   .gh :global(svg) { width: 22px; height: 22px; }

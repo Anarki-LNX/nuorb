@@ -27,14 +27,16 @@
 	@fest path /_assets/* /fonts/*
 	header @fest Cache-Control "public, max-age=31536000, immutable"
 	# Videos, Poster, Screenshots, Bilder, Orb: einen Tag (Namen ohne Prüfsumme)
-	@medien path /media/* /img/* /orb/* /favicon.svg /icon-*.png /apple-touch-icon.png
+	@medien path /media/* /img/* /orb/* /favicon.svg /favicon.ico /icon-*.png /apple-touch-icon.png
 	header @medien Cache-Control "public, max-age=86400"
 	# Seiten und alles Übrige immer frisch prüfen, damit ein Update sofort sichtbar ist
-	@seiten not path /_assets/* /fonts/* /media/* /img/* /orb/* /favicon.svg /icon-*.png /apple-touch-icon.png
+	@seiten not path /_assets/* /fonts/* /media/* /img/* /orb/* /favicon.svg /favicon.ico /icon-*.png /apple-touch-icon.png
 	header @seiten Cache-Control "no-cache"
 
 	# Keine erzwungene Sprachumleitung: "/" ist die neutrale Sprachwahl.
 	redir /index.html / 308
+	# Übliche Adresse der Sitemap: liefert den Sitemap-Index aus
+	rewrite /sitemap.xml /sitemap-index.xml
 	file_server
 
 	handle_errors {
