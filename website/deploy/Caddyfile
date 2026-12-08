@@ -9,10 +9,8 @@
 	}
 }
 
-:{$PORT:8080} {
-	root * /srv
-	encode zstd gzip
-
+# Sicherheits-Header, auch für die Fehlerseite (handle_errors übernimmt sie sonst nicht)
+(kopf) {
 	header {
 		Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'; upgrade-insecure-requests"
 		X-Content-Type-Options "nosniff"
@@ -23,6 +21,13 @@
 		X-Frame-Options "DENY"
 		-Server
 	}
+}
+
+:{$PORT:8080} {
+	root * /srv
+	encode zstd gzip
+
+	import kopf
 	# Dateien mit Prüfsumme im Namen und Schriften ändern sich nie
 	@fest path /_assets/* /fonts/*
 	header @fest Cache-Control "public, max-age=31536000, immutable"
@@ -40,6 +45,9 @@
 	file_server
 
 	handle_errors {
+		import kopf
+		# Fehler nie lange cachen (sonst hielte eine 404 unter /_assets ein Jahr)
+		header Cache-Control "no-cache"
 		rewrite * /404.html
 		file_server {
 			status 404
