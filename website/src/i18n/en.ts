@@ -333,10 +333,10 @@ const en = {
   },
   policy: {
     title: "Privacy policy for this website",
-    updated: "Last updated: 27 November 2026",
+    updated: "Last updated: 8 December 2026",
     sections: [
       ["Who is responsible", "This website is run by the operator of loopout.tech. Name, address and contact details are in the imprint of loopout.tech, which also covers this website."],
-      ["Hosting", "The website runs on a server rented from IONOS SE, Elgendorfer Str. 57, 56410 Montabaur, Germany. To deliver the pages, the server necessarily processes your IP address and the requested address (Art. 6(1)(f) GDPR: legitimate interest in operating the website securely)."],
+      ["Hosting", "The website runs on a server rented from netcup GmbH, Emmy-Noether-Straße 10, 76131 Karlsruhe, Germany, in a data center in Nuremberg. To deliver the pages, the server necessarily processes your IP address and the requested address (Art. 6(1)(f) GDPR: legitimate interest in operating the website securely)."],
       ["Server logs", "No access logs are kept: neither the web server of this site nor the upstream reverse proxy record which pages you visit. Only if a request fails with a server error (HTTP 5xx) does the reverse proxy write that request including the IP address to its error log for troubleshooting. This log is rotated automatically (at most 3 × 10 MB) and is not evaluated otherwise (Art. 6(1)(f) GDPR)."],
       ["No cookies, no tracking", "This website sets no cookies and uses no analytics, advertising or tracking services. Fonts, images, videos and scripts are served exclusively from this server. No third-party content is embedded."],
       ["Language choice", "When you choose a language, it is stored in your browser's local storage (key “nuorb-lang”) so the start page can open your language next time. It is never sent to the server and you can delete it at any time in your browser settings."],

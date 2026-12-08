@@ -335,10 +335,10 @@ const de: Dict = {
   },
   policy: {
     title: "Datenschutzerklärung dieser Website",
-    updated: "Stand: 27. November 2026",
+    updated: "Stand: 8. Dezember 2026",
     sections: [
       ["Verantwortlicher", "Diese Website betreibt der Betreiber von loopout.tech. Name, Anschrift und Kontakt stehen im Impressum von loopout.tech, das auch für diese Website gilt."],
-      ["Hosting", "Die Website läuft auf einem gemieteten Server der IONOS SE, Elgendorfer Str. 57, 56410 Montabaur. Um die Seiten auszuliefern, verarbeitet der Server zwangsläufig deine IP-Adresse und die aufgerufene Adresse (Art. 6 Abs. 1 lit. f DSGVO: berechtigtes Interesse am sicheren Betrieb der Website)."],
+      ["Hosting", "Die Website läuft auf einem gemieteten Server der netcup GmbH, Emmy-Noether-Straße 10, 76131 Karlsruhe, in einem Rechenzentrum in Nürnberg. Um die Seiten auszuliefern, verarbeitet der Server zwangsläufig deine IP-Adresse und die aufgerufene Adresse (Art. 6 Abs. 1 lit. f DSGVO: berechtigtes Interesse am sicheren Betrieb der Website)."],
       ["Server-Logs", "Es werden keine Zugriffsprotokolle geführt: Weder der Webserver dieser Seite noch der vorgeschaltete Reverse Proxy speichern, welche Seiten du aufrufst. Nur wenn eine Anfrage mit einem Serverfehler (HTTP 5xx) scheitert, schreibt der Reverse Proxy diese Anfrage samt IP-Adresse zur Fehlersuche in sein Fehlerprotokoll. Es wird automatisch rotiert (höchstens 3 × 10 MB) und nicht anderweitig ausgewertet (Art. 6 Abs. 1 lit. f DSGVO)."],
       ["Keine Cookies, kein Tracking", "Diese Website setzt keine Cookies und nutzt keine Analyse-, Werbe- oder Tracking-Dienste. Schriften, Bilder, Videos und Skripte kommen ausschließlich von diesem Server. Es sind keine Inhalte Dritter eingebunden."],
       ["Sprachwahl", "Wählst du eine Sprache, wird sie im lokalen Speicher deines Browsers abgelegt (Schlüssel „nuorb-lang“), damit die Startseite beim nächsten Mal in deiner Sprache öffnet. Sie wird nie an den Server gesendet; du kannst sie jederzeit in den Browsereinstellungen löschen."],
