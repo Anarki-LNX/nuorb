@@ -8,3 +8,4 @@ public/fonts/*.woff2
 public/fonts/LICENSE-*
 .tmp/
 src/data/media.json
+deploy/ziel.local

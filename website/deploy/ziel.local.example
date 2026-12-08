@@ -1,0 +1,4 @@
+# Vorlage für deploy/ziel.local (nicht im Repo). Kopieren und anpassen; ausrollen.sh liest die Datei, wenn sie existiert.
+NUORB_SITE_HOST=mein-server
+NUORB_SITE_DOCKER="sudo -n docker"
+NUORB_SITE_NETZ=web

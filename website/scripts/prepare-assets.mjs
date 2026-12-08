@@ -2,7 +2,7 @@
 //  - Orb (echte Produkt-Animation) aus ../docker/src/ui/static/orb.{js,css}
 //  - Schriften + Lizenzen aus ../docker/src/ui/static/fonts
 //  - Screenshots aus NUORB_MEDIA_DIR/screenshots (aktuelle Oberfläche; die Repo-Bilder in docs/screenshots zeigen noch den alten Namen)
-//  - Demo-Videos aus NUORB_MEDIA_DIR (Standard: ../../Xiaomi/marketing/website/media) → public/media + src/data/media.json
+//  - Demo-Videos aus NUORB_MEDIA_DIR (Standard: ../marketing/website/media neben dem Repo) → public/media + src/data/media.json
 // Fehlende Medien brechen den Build nicht ab; die Demo zeigt dann einen ehrlichen Hinweis statt eines Videos.
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve, relative } from "node:path";
@@ -37,7 +37,7 @@ log("Schriften übernommen");
 //    { id, device, lang, title{en,de}, desc{en,de}, alt{en,de}, duration, loop, video[], sound[], poster{avif,webp,jpg}, tracks[] }
 //    loop=true: stummer Loop (darf automatisch laufen); sound[] = optionale Fassung mit Ton (nur auf Klick).
 //    loop=false: Film mit Ton (startet nie von selbst).
-const mediaDir = resolve(process.env.NUORB_MEDIA_DIR || join(repo, "../Xiaomi/marketing/website/media"));
+const mediaDir = resolve(process.env.NUORB_MEDIA_DIR || join(repo, "../marketing/website/media"));
 const manifestPath = join(mediaDir, "media-manifest.json");
 mkdirSync(join(web, "src/data"), { recursive: true });
 const okPath = (f) => typeof f === "string" && !f.includes("..") && !/^\w+:/.test(f) && !f.startsWith("/") && !f.startsWith("_build") && existsSync(join(mediaDir, f));
