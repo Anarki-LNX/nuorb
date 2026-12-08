@@ -1,0 +1,6 @@
+# Security reports for NuOrb (server, website, app). Please do not open a public issue.
+Contact: https://github.com/Anarki-LNX/nuorb/security/advisories/new
+Policy: https://github.com/Anarki-LNX/nuorb/blob/main/SECURITY.md
+Preferred-Languages: de, en
+Canonical: https://nuorb.loopout.tech/.well-known/security.txt
+Expires: 2027-12-01T00:00:00.000Z

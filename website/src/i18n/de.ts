@@ -6,9 +6,9 @@ const de: Dict = {
   lang: "de",
   locale: "de_DE",
   meta: {
-    title: "NuOrb: dein privater KI-Sprachassistent, selbst gehostet und Open Source",
+    title: "NuOrb: lokaler KI-Sprachassistent zum Selbsthosten",
     description:
-      "NuOrb ist ein KI-Sprachassistent, den du selbst betreibst: ein Docker-Container mit lokaler Spracherkennung und Sprachausgabe. Als KI dient dein eigener Server (Ollama, llama.cpp, vLLM, LM Studio) oder optional Claude.",
+      "NuOrb ist ein KI-Sprachassistent, den du selbst betreibst: ein Docker-Container mit lokaler Spracherkennung und Sprachausgabe, mit Ollama oder Claude.",
     ogAlt: "Der leuchtende Orb von NuOrb, deinem privaten Sprachassistenten",
   },
   skip: "Zum Inhalt springen",
@@ -319,6 +319,7 @@ const de: Dict = {
     imprint: "Impressum",
     disclaimer: "NuOrb ist ein Hobbyprojekt und wird ohne Gewähr bereitgestellt. Claude ist eine Marke von Anthropic; Xiaomi, Ollama und weitere genannte Namen gehören ihren jeweiligen Inhabern.",
     copyright: "© 2026 Anarki-LNX · MIT-Lizenz",
+    byline: "Ein Projekt von",
     paypal: "Per PayPal unterstützen",
     paypalSoon: "PayPal (bald)",
   },
@@ -335,6 +336,7 @@ const de: Dict = {
   },
   policy: {
     title: "Datenschutzerklärung dieser Website",
+    description: "Datenschutzerklärung der NuOrb-Website: keine Cookies, kein Tracking, keine Zugriffsprotokolle, Hosting bei netcup in Deutschland. Deine Rechte nach DSGVO.",
     updated: "Stand: 8. Dezember 2026",
     sections: [
       ["Verantwortlicher", "Diese Website betreibt der Betreiber von loopout.tech. Name, Anschrift und Kontakt stehen im Impressum von loopout.tech, das auch für diese Website gilt."],

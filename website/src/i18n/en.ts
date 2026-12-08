@@ -4,9 +4,9 @@ const en = {
   lang: "en",
   locale: "en_US",
   meta: {
-    title: "NuOrb: A Private, Self-Hosted AI Voice Assistant",
+    title: "NuOrb: Private Self-Hosted AI Voice Assistant, Open Source",
     description:
-      "NuOrb is an AI voice assistant you run yourself: one Docker container with local speech recognition and text-to-speech, connected to your own model server (Ollama, llama.cpp, vLLM, LM Studio) or, optionally, Claude.",
+      "NuOrb is an AI voice assistant you host yourself: one Docker container with local speech recognition and text-to-speech, powered by Ollama or Claude.",
     ogAlt: "The glowing orb of NuOrb, your private voice assistant",
   },
   skip: "Skip to content",
@@ -317,6 +317,7 @@ const en = {
     imprint: "Imprint",
     disclaimer: "NuOrb is a hobby project, provided as is, without warranty. Claude is a trademark of Anthropic; Xiaomi, Ollama and other names mentioned belong to their respective owners.",
     copyright: "© 2026 Anarki-LNX · MIT license",
+    byline: "A project by",
     paypal: "Support via PayPal",
     paypalSoon: "PayPal (coming soon)",
   },
@@ -333,6 +334,7 @@ const en = {
   },
   policy: {
     title: "Privacy policy for this website",
+    description: "Privacy policy of the NuOrb website: no cookies, no tracking, no access logs, hosted by netcup in Germany. Your rights under the GDPR, explained plainly.",
     updated: "Last updated: 8 December 2026",
     sections: [
       ["Who is responsible", "This website is run by the operator of loopout.tech. Name, address and contact details are in the imprint of loopout.tech, which also covers this website."],

@@ -12,8 +12,7 @@ const s = d.states;
   <div class="hero__bg" aria-hidden="true"></div>
   <div class="wrap wrap--wide hero__in">
     <div class="hero__copy">
-      <p class="kicker">{d.eyebrow}</p>
-      <h1 id="hero-title" class="hero__title">{d.title.map((l, i) => <>{i > 0 && " "}<span class={`l l${i}`}>{l}</span></>)}</h1>
+      <h1 id="hero-title" class="hero__title"><span class="kicker hero__kicker">NuOrb · {d.eyebrow}</span>{" "}{d.title.map((l, i) => <>{i > 0 && " "}<span class={`l l${i}`}>{l}</span></>)}</h1>
       <p class="lead hero__lead">{d.lead}</p>
       <div class="hero__cta">
         <a class="btn btn--primary" href="#install">{d.start}<Icon name="arrow" /></a>
@@ -51,6 +50,7 @@ const s = d.states;
   .hero__copy { display: grid; gap: 1.6rem; }
   .hero__title { font-size: clamp(2.5rem, 5.4vw, 5.4rem); line-height: 1; letter-spacing: -.035em; }
   .hero__title .l { display: block; }
+  .hero__title .hero__kicker { display: flex; width: fit-content; margin-bottom: 1.6rem; }
   @media (min-width: 380px) { .hero__title .l { white-space: nowrap; } }
   .hero__title .l1 { background: linear-gradient(92deg, #fff 0%, var(--cyan) 55%, var(--blue) 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
   .hero__title .l2 { color: var(--text-2); }
